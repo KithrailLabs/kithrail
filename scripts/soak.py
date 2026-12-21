@@ -13,6 +13,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -46,7 +47,18 @@ class Node(Control):
         self.key = root / (name + ".seed")
         self.command = [binary, "--home", self.path, "--key-file", self.key]
         self.proc = None
-        self.device = json.loads(subprocess.check_output(self.command + ["init"], cwd=root, timeout=20))
+        # A newly installed app can take longer to open for the first time
+        # than an enrolled peer takes to restart. Match the desktop's first
+        # open limit, without relaxing any restart or convergence deadline.
+        started = time.monotonic()
+        try:
+            identity = subprocess.check_output(self.command + ["init"], cwd=root, timeout=90)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("Initial device setup did not finish in 90 seconds") from error
+        self.device = json.loads(identity)
+        elapsed = time.monotonic() - started
+        if elapsed >= 20:
+            print(f"Slow initial device setup took {elapsed:.1f} seconds", file=sys.stderr, flush=True)
         try:
             self.start()
         except BaseException:

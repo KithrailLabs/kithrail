@@ -5,16 +5,37 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from fleet_soak import Trial, card, parse_card, open_package, output, require, sync_sample, writer_digests
 
 
 class TestInputs(unittest.TestCase):
+    def test_slow_first_open_does_not_repeat_setup_or_hide_a_timeout(self):
+        from soak import Node
+        from io import StringIO
+        with (tempfile.TemporaryDirectory() as folder,
+              patch("soak.subprocess.check_output", return_value=b'"temporary"') as init,
+              patch.object(Node, "start") as start,
+              patch("soak.time.monotonic", side_effect=[0, 23.5, 30]),
+              contextlib.redirect_stderr(StringIO()) as log):
+            root = Path(folder)
+            node = Node(root, Path("test-daemon"), "local", offline=True)
+            self.assertEqual(node.device, "temporary")
+            init.assert_called_once_with(node.command + ["init"], cwd=root, timeout=90)
+            self.assertIn("23.5 seconds", log.getvalue())
+            start.assert_called_once_with()
+            init.side_effect = subprocess.TimeoutExpired("init", 90)
+            with self.assertRaisesRegex(RuntimeError, "device setup.*90 seconds"):
+                Node(root, Path("test-daemon"), "other", offline=True)
+            self.assertEqual(init.call_count, 2)
+            start.assert_called_once_with()
+
     def test_cpu_accounting_covers_restarts_and_only_counts_children(self):
         from fleet_soak import cpu_report
         args = SimpleNamespace(size=8, interval=15, seconds=119, disrupt_every=8)

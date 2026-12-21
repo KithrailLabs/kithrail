@@ -640,10 +640,12 @@ mod tests {
 
     #[test]
     fn app_keys_cannot_replace_an_active_grant_or_follow_file_links() -> Result<()> {
-        use std::{fs, os::unix::fs::symlink};
+        use std::fs;
         let root = tempfile::tempdir()?;
         let path = root.path().join("app.pem");
         let link = root.path().join("link.pem");
+        #[cfg(windows)]
+        drop(kithrail_windows::create_file(&path)?);
         // Exercise file handling with a harmless placeholder payload.
         // The credential helper independently parses the actual key.
         let envelope =
@@ -662,8 +664,12 @@ mod tests {
             fs::write(&path, envelope(kind))?;
             assert!(read_pem(&path).is_ok());
         }
-        symlink(&path, &link)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&path, &link)?;
+        #[cfg(windows)]
+        fs::hard_link(&path, &link)?;
         assert!(read_pem(&link).is_err());
+        fs::remove_file(&link)?;
         fs::write(&path, "x".repeat(65537))?;
         assert!(read_pem(&path).is_err());
         assert!(

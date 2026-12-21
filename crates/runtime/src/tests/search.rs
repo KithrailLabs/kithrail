@@ -194,15 +194,22 @@ async fn search_rejection_credit_handoff_and_recovery() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
 #[ignore = "driven by the optional Kithrail Network handoff test, using private guests and a local CPU model"]
 async fn verified_search_during_optional_outage() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let exchange = PathBuf::from(
         std::env::var_os("KITHRAIL_TEST_OBSERVATIONS").context("run the Network handoff test")?,
     );
     let meta = exchange.symlink_metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "expected a private exchange directory"
+        );
+    }
+    #[cfg(windows)]
+    kithrail_windows::check_private(&exchange, true)?;
     ensure!(
-        meta.is_dir()
-            && meta.permissions().mode() & 0o077 == 0
-            && exchange.read_dir()?.next().is_none(),
+        meta.is_dir() && exchange.read_dir()?.next().is_none(),
         "expected an empty, private exchange directory"
     );
     exercise(Some(&exchange)).await

@@ -271,12 +271,12 @@ pub(super) fn local(project: &str, skills: &[&str]) -> Binding {
         endpoint: Endpoint::Local {
             worker: WorkerConfig {
                 imported: None,
-                executable: std::env::var("KITHRAIL_WORKER")
-                    .unwrap_or_else(|_| "/test-only".into())
-                    .into(),
-                weights: std::env::var("KITHRAIL_WEIGHTS")
-                    .unwrap_or_else(|_| "/test-only.gguf".into())
-                    .into(),
+                executable: std::env::var_os("KITHRAIL_WORKER")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| std::env::temp_dir().join("test-only")),
+                weights: std::env::var_os("KITHRAIL_WEIGHTS")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| std::env::temp_dir().join("test-only.gguf")),
                 model: "qwen3-0.6b-q8".into(),
                 threads: 4,
                 gpu: std::env::var("KITHRAIL_TEST_GPU").as_deref() == Ok("1"),
@@ -1147,6 +1147,7 @@ async fn correction_trial(exercise: Exercise) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
 #[ignore = "boots a guest and interrupts a real sandboxed model after a simulated return to the keyboard"]
 async fn resumed_user_preempts_real_generation() -> Result<()> {
@@ -1270,6 +1271,7 @@ async fn resumed_user_preempts_real_generation() -> Result<()> {
     );
     Ok(())
 }
+#[cfg(unix)]
 fn config_for_draft(rt: &Runtime, p: &str) -> Result<Binding> {
     let config = rt.settings();
     Ok(config.projects[p].scoped(&config.bindings["local"]))

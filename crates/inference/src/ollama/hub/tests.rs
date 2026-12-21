@@ -157,7 +157,7 @@ fn random_choices_only_include_single_bounded_new_weight_files() -> Result<()> {
 #[test]
 fn unknown_tokenizer_layout_is_rejected_before_launch() -> Result<()> {
     let path = tempfile::NamedTempFile::new()?;
-    let bytes = super::super::tests::fixture("qwen2", 0, 32, true);
+    let bytes = super::super::fixture::gguf("qwen2", 0, 32, true);
     std::fs::write(path.path(), &bytes)?;
     let data = card(metadata())?;
     let terms = data

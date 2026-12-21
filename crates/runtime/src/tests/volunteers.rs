@@ -388,6 +388,7 @@ async fn finish_job(rt: &Arc<Runtime>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "isolated guests with Python and a verified CPU reviewer"]
 async fn return_during_streamed_review_hands_off_without_partial_vote() -> Result<()> {

@@ -88,7 +88,33 @@ jobs:
       - name: Build native guest launcher
         if: runner.os != 'Windows'
         run: cargo build --locked --target ${{ matrix.target }} -p kithrail-isolation --bin kithrail-vm
+      - name: Link all workspace test binaries
+        run: cargo test --locked --target ${{ matrix.target }} --workspace --no-run
+      - name: Check private state, partitions and accounting
+        run: >-
+          cargo test --locked --target ${{ matrix.target }} -p kithrail-store --test organization --
+          --test-threads=2
+      - name: Check model eligibility, operator independence and recovery
+        run: >-
+          cargo test --locked --target ${{ matrix.target }} --lib -p kithrail-runtime -- --test-threads=2
+          tests::coverage:: independence:: trials::team:: trials::reports::
+          tests::weight_licenses::restricting_this_computer tests::volunteers::offers_never_grant_membership
+          doctor::tests::an_executable_does_not_enable_windows_guests
+      - name: Check provider boundaries and resource limits
+        run: >-
+          cargo test --locked --target ${{ matrix.target }} --lib -p kithrail-inference -p kithrail-providers
+          -- --test-threads=2 monitor::tests:: tests::offline_model_import tests::verify_exact_model_stream
+          codex::tests::local_visual_inputs_stay codex::tests::elapsed_reset
+          codex::tests::fail_closed_for_unknown_limits cursor::tests::
+      - name: Check desktop publication permissions
+        run: >-
+          cargo test --locked --target ${{ matrix.target }} -p kithrail-desktop --bin kithrail-desktop --
+          publication::tests::app_keys_cannot_replace
       - name: Run native tests
-        run: cargo test --locked --target ${{ matrix.target }} --lib -p kithrail-core -p kithrail-protocol -p kithrail-scheduler -p kithrail-avatar -p kithrail-store -p kithrail-windows
+        run: >-
+          cargo test --locked --target ${{ matrix.target }} --lib -p kithrail-core -p kithrail-protocol -p
+          kithrail-scheduler -p kithrail-avatar -p kithrail-store -p kithrail-windows
       - name: Exercise encrypted recovery, contribution receipts and loopback peers
-        run: cargo test --locked --no-fail-fast --target ${{ matrix.target }} -p kithraild --test accounts --test contribution --test headless -- --test-threads=1
+        run: >-
+          cargo test --locked --no-fail-fast --target ${{ matrix.target }} -p kithraild --test accounts
+          --test contribution --test headless -- --test-threads=1

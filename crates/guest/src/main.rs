@@ -1,7 +1,7 @@
 //! Guest only. Never run a project command on the host.
 #[cfg(any(target_os = "linux", test))]
 mod capture;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 mod guard;
 #[cfg(target_os = "linux")]
 mod linux;

@@ -481,6 +481,7 @@ mod tests {
         assert!(reason.contains("unexpected tools") && !reason.contains("private"));
         assert!(check_frame(&json!({"delta":"text"})).is_ok());
     }
+    #[cfg(unix)]
     #[test]
     fn private_runtime_rejects_special_permission_bits() {
         // Filesystems may strip these bits on write. Exercise the mode
@@ -489,6 +490,20 @@ mod tests {
             assert!(!private_executable_mode(mode));
         }
     }
+    #[cfg(windows)]
+    #[test]
+    fn no_windows_adapter_can_launch_without_a_sandbox() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("node.exe");
+        std::fs::write(&path, b"test file only")?;
+        assert!(!executable(&path));
+        assert!(private_node(dir.path()).is_none());
+        for probing in [true, false] {
+            assert!(command(&path, dir.path(), dir.path(), probing).is_err());
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
     #[test]
     fn private_runtime_requires_owner_only_access_and_no_links() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -530,6 +545,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_an_account_operation_requests_outbound_access() -> Result<()> {
         let path = Path::new("/unused");
@@ -559,6 +575,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn missing_and_linked_adapters_never_run() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -582,6 +599,7 @@ mod tests {
         assert!(Endpoint::cursor(&root).await.is_err());
         Ok(())
     }
+    #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires installed Cursor sidecar and Node, no login"]
     async fn probe_sdk_in_sandbox() -> Result<()> {

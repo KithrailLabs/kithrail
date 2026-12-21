@@ -67,8 +67,21 @@ async fn immutable_and_selective() -> Result<()> {
     }
     fs::write(root.join("src/main.rs"), "fn train() {}\n")?;
     fs::write(root.join("unrelated"), "private")?;
-    std::os::unix::fs::symlink("/etc", root.join("symlink"))?;
+    // Construct a real Git symlink entry without needing host symlink privileges.
     git(root, &["add", "."])?;
+    fs::write(root.join("link-target"), "/etc")?;
+    let link = git(root, &["hash-object", "-w", "link-target"])?;
+    git(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "120000",
+            &link,
+            "symlink",
+        ],
+    )?;
     git(root, &["commit", "-qm", "fixture"])?;
     let revision = git(root, &["rev-parse", "HEAD"])?;
     fs::write(root.join("src/main.rs"), "uncommitted host data")?;

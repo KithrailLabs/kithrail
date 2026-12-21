@@ -782,6 +782,7 @@ mod tests {
 
     #[test]
     fn local_visual_inputs_stay_in_a_private_ephemeral_directory() -> Result<()> {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir()?;
         let images = [Screenshot {
@@ -793,7 +794,10 @@ mod tests {
         let path = PathBuf::from(input[2]["path"].as_str().unwrap());
         assert_eq!(path.parent(), Some(dir.path()));
         assert_eq!(std::fs::read(&path)?, b"pixels");
+        #[cfg(unix)]
         assert_eq!(path.metadata()?.permissions().mode() & 0o077, 0);
+        #[cfg(windows)]
+        kithrail_windows::check_private(&path, false)?;
         assert!(turn_input(dir.path(), "again", &images).is_err());
         drop(dir);
         assert!(!path.exists());
@@ -885,6 +889,7 @@ mod tests {
         limits["rateLimits"]["spendControlReached"] = json!(true);
         assert!(!CodexStatus::read(&account, &limits).allows(policy, 101));
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn exhausted_account_with_earned_credit_only_reads_status() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;

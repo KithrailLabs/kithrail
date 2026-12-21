@@ -236,4 +236,6 @@ impl Prepared {
 }
 
 #[cfg(test)]
+mod fixture;
+#[cfg(all(test, unix))]
 mod tests;

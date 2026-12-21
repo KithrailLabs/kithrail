@@ -278,23 +278,26 @@ mod tests {
                 .is_err()
         );
         assert_eq!(std::fs::read_dir(&cache)?.count(), 0);
-        let link = root.path().join("link");
-        std::os::unix::fs::symlink(&path, &link)?;
         tokio::fs::write(&path, value).await?;
-        assert!(
-            model
-                .provision_file(&link, &cache, model.bytes, &token)
-                .await
-                .is_err()
-        );
-        let linked_cache = root.path().join("linked-cache");
-        std::os::unix::fs::symlink(&cache, &linked_cache)?;
-        assert!(
-            model
-                .provision_file(&path, &linked_cache, model.bytes, &token)
-                .await
-                .is_err()
-        );
+        #[cfg(unix)]
+        {
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink(&path, &link)?;
+            assert!(
+                model
+                    .provision_file(&link, &cache, model.bytes, &token)
+                    .await
+                    .is_err()
+            );
+            let linked_cache = root.path().join("linked-cache");
+            std::os::unix::fs::symlink(&cache, &linked_cache)?;
+            assert!(
+                model
+                    .provision_file(&path, &linked_cache, model.bytes, &token)
+                    .await
+                    .is_err()
+            );
+        }
         let stopped = CancellationToken::new();
         stopped.cancel();
         assert!(
@@ -337,9 +340,12 @@ mod tests {
         model.sha256 = hex::encode(Sha256::digest(&bytes));
         tokio::fs::write(&path, &bytes).await?;
         model.verify(&path).await?;
-        let link = dir.path().join("linked.gguf");
-        std::os::unix::fs::symlink(&path, &link)?;
-        assert!(model.verify(&link).await.is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("linked.gguf");
+            std::os::unix::fs::symlink(&path, &link)?;
+            assert!(model.verify(&link).await.is_err());
+        }
         *bytes.last_mut().unwrap() ^= 1;
         tokio::fs::write(&path, &bytes).await?;
         assert!(model.verify(&path).await.is_err());

@@ -12,7 +12,9 @@ The [Native builds workflow](../.github/workflows/build.yml) builds the daemon a
 
 ## Read a run
 
-Check the commit SHA and all five conclusions in [Actions](https://github.com/KithrailLabs/kithrail/actions/workflows/build.yml). Each runner installs the locked frontend dependencies without lifecycle scripts, checks and builds the Svelte UI, then links the Rust programs with the lockfile enforced. Native tests cover project rules, local IPC, scheduling, encrypted storage and avatar generation. Disposable daemon profiles exercise backup and restore, device enrollment, loopback sync, private contribution receipts and revocation. The Windows jobs also exercise the named pipe and file access controls.
+Check the commit SHA and all five conclusions in [Actions](https://github.com/KithrailLabs/kithrail/actions/workflows/build.yml). Each runner installs the locked frontend dependencies without lifecycle scripts, checks and builds the Svelte UI, then links the Rust programs with the lockfile enforced. It links every test binary for that host and runs selected tests. Platform-specific tests use their native APIs. Unix process signals, file modes and guest tests stay on Unix hosts.
+
+Native tests cover project rules, local IPC, scheduling, encrypted storage, avatar generation, device and project license limits, independent operator groups, model reports and provider limits. Disposable daemon profiles exercise backup and restore, device enrollment, loopback sync, private contribution receipts and revocation. The Windows jobs also exercise the named pipe, account-only file access and refusal to run unsupported local helpers.
 
 The workflow runs on pull requests, pushes to `main` and `ci/native-builds`, and manual dispatch. It requires a public repository, reads repository contents with no write permission, persists no checkout credentials and uses no provider secrets. Jobs finish independently. A newer commit to the same ref supersedes an older run. A skipped matrix does not establish compatibility.
 
@@ -36,8 +38,10 @@ npm run check
 npm run build
 cd ..
 cargo build --locked -p kithraild -p kithrail-desktop
+cargo test --locked --workspace --no-run
+cargo test --locked -p kithrail-store --test organization -- --test-threads=2
 cargo test --locked --lib -p kithrail-core -p kithrail-protocol -p kithrail-scheduler -p kithrail-avatar -p kithrail-store -p kithrail-windows
 cargo test --locked --no-fail-fast -p kithraild --test accounts --test contribution --test headless -- --test-threads=1
 ```
 
-On macOS and Linux also run `cargo build --locked -p kithrail-isolation --bin kithrail-vm`. CI supplies the full matching `--target` explicitly for each Rust command. Keep test data and generated output outside a working checkout.
+On macOS and Linux also run `cargo build --locked -p kithrail-isolation --bin kithrail-vm`. Use the [workflow](../.github/workflows/build.yml) for the exact runtime, provider and desktop test filters. CI supplies the full matching `--target` explicitly for each Rust command. Keep test data and generated output outside a working checkout.

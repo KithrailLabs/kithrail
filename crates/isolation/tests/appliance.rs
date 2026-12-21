@@ -626,6 +626,7 @@ color = Color(0.8, 0.4, 0.2, 1)
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires the signed helper and KITHRAIL_IMAGE with the source layer"]
 async fn actual_copy_on_write_sources() -> Result<()> {

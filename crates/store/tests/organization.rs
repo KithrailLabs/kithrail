@@ -68,7 +68,11 @@ fn encrypted_recovery_and_account_reservations() -> Result<()> {
     db.set_local("account-authorization/primary", &true)?;
     db.backup(&backup)?;
     assert!(db.backup(&backup).is_err());
+    #[cfg(windows)]
+    kithrail_windows::check_private(&backup, false)?;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&backup)?.permissions().mode() & 0o777,
         0o600

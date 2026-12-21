@@ -805,9 +805,16 @@ mod tests {
             &receipt.model,
         ));
         assert!(rt.import_profile(&foreign, &id).is_err());
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&foreign, &path)?;
+        #[cfg(windows)]
+        fs::hard_link(&foreign, &path)?;
         assert_eq!(rt.import_introductions()?, 0);
-        assert!(path.is_symlink() && foreign.is_file());
+        #[cfg(unix)]
+        assert!(path.is_symlink());
+        #[cfg(windows)]
+        assert!(kithrail_windows::read_private(&path).is_err());
+        assert!(foreign.is_file());
         assert!(rt.db.view(&receipt.project)?.agents.is_empty());
         assert_eq!(rt.db.account_usage(CLAUDE_PERSONAL)?.tokens.calls, 0);
         Ok(())

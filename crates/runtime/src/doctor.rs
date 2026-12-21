@@ -277,7 +277,7 @@ pub fn export_worker(destination: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
+    use std::fs;
     #[tokio::test]
     async fn software_inventory_needs_no_login_or_profile() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -291,6 +291,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn guest_availability_follows_the_host_and_manifest() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -321,6 +322,20 @@ mod tests {
         assert!(guest_issue_for(&cfg, false).is_some());
         Ok(())
     }
+    #[cfg(windows)]
+    #[test]
+    fn an_executable_does_not_enable_windows_guests() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = Config {
+            helper: std::env::current_exe()?,
+            scratch: dir.path().into(),
+            image: dir.path().into(),
+            limits: Limits::default(),
+            diagnostics: false,
+        };
+        assert!(guest_issue(&cfg).unwrap().contains("coordinates work"));
+        Ok(())
+    }
 
     #[test]
     fn export_only_the_bundled_bytes_once() -> Result<()> {
@@ -341,8 +356,11 @@ mod tests {
         assert!(WorkerArchive::export(resources, &next).is_err());
         assert!(!next.exists());
         fs::remove_file(&source)?;
-        symlink(&output, &source)?;
-        assert!(WorkerArchive::export(resources, &next).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&output, &source)?;
+            assert!(WorkerArchive::export(resources, &next).is_err());
+        }
         assert_eq!(fs::read(output)?, b"kit");
         Ok(())
     }

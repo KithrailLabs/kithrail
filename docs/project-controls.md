@@ -17,6 +17,8 @@ The outcome report reopens local evidence. It includes the instruction revision,
 
 A verified proposal can still need a publisher. A recorded integration is a separate event. Deployment stays unobserved. Open the original checks and their protected expectations before deciding what to ship.
 
+If two tasks produce changes against the same base, both can pass their own checks and still conflict. The report shows **Separate proposals** until the remaining change has been checked on top of the earlier integration. The dashboard also checks the project snapshot before moving between pages. If another device changes the project, start from the first page to review the latest evidence.
+
 A reviewer has a bounded number of opportunities to cite evidence. If the reviewer exhausts those prompts, the device records a local hold for that model and candidate. No vote is issued. The dispatcher can try another eligible model immediately. The hold survives restart. A genuine failed check still blocks the candidate. Interrupted work can reuse its own complete passing reruns for up to 30 minutes while the inputs, reviewer and environment match.
 
 To authorize another attempt after inspecting the issue, open **Reviews**, select the candidate and use **Retry with …**. The terminal equivalent uses the current `hold` from `review_queue[CANDIDATE].local`.

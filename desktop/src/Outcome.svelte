@@ -13,6 +13,7 @@
     checks:{name:string;proof:string;reviewer:string|null;here:boolean;passed:boolean;reading:string|null}[];
     findings:Finding[];witness_needed:boolean;witness_problem:string|null};
   type Summary = {title:string;status:string;checked_at:number;total_tasks:number;next:string|null;after:string|null;
+    snapshot:string;offset:number;
     revision:number;paused:boolean;problem:string|null;publication:{label:string;detail:string};
     local_baseline:{check:string;value:string}|null;
     page_counts:{attempts:number;suspensions:number;additional_proposals:number;implementation_tokens:number};
@@ -45,7 +46,15 @@
     busy=true;
     comparison=undefined;
     failure='';
-    try {data=await request<Summary>('outcome',{project:ws.project,objective,after});}
+    try {
+      const page=await request<Summary>('outcome',{project:ws.project,objective,after});
+      if(after&&page.snapshot!==data?.snapshot){
+        data=undefined;
+        failure='The project changed between pages. Check the outcome again to start with the latest evidence.';
+        return;
+      }
+      data=page;
+    }
     catch(e){failure=String(e);data=undefined;}
     finally{busy=false;}
   }
@@ -78,10 +87,13 @@
   {#if data}
     <div class="report">
       <div class="line">
-        <strong>{label(data.status)}</strong>
+        <strong>{data.status==='paged'?'Task evidence':label(data.status)}</strong>
         <small>Revision {data.revision} · checked {elapsed(data.checked_at,d.time)}</small>
       </div>
       {#if data.problem}<p class="amber">{data.problem}</p>{/if}
+      {#if data.status==='separate_proposals'}
+        <p class="amber">The proposals passed separately. Combine the changes and run the checks again before treating the objective as verified.</p>
+      {/if}
       {#if data.paused}<small class="amber">This project is paused.</small>{/if}
       {#if data.local_baseline}<p>Local baseline · {data.local_baseline.check} <b>{data.local_baseline.value}</b></p>{/if}
       <div class="figures">
@@ -90,7 +102,9 @@
           <div><b>{number(Number(n))}</b><small>{title}</small></div>
         {/each}
       </div>
-      {#if data.next||data.after}<small>Figures cover the tasks shown on this page. {data.total_tasks} tasks in this objective.</small>{/if}
+      {#if data.next||data.after}
+        <small>{data.tasks.length===1?`Task ${data.offset+1}`:`Tasks ${data.offset+1}–${data.offset+data.tasks.length}`} of {data.total_tasks}. Checks and counts cover this page only.</small>
+      {/if}
       {#each data.tasks as task (task.task)}
         <details open={data.tasks.length===1}>
           <summary>{label(task.state)} · {task.title}</summary>
@@ -193,7 +207,7 @@
       <div class="runs">
         {#if data.after}<button disabled={busy} onclick={()=>read()}>First page</button>{/if}
         {#if data.next}<button disabled={busy} onclick={()=>read(data?.next)}>Next tasks</button>{/if}
-        <button class="text-btn" onclick={()=>{data=undefined;reason={}}}>Close report</button>
+        <button class="text-btn" disabled={busy} onclick={()=>{data=undefined;reason={}}}>Close report</button>
       </div>
     </div>
   {/if}

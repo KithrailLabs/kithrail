@@ -40,6 +40,15 @@ python3 -B scripts/fleet_soak.py local --binary "$BIN/kithraild" --size 8 --seco
 
 The final `local_cpu` line reports cumulative user and system CPU time from test children through shutdown, including pairing, restarts, backup and restore. It excludes the Python driver and unrelated applications. One mean core corresponds to one second of CPU time per second of elapsed time. Compare CPU milliseconds per signed decision only across equivalent runs with all receipts verified. A local run cannot measure the cost of a physical network.
 
+On one Apple Silicon Mac, six consecutive trials used the command above with a 240-second catch-up deadline and a 512 MiB ceiling per profile. The two daemon builds ran in the order A, B, B, A, A, B. Each trial delivered the same 64 signed decisions to all eight local peers, forced eight restarts and verified eight offline restores. Each trial created its own keys and history.
+
+| Daemon | CPU seconds per trial | Median CPU seconds |
+| --- | --- | --- |
+| A · [Project-wide notifications](https://github.com/KithrailLabs/kithrail/commit/9bdf52e) | 246.73, 223.98, 231.09 | 231.09 |
+| B · [Targeted notifications](https://github.com/KithrailLabs/kithrail/commit/86e218d) | 154.86, 159.58, 159.12 | 159.12 |
+
+The median fell by 31% for this workload. An incoming hint now prompts a pull from its enrolled sender. Periodic checks still visit the full project to recover missed records. Elapsed times for all six trials were between 169 and 174 seconds, including the fixed 120-second writing window. These timings apply to unoptimized builds and loopback connections.
+
 ### Check many projects on the same computers
 
 Run this in a quiet window with an absolute path to the local daemon. The script starts three disposable profiles on loopback. It checks simultaneous pairing, periodic synchronization, decision recovery after forced restarts, and isolation of an owner-only project. No providers or project checkouts are needed.

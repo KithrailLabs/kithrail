@@ -8,6 +8,29 @@ use std::{borrow::Cow, collections::BTreeSet};
 const PAGE: usize = 8;
 const HISTORY: usize = 5;
 
+/// One checked proposal can include earlier integrations. Several proposals
+/// on the same base have only been checked separately, even if all passed.
+#[derive(Default)]
+struct Verified {
+    proposals: usize,
+    integrated: usize,
+    documents: usize,
+}
+
+impl Verified {
+    fn summary(&self, tasks: usize) -> Option<&'static str> {
+        if tasks == 0 || self.proposals + self.integrated + self.documents != tasks {
+            return None;
+        }
+        Some(match self.proposals {
+            0 if self.integrated == 0 => "accepted_document",
+            0 => "integrated",
+            1 => "verified_proposal",
+            _ => "separate_proposals",
+        })
+    }
+}
+
 fn brief(s: &str, limit: usize) -> String {
     let mut value = s.to_owned();
     kithrail_project::truncate(&mut value, limit);
@@ -203,9 +226,7 @@ impl Runtime {
         let mut rows = vec![];
         let mut next = None;
         let mut referenced = BTreeSet::from([o.id.as_str()]);
-        let mut verified = 0;
-        let mut integrated = 0;
-        let mut accepted_documents = 0;
+        let mut verified = Verified::default();
         let mut held = 0;
         let mut trials = 0u64;
         let mut tokens = 0u64;
@@ -242,9 +263,9 @@ impl Runtime {
                 let row = self.result_row(&v, t, c, Some(c.id.as_str()) == chosen, &available);
                 if row["verified"] == true {
                     match row["status"].as_str() {
-                        Some("verified_proposal") => verified += 1,
-                        Some("integrated") => integrated += 1,
-                        Some("accepted_document") => accepted_documents += 1,
+                        Some("verified_proposal") => verified.proposals += 1,
+                        Some("integrated") => verified.integrated += 1,
+                        Some("accepted_document") => verified.documents += 1,
                         _ => (),
                     }
                 }
@@ -306,14 +327,10 @@ impl Runtime {
             "planning"
         } else if held > 0 {
             "evidence_needed"
-        } else if integrated == tasks.len() {
-            "integrated"
-        } else if accepted_documents == tasks.len() {
-            "accepted_document"
-        } else if verified > 0 && verified + integrated + accepted_documents == tasks.len() {
-            "verified_proposal"
         } else if tasks.iter().any(|t| t.question.is_some()) {
             "needs_direction"
+        } else if let Some(status) = verified.summary(tasks.len()) {
+            status
         } else if v.paused {
             "paused"
         } else {
@@ -357,10 +374,83 @@ impl Runtime {
             json!({"project":v.project,"objective":o.id,"revision":o.revision,"title":brief(&o.title,900),
             "snapshot":digest(&v),"checked_at":now(),"status":outcome,"deployment":"unobserved",
             "paused":v.paused,"problem":v.goal_problem(o),"publication":route["route"],
-            "total_tasks":tasks.len(),"tasks":rows,"after":after,"next":next,"decisions":notes,
+            "total_tasks":tasks.len(),"tasks":rows,"offset":offset,"after":after,"next":next,"decisions":notes,
             "page_counts":{"attempts":trials,"suspensions":interrupted,"additional_proposals":repeats,
-                "implementation_tokens":tokens,"verified_proposals":verified,"integrated":integrated},
+                "implementation_tokens":tokens,"verified_proposals":verified.proposals,
+                "integrated":verified.integrated,"accepted_documents":verified.documents},
             "local_allowances":local_limits,"local_baseline":reading}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kithrail_identity::Identity;
+
+    #[test]
+    fn pages_identify_the_same_signed_view_and_reject_an_old_revision_cursor() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Store::open(root.path().join("db"), Identity::generate())?;
+        let project = db.create(kithrail_project::example()?.0)?;
+        let rt = Runtime::new(db, root.path().into(), None)?;
+        let objective = |revision| Action::Objective {
+            id: "timetable".into(),
+            revision,
+            title: format!("Verify timetable revision {revision}"),
+            priority: Priority::Directed,
+        };
+        rt.event(&project, objective(1))?;
+        rt.event(
+            &project,
+            Action::Plan {
+                objective: "timetable".into(),
+                revision: 1,
+                tasks: (0..=PAGE)
+                    .map(|i| Work {
+                        key: format!("station{i}"),
+                        title: format!("Check station {i}"),
+                        domain: "code".into(),
+                        criteria: vec!["Preserve the destination".into()],
+                        depends: vec![],
+                        risk: Risk::Routine,
+                        needs: Needs::default(),
+                    })
+                    .collect(),
+            },
+        )?;
+        let report = |after| rt.outcome(&project, Some("timetable"), after);
+        let first = report(None)?;
+        let cursor = first["next"].as_str().context("missing next page")?;
+        let last = report(Some(cursor))?;
+        assert_eq!(first["status"], "paged");
+        assert_eq!(first["offset"], 0);
+        assert_eq!(first["tasks"].as_array().unwrap().len(), PAGE);
+        assert_eq!(last["offset"], PAGE);
+        assert_eq!(last["tasks"].as_array().unwrap().len(), 1);
+        assert!(last["next"].is_null());
+        assert_eq!(first["snapshot"], last["snapshot"]);
+        rt.event(&project, objective(2))?;
+        assert!(report(Some(cursor)).is_err());
+        assert_ne!(first["snapshot"], report(None)?["snapshot"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pair_of_proposals_is_not_combined_evidence() {
+        let mut result = Verified::default();
+        assert_eq!(result.summary(0), None);
+        result.proposals = 1;
+        assert_eq!(result.summary(2), None);
+        result.proposals = 2;
+        assert_eq!(result.summary(2), Some("separate_proposals"));
+        result.proposals = 1;
+        result.integrated = 1;
+        assert_eq!(result.summary(2), Some("verified_proposal"));
+        result.proposals = 0;
+        result.documents = 1;
+        assert_eq!(result.summary(2), Some("integrated"));
+        result.integrated = 0;
+        assert_eq!(result.summary(1), Some("accepted_document"));
     }
 }

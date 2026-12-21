@@ -554,6 +554,23 @@ try{
     const restored=await read();
     assert.equal(restored.view.objectives[key].revision,4);
     assert.deepEqual(restored.view.goals[key],{persistent:true});
+    await rpc({op:'plan',project,objective:key,revision:4,tasks:Array.from({length:9},(_,i)=>({
+      key:'stop'+i,title:'Check timetable for station '+i,domain:'code',criteria:['Preserve the destination.']
+    }))});
+    await page.getByLabel('Filter by objective').selectOption(key);
+    await report.getByRole('button',{name:'Check outcome'}).click();
+    await report.getByText(/Tasks 1–8 of 9/).waitFor();
+    await report.getByRole('button',{name:'Next tasks'}).click();
+    await report.getByText(/Task 9 of 9/).waitFor();
+    await report.getByRole('button',{name:'First page'}).click();
+    await report.getByText(/Tasks 1–8 of 9/).waitFor();
+    await rpc({op:'objective',project,title:'Check the arrival headings.'});
+    await report.getByRole('button',{name:'Next tasks'}).click();
+    await report.getByRole('alert').filter({hasText:'The project changed between pages'}).waitFor();
+    assert.equal(await report.getByText(/Task 9 of 9/).count(),0);
+    await report.getByRole('button',{name:'Check outcome'}).click();
+    await report.getByText(/Tasks 1–8 of 9/).waitFor();
+    assert.equal(await report.getByRole('alert').count(),0);
     console.log('PASS persistent objectives, task board, signed numeric thresholds, clean opt-out and revisions');
   }
   async function connectProjects(){

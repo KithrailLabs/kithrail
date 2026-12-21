@@ -3505,6 +3505,9 @@ async fn parallel_edits_are_rechecked_after_one_lands() -> Result<()> {
             {
                 rt.verify(&view, east)?;
                 rt.verify(&view, west)?;
+                let separate = rt.outcome(&p, Some("routes"), None)?;
+                assert_eq!(separate["page_counts"]["verified_proposals"], 2);
+                assert_eq!(separate["status"], "separate_proposals");
                 let change = rt.load_change(&view, east)?;
                 std::fs::write(
                     repo.join("src/east.sh"),
@@ -3554,6 +3557,31 @@ async fn parallel_edits_are_rechecked_after_one_lands() -> Result<()> {
                 assert_eq!(std::fs::read(repo.join("src/west.sh"))?, b"echo eight\n");
                 rt.db.rebuild(&p)?;
                 assert_eq!(digest(&rt.db.view(&p)?), digest(&view));
+                let combined = rt.outcome(&p, Some("routes"), None)?;
+                assert_eq!(combined["page_counts"]["integrated"], 1, "{combined}");
+                assert_eq!(combined["page_counts"]["verified_proposals"], 1);
+                assert_eq!(combined["status"], "verified_proposal");
+
+                std::fs::write(
+                    repo.join("src/west.sh"),
+                    change.changes[0].bytes()?.unwrap(),
+                )?;
+                git(&repo, &["add", "src/west.sh"])?;
+                git(&repo, &["commit", "-qm", "west follows east"])?;
+                let action = |expected| Control::Adoption {
+                    project: p.clone(),
+                    candidate: updated.id.clone(),
+                    expected,
+                };
+                let check = rt.control(action(None)).await?;
+                rt.control(action(Some(serde_json::from_value(
+                    check["commits"].clone(),
+                )?)))
+                .await?;
+                let landed = rt.outcome(&p, Some("routes"), None)?;
+                assert_eq!(landed["status"], "integrated", "{landed}");
+                assert_eq!(landed["page_counts"]["integrated"], 2);
+                assert_eq!(landed["deployment"], "unobserved");
                 return Ok::<_, anyhow::Error>(());
             }
             tokio::time::sleep(Duration::from_millis(150)).await;

@@ -22,10 +22,14 @@ Use the [verification setup](verification.md#repeat-the-tests), a private tempor
 ```sh
 cargo test --locked -p kithrail-runtime --lib trials::reports::panel
 cargo test --locked -p kithrail-runtime --lib independence::
+cargo test --locked -p kithrail-runtime --lib outcomes::tests::
+cargo test --locked -p kithrail-runtime --lib -- --ignored --exact tests::parallel_edits_are_rechecked_after_one_lands
 cargo test --locked -p kithrail-runtime --lib -- --ignored --test-threads=1 --nocapture tests::volunteers::
 cargo test --locked -p kithrail-runtime --lib -- --ignored --test-threads=1 --nocapture tests::search::search_rejection_credit_handoff_and_recovery
 cargo test --locked -p kithrail-runtime --lib -- --ignored --test-threads=1 --nocapture tests::mixed::mixed_team_keeps_working_with_an_unsettled_planner
 ```
+
+The parallel edits test opens two routes in a disposable repository. Both proposals pass against the same original timetable. The report keeps them separate. Integrating the first invalidates the other proposal. The agent reapplies that edit and obtains new validation and two new reviews against the revised base. All three fresh checks must show both routes opening at six. The final report must verify both integrations and leave deployment unobserved.
 
 The [search fixture](../examples/search) deliberately slows its baseline to make the performance threshold deterministic. Its 1,000 ordered queries and protected checks test enforcement and correction. Their timings cannot predict application speedups. The first search test uses scripted provider answers, real isolated runs, encrypted peer traffic and a restored backup. The separate outage test requires a cooperating test network process and its own private exchange directory. Leave that test disabled in a standalone app run.
 

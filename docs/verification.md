@@ -31,7 +31,7 @@ The preview supports a local, supervised workflow on committed inputs. Use a tes
 
 | Milestone | Demonstrated | Still needed for sign-off |
 | --- | --- | --- |
-| M0 · Platform feasibility | Apple guests, emulated x86 Linux, local models and adapter protocol checks | Real KVM host and owner-authorized provider sessions |
+| M0 · Platform feasibility | Apple guests, hosted x86-64 KVM, emulated x86 Linux, local models and adapter protocol checks | Dedicated worker qualification and owner-authorized provider sessions |
 | M1 · Organization | Peer enrollment, partitions, duplicate and reordered records, signed revocation, encrypted recovery | Exercise the target network and real peer identities |
 | M2 · Isolated execution | Apple VM edits, private checks, controlled file export and crash cleanup | Repeat resource and isolation checks on the intended Linux host |
 | M3 · Workforce | Four-model local team, onboarding, portraits and independent validation | Comparable authorized runs with Codex, Claude and Cursor |
@@ -60,6 +60,8 @@ The [restricted development workspace](continuous-work.md#connect-the-checkout-o
 After the change to membership refresh, all 64 repetitions of the headless enrollment test passed locally. The [42-project rehearsal](../scripts/verify_multiproject.py) synchronized 84 private decisions across three local devices and 15 restarts. A separate [large-history rehearsal](../scripts/verify_peer_restart.py) used three writers, 2,016 initial decisions each and six rounds of staggered crashes. All three restored profiles agreed on 6,084 decisions. The longest catch-up took 4.70 seconds. These are loopback observations.
 
 The [Linux test appliance](../scripts/test_x86_boot.py) held the session service open for longer than the sensor deadline. In that emulated x86-64 environment the earlier node reported zero memory. The revised node kept the idle reading unknown, followed the guest’s 256, 384 and 224 MiB cgroup limits and verified the restored profile.
+
+The [first hosted KVM trial](https://github.com/KithrailLabs/kithrail/actions/runs/50921340740/job/157190570037) used a single Firecracker 1.18.0 jail slot with an unprivileged client on x86-64 Linux. The two diagnostic boots took 651 and 642 ms. A third guest edited a private file without access to the host marker, host variable or external network. The slot left no jail behind. This initial run preceded the active interruption tests. The dedicated Linux worker and its game workload require separate qualification.
 
 In a local comparison on one Apple Silicon Mac, all 31 direct power samples agreed with the system report. The median sampling time was 0.041 ms through IOKit and 13.24 ms through the previous command. For a check on another Mac, keep its power source steady and run `cargo test --locked -p kithrail-inference --lib -- --ignored --exact monitor::tests::compare_mac_power_samples --nocapture`. A separate unit test treats an unknown power reading conservatively.
 

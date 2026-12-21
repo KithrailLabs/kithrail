@@ -4,6 +4,10 @@ use kithrail_isolation::*;
 use kithrail_protocol::Reply;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+#[path = "support/interruption.rs"]
+mod interruption;
+
 #[tokio::test]
 async fn no_unsafe_fallback() -> Result<()> {
     let dir = tempfile::tempdir()?;

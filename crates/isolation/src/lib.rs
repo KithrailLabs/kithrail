@@ -401,6 +401,7 @@ impl Session {
     }
     /// Check before reserving allowance for a guest-dependent model turn.
     pub fn require_live(&mut self) -> Result<()> {
+        ensure!(!self.cancel.is_cancelled(), "interrupted by node policy");
         ensure!(
             Instant::now() < self.deadline,
             "private guest time limit reached"
@@ -422,7 +423,8 @@ impl Session {
     async fn send(&mut self, req: Request) -> Result<Reply> {
         let cancel = self.cancel.clone();
         let result = tokio::select! {
-            _=cancel.cancelled()=>bail!("interrupted by node policy"),
+            biased;
+            _=cancel.cancelled()=>Err(anyhow::anyhow!("interrupted by node policy")),
             r=timeout_at(self.deadline,async{
                 let mut next=req;
                 loop{
@@ -439,8 +441,14 @@ impl Session {
                         next=source.fetch(file,offset,&mut self.transfers).await?;
                     }else{break Ok::<_,anyhow::Error>(reply)}
                 }
-            })=>r.context("workspace time limit reached")??,
+            })=>r.context("workspace time limit reached").flatten(),
         };
+        // An interrupted frame cannot be resumed safely. Stop the helper
+        // immediately, even if the caller retains the session for cleanup.
+        // A complete authenticated guest error below is still recoverable.
+        let result = result.inspect_err(|_| {
+            let _ = self.proc.start_kill();
+        })?;
         if let Reply::Error { message } = result {
             bail!("guest: {message}")
         }

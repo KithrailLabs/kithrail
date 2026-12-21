@@ -74,19 +74,30 @@ trap 'finish' EXIT
 
 # The runner image, installed services and staging tree are discarded with
 # the VM. The guest should never see the host-only environment marker.
-sudo -n /usr/bin/setpriv --reuid="$(id -u)" --regid=kithrail --clear-groups --no-new-privs \
-    /usr/bin/env -i PATH=/usr/bin:/bin HOME="$work" TMPDIR="$work" HOME_ACCESS_TOKEN=host-only-marker \
-    KITHRAIL_VM=/usr/local/libexec/kithrail/kithrail-vm KITHRAIL_IMAGE=/var/lib/kithrail/image \
-    "$tests" --ignored --exact actual_private_guest actual_installation_diagnostic --test-threads=1 --nocapture \
-    | tee "$work/results"
-grep -Fq 'test result: ok. 2 passed; 0 failed' "$work/results"
-for _ in {1..50}; do
+check_guest() {
+    local started remaining
+    sudo -n /usr/bin/setpriv --reuid="$(id -u)" --regid=kithrail --clear-groups --no-new-privs \
+        /usr/bin/env -i PATH=/usr/bin:/bin HOME="$work" TMPDIR="$work" HOME_ACCESS_TOKEN=host-only-marker \
+        KITHRAIL_VM=/usr/local/libexec/kithrail/kithrail-vm KITHRAIL_IMAGE=/var/lib/kithrail/image \
+        "$tests" --ignored --exact "$@" --test-threads=1 --nocapture | tee "$work/results"
+    grep -Fq "test result: ok. $# passed; 0 failed" "$work/results"
+
+    # Check between clients. Starting a replacement before this check could
+    # let the next launch clean up after the previous client and mask a leak.
+    started=$(date +%s%3N)
+    sudo -n test -f /var/lib/kithrail/jails/slot-1200000000
+    sudo -n flock -w 10 /var/lib/kithrail/jails/slot-1200000000 /usr/bin/true
     remaining=$(sudo -n find /var/lib/kithrail/jails -mindepth 1 -name 'job-*' -print -quit)
-    if [[ -z $remaining ]]; then
-        echo "**KVM passed** with the installed jailer, private edits and fresh guest recovery." >> "$GITHUB_STEP_SUMMARY"
-        exit 0
+    if [[ -n $remaining ]]; then
+        echo "A temporary jail remained after guest shutdown." >&2
+        return 1
     fi
-    sleep 0.2
-done
-echo "A temporary jail remained after guest shutdown." >&2
-exit 1
+    echo "Checked for a free jail slot and empty workspace in $(( $(date +%s%3N) - started )) ms."
+}
+
+check_guest actual_private_guest actual_installation_diagnostic
+check_guest interruption::cancel_running_check
+check_guest interruption::lost_controller
+# A final launch in the same slot verifies it can be reused after interruption.
+check_guest actual_private_guest
+echo "**KVM passed** with private edits, cancellation, controller loss and a clean restart." >> "$GITHUB_STEP_SUMMARY"

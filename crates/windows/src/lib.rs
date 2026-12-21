@@ -259,6 +259,10 @@ mod tests {
         let dir = root.path().join("private");
         create_dir(&dir)?;
         assert!(create_dir(&dir).is_err());
+        let lock = dir.join("daemon.lock");
+        drop(open_lock(&lock)?);
+        check_private(&lock, false)?;
+        drop(open_lock(&lock)?);
         let file = dir.join("secret");
         drop(create_file(&file)?);
         assert!(create_file(&file).is_err());
@@ -309,9 +313,14 @@ pub fn idle_seconds() -> Option<u64> {
     }
 }
 pub fn open_lock(path: &Path) -> Result<File> {
+    // Elevated processes can otherwise create files owned by the local
+    // Administrators group. Never repair or truncate an existing lock.
+    match create_file(path) {
+        Ok(file) => return Ok(file),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
     let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
         .read(true)
         .write(true)
         .custom_flags(NO_FOLLOW)

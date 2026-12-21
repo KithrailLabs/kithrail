@@ -303,7 +303,12 @@ fn corrupted_or_mismatched_backups_are_never_installed() -> Result<()> {
             ("key", "link"),
         ] {
             let result = check(key, cmd, &root.join(name))?;
-            assert!(!result.status.success(), "{name} must fail");
+            // A panic or native process crash is never an acceptable refusal.
+            assert_eq!(
+                result.status.code(),
+                Some(1),
+                "{cmd} must reject {name} cleanly"
+            );
             assert!(!String::from_utf8_lossy(&result.stderr).contains(origin.recovery().as_str()));
             assert!(!dest.join("organization.sqlite").exists());
             assert!(fs::read_dir(&dest)?.all(|entry| entry.unwrap().file_name() == "daemon.lock"));

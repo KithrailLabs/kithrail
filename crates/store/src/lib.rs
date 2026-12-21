@@ -832,7 +832,7 @@ impl Store {
     pub fn read_model_licenses(path: &Path, who: &Identity) -> Result<ModelLicenses> {
         use rusqlite::OpenFlags;
         let db = Connection::open_with_flags(
-            path,
+            backup::sql_path(path),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         backup::unlock(&db, who)?;

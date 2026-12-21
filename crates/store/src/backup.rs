@@ -23,6 +23,22 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+/// SQLCipher's NOFOLLOW checks every component. Apple's system temp roots
+/// are aliases, including the one used by GUI apps and hosted macOS runners.
+/// Resolve only these two OS-owned prefixes, leaving any user-controlled
+/// links (including the final component) for NOFOLLOW to reject.
+pub(super) fn sql_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(target_os = "macos")]
+    for (alias, real) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] {
+        if let Ok(tail) = path.strip_prefix(alias)
+            && fs::canonicalize(alias).is_ok_and(|p| p == Path::new(real))
+        {
+            return std::borrow::Cow::Owned(Path::new(real).join(tail));
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 pub(super) fn unlock(db: &Connection, who: &Identity) -> Result<()> {
     let raw = Zeroizing::new(format!("x'{}'", hex::encode(who.database().as_slice())));
     db.pragma_update(None, "key", raw.as_str())?;
@@ -52,6 +68,8 @@ pub(super) fn check_pages(db: &Connection) -> Result<()> {
 }
 
 fn snapshot(db: &Connection, who: &Identity, dest: &Path) -> Result<u64> {
+    let dest = sql_path(dest);
+    let dest = dest.as_ref();
     ensure!(
         !dest.try_exists()? && !dest.is_symlink(),
         "backup already exists"
@@ -140,7 +158,30 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_temp_aliases_leave_untrusted_links_for_sqlcipher() -> Result<()> {
+        for root in ["/tmp", "/var"] {
+            let path = Path::new(root).join("user/linked/database");
+            assert_eq!(
+                sql_path(&path).as_ref(),
+                fs::canonicalize(root)?.join("user/linked/database")
+            );
+        }
+        let dir = tempfile::tempdir()?;
+        let linked = dir.path().join("link");
+        symlink(dir.path(), &linked)?;
+        let who = Identity::generate();
+        let db = Store::open(dir.path().join("database"), who.clone())?;
+        db.backup(&dir.path().join("sealed"))?;
+        assert!(Store::read_model_licenses(&linked.join("sealed"), &who).is_err());
+        assert!(db.backup(&linked.join("unexpected")).is_err());
+        assert!(!dir.path().join("unexpected").exists());
+        Ok(())
+    }
 
     #[test]
     fn encrypted_pre_upgrade_file_opens_as_the_old_schema_exactly_once() -> Result<()> {
@@ -167,7 +208,10 @@ mod tests {
         let info = upgraded.upgrade_backup()?.unwrap();
         assert_eq!(info.previous_schema, 3);
         let old = dir.path().join(&info.name);
+        #[cfg(unix)]
         assert_eq!(old.metadata()?.permissions().mode() & 0o777, 0o600);
+        #[cfg(windows)]
+        kithrail_windows::check_private(&old, false)?;
         assert_eq!(old.metadata()?.len(), info.bytes);
         let prior = fs::read(&old)?;
         assert!(!prior.windows(17).any(|w| w == b"Before the bridge"));
@@ -211,9 +255,12 @@ mod tests {
         let sealed = fs::read(&target)?;
         live.set_local("note", &"later")?;
         assert!(live.backup(&target).is_err());
-        let other = dir.path().join("symlink");
-        symlink(dir.path().join("absent"), &other)?;
-        assert!(live.backup(&other).is_err());
+        #[cfg(unix)]
+        {
+            let other = dir.path().join("symlink");
+            symlink(dir.path().join("absent"), &other)?;
+            assert!(live.backup(&other).is_err());
+        }
         assert_eq!(sealed, fs::read(&target)?);
         let restored = Store::open_backup(&target, who)?;
         assert_eq!(

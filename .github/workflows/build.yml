@@ -89,6 +89,6 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo build --locked --target ${{ matrix.target }} -p kithrail-isolation --bin kithrail-vm
       - name: Run native tests
-        run: cargo test --locked --target ${{ matrix.target }} --lib -p kithrail-core -p kithrail-protocol -p kithrail-scheduler -p kithrail-avatar -p kithrail-windows
+        run: cargo test --locked --target ${{ matrix.target }} --lib -p kithrail-core -p kithrail-protocol -p kithrail-scheduler -p kithrail-avatar -p kithrail-store -p kithrail-windows
       - name: Exercise encrypted recovery, contribution receipts and loopback peers
-        run: cargo test --locked --target ${{ matrix.target }} -p kithraild --test accounts --test contribution --test headless -- --test-threads=1
+        run: cargo test --locked --no-fail-fast --target ${{ matrix.target }} -p kithraild --test accounts --test contribution --test headless -- --test-threads=1

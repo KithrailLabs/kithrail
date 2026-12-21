@@ -162,7 +162,7 @@ class Series(Trial):
         self.check_daemon(self.check_stopped())
         output(result="passed", run=self.project, index=self.index, role=self.roles[self.index],
                builds_sha256=self.builds, **self.build,
-               local_rehearsal=self.args.mode=="local", cycles=self.args.cycles,
+               local_rehearsal=self.node.mode=="local", cycles=self.args.cycles,
                device=self.device, system=platform.system(), arch=platform.machine(),
                interval=self.args.interval, restart_every=self.args.restart_every,
                elapsed_seconds=round(time.monotonic()-started, 2), restarts=self.restarts,

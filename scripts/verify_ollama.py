@@ -125,7 +125,7 @@ def run(node, args):
 def main():
     args = options()
     with tempfile.TemporaryDirectory(prefix="kr-import-") as folder:
-        node = Node(Path(folder).resolve(), args.binary.resolve(strict=True), "test", offline=True)
+        node = Node(Path(folder).resolve(), args.binary.resolve(strict=True), "test", mode="offline")
         try:
             run(node, args)
         finally:

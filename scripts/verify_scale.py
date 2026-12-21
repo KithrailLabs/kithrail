@@ -50,7 +50,7 @@ def check_revision(node, project, previous, criteria):
 
 
 def exercise(args, root):
-    client = Node(root, args.binary.resolve(strict=True), "state", offline=True)
+    client = Node(root, args.binary.resolve(strict=True), "state", mode="offline")
     try:
         start = time.monotonic()
         project = client.rpc("create", spec=dict(version=1, name="Large project", vision="Timetables"))["project"]

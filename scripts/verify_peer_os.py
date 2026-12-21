@@ -477,7 +477,7 @@ def main():
         with socket.socket(type=socket.SOCK_DGRAM) as reservation:
             reservation.bind((LOCAL,0))
             host_port=reservation.getsockname()[1]
-        host=Node(tmp,args.native,"host",loopback=True,port=host_port)
+        host=Node(tmp,args.native,"host",mode="local",port=host_port)
         try:
             proc=launch(args,tmp,host_port,linux_port)
             linux=Linux(proc,sock,host_port)

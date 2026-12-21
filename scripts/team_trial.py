@@ -34,7 +34,8 @@ WORKERS = (
 @contextlib.contextmanager
 def temporary(args):
     with tempfile.TemporaryDirectory(prefix="kr-team-") as directory:
-        node = Node(Path(directory).resolve(), args.binary, "test", loopback=args.mode == "local")
+        node = Node(Path(directory).resolve(), args.binary, "test",
+                    mode="local" if args.loopback else args.mode)
         try:
             # Build our own reference on every device. Never trust a project
             # name or instructions received from a peer as the grant boundary.
@@ -415,6 +416,8 @@ class Team(Series):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode",choices=("local","owner","peer"))
+    parser.add_argument("--loopback", action="store_true",
+                        help="Restrict separate owner and peer terminals to this computer")
     parser.add_argument("--binary",required=True,type=Path,help="Packaged kithraild with matching tools")
     parser.add_argument("--owner-id",help="Verified temporary owner fingerprint for peer mode")
     parser.add_argument("--role",choices=ROLES[1:],help="Locally authorized peer role")

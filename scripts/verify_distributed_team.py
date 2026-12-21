@@ -18,6 +18,8 @@ from verify_local_team import code_fixture, git, stage
 
 def state(node, project):
     snapshot = node.rpc("status", project=project)
+    if not snapshot.get("network") or not snapshot.get("loopback_only"):
+        raise RuntimeError("A local rehearsal requires a loopback-only peer")
     view = snapshot["view"]
     if snapshot["accounts"] or any(b["provider"] != "local" for b in snapshot["bindings"]):
         raise RuntimeError("External account configured in a local test")
@@ -102,7 +104,7 @@ def check_evidence(node, project, candidate, reviewers):
 def run(args, root, nodes):
     binary = stage(args, root) / "kithraild"
     for name in ["owner", "examiner", "inspector"]:
-        nodes.append(Node(root, binary, name))
+        nodes.append(Node(root, binary, name, mode="local"))
     owner, *reviewers = nodes
     spec = dict(version=1, name="Railways", vision="A railway across a small valley.",
                 allowed_providers=["local"])

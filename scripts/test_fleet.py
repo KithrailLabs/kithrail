@@ -16,6 +16,35 @@ from fleet_soak import Trial, card, parse_card, open_package, output, require, s
 
 
 class TestInputs(unittest.TestCase):
+    def test_network_mode_is_explicit_before_starting_a_device(self):
+        from soak import Node
+        with (tempfile.TemporaryDirectory() as folder,
+              patch("soak.subprocess.check_output", return_value=b'"temporary"') as init,
+              patch("soak.subprocess.Popen") as launch,
+              patch.object(Node, "rpc") as rpc):
+            root = Path(folder)
+            with self.assertRaises(TypeError):
+                Node(root, Path("test-daemon"), "invalid")
+            for options in (dict(mode=""), dict(mode=None), dict(mode="owner", port=9000)):
+                with self.assertRaisesRegex(ValueError, "network mode"):
+                    Node(root, Path("test-daemon"), "invalid", **options)
+            init.assert_not_called()
+            launch.assert_not_called()
+            launch.return_value.poll.return_value = None
+            for options, expected in [(dict(mode="offline"), ["--offline"]),
+                                      (dict(mode="local", port=9000), ["--loopback", "--port", "9000"]),
+                                      (dict(mode="owner"), []), (dict(mode="peer"), [])]:
+                rpc.side_effect = ["temporary", dict(network=options["mode"] != "offline",
+                                                     loopback_only=options["mode"] == "local")]
+                node = Node(root, Path("test-daemon"), "test", **options)
+                self.assertEqual(launch.call_args.args[0], node.command + ["serve", *expected])
+            for snapshot in ({}, dict(network=False, loopback_only=False),
+                             dict(network=True, loopback_only=False)):
+                rpc.side_effect = ["temporary", snapshot]
+                with self.assertRaisesRegex(RuntimeError, "wrong network mode"):
+                    Node(root, Path("test-daemon"), "invalid", mode="local")
+                launch.return_value.kill.assert_called()
+
     def test_slow_first_open_does_not_repeat_setup_or_hide_a_timeout(self):
         from soak import Node
         from io import StringIO
@@ -25,14 +54,14 @@ class TestInputs(unittest.TestCase):
               patch("soak.time.monotonic", side_effect=[0, 23.5, 30]),
               contextlib.redirect_stderr(StringIO()) as log):
             root = Path(folder)
-            node = Node(root, Path("test-daemon"), "local", offline=True)
+            node = Node(root, Path("test-daemon"), "local", mode="offline")
             self.assertEqual(node.device, "temporary")
             init.assert_called_once_with(node.command + ["init"], cwd=root, timeout=90)
             self.assertIn("23.5 seconds", log.getvalue())
             start.assert_called_once_with()
             init.side_effect = subprocess.TimeoutExpired("init", 90)
             with self.assertRaisesRegex(RuntimeError, "device setup.*90 seconds"):
-                Node(root, Path("test-daemon"), "other", offline=True)
+                Node(root, Path("test-daemon"), "other", mode="offline")
             self.assertEqual(init.call_count, 2)
             start.assert_called_once_with()
 
@@ -195,7 +224,7 @@ async def interactive(binary, team=False):
         options = ["--deadline","360"] if team else [
             "--seconds","24","--interval","1","--disrupt-every","6","--deadline","80"]
         child = await asyncio.create_subprocess_exec(
-            sys.executable, "-B", str(script), role, "--binary", str(binary), *options, *extra,
+            sys.executable, "-B", str(script), role, "--loopback", "--binary", str(binary), *options, *extra,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         children.append(child)
         return child
@@ -216,6 +245,7 @@ async def interactive(binary, team=False):
             if value.get("result") == "passed":
                 report = value
         require(await child.wait() == 0 and report is not None, "Trial did not finish normally")
+        require(report.get("local_rehearsal") is True, "Local run reported a real network trial")
         if team:
             require(report["original_reproduced"] is True, "The original boarding test did not run")
             return report

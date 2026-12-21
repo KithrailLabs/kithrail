@@ -64,6 +64,20 @@ class LinuxPeer(unittest.TestCase):
 
 
 class TeamScope(unittest.TestCase):
+    def test_local_three_peer_rehearsals_require_loopback(self):
+        from unittest.mock import Mock
+        from verify_distributed_team import state
+        node = Mock()
+        local = dict(network=True, loopback_only=True, accounts=[], bindings=[],
+                     view=dict(spec=dict(publish=False, allowed_providers=["local"]), tasks={}))
+        node.rpc.return_value = local
+        self.assertEqual(state(node, "trial"), local)
+        for field in ("network", "loopback_only"):
+            for value in (False, None):
+                node.rpc.return_value = dict(local, **{field: value})
+                with self.assertRaisesRegex(RuntimeError, "loopback-only"):
+                    state(node, "trial")
+
     def test_receipt_requires_the_explanations_and_all_three_proofs(self):
         plan = dict(text="Plan a task", links=["task", "a"*64])
         result = dict(text="Adopted", links=["task", "winner", "b"*64],

@@ -22,7 +22,7 @@ def version(binary):
 
 def rehearse(root, previous, current, nodes):
     for i in range(3):
-        nodes.append(Node(root, previous, f"peer{i}", loopback=True))
+        nodes.append(Node(root, previous, f"peer{i}", mode="local"))
     owner = nodes[0]
     spec = dict(version=1, name="Rolling upgrade", vision="Preserve controls and decisions")
     project = owner.rpc("create", spec=spec)["project"]

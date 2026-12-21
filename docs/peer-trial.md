@@ -14,7 +14,9 @@ python3 -B scripts/test_fleet.py --binary "$BIN/kithraild"
 python3 -B scripts/fleet_soak.py local --binary "$BIN/kithraild" --seconds 120 --interval 2 --disrupt-every 6
 ```
 
-On Linux the default is `BIN="$HOME/.local/opt/kithrail/bin"`. The first command rehearses the public card and sealed invitation exchange. The second creates three simultaneous writers on the loopback interface and compares their restored histories. Use the owner and peer commands for a real network trial.
+On Linux the default is `BIN="$HOME/.local/opt/kithrail/bin"`. The first command rehearses the public card and sealed invitation exchange. The second creates three simultaneous writers and compares their restored histories. Both commands restrict connections to loopback and check the setting again after every restart.
+
+To practice the owner and peer prompts yourself on one computer, add `--loopback` to each terminal's command. This also works for the development exercise. The final records keep `local_rehearsal` set to true even in separate terminals. Use the owner and peer commands on separate computers without that flag for a network trial.
 
 ### Rehearse a rolling upgrade
 

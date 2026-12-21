@@ -30,7 +30,7 @@ def run(args,root,stack):
     binary=stage(args,root)/"kithraild"
     nodes=[]
     for name in ["owner","writer","reviews"]:
-        node=Node(root,binary,name)
+        node=Node(root,binary,name,mode="local")
         stack.callback(node.stop)
         nodes.append(node)
     owner=nodes[0]

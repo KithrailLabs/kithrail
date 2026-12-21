@@ -92,7 +92,7 @@ def main():
         nodes = []
         try:
             for name in ("owner", "author", "reviewer"):
-                nodes.append(Node(Path(directory).resolve(), binary, name, loopback=True))
+                nodes.append(Node(Path(directory).resolve(), binary, name, mode="local"))
             exercise(nodes, args)
         finally:
             for node in nodes:

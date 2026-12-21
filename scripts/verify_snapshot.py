@@ -132,7 +132,7 @@ def transfer(root, binary):
     nodes = []
     try:
         for name in ("source", "relay", "destination"):
-            nodes.append(Node(root, binary, name, loopback=True))
+            nodes.append(Node(root, binary, name, mode="local"))
         owner, relay, dest = nodes
         project = project_fixture(owner)
 
@@ -216,7 +216,7 @@ def main():
     parser.add_argument("--peers", action="store_true", help="Also test three temporary local QUIC peers")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="kr-share-") as scratch:
-        node = Node(Path(scratch).resolve(), args.binary.resolve(strict=True), "local", offline=True)
+        node = Node(Path(scratch).resolve(), args.binary.resolve(strict=True), "local", mode="offline")
         try:
             exercise(node)
         finally:

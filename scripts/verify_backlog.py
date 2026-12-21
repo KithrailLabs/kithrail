@@ -235,7 +235,7 @@ def main():
     if args.timeout <= 0:
         parser.error("Choose a positive deadline")
     with tempfile.TemporaryDirectory(prefix="kr-backlog-") as folder:
-        node = Node(Path(folder).resolve(), args.binary.resolve(strict=True), "test", offline=True)
+        node = Node(Path(folder).resolve(), args.binary.resolve(strict=True), "test", mode="offline")
         try:
             run(node, args)
         finally:

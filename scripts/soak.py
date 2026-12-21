@@ -1,6 +1,7 @@
 """Exercise isolated temporary Kithrail installations. No providers or publishers.
 
-Run for a week for the release gate. Use a shorter duration for development.
+Use a short duration for development or a week for local stress testing.
+Qualify a physical network separately with fleet_soak.py.
 The digest check uses signed projections, excluding local operational counters.
 """
 import argparse
@@ -39,9 +40,12 @@ class Control:
 
 
 class Node(Control):
-    def __init__(self, root, binary, name, *, offline=False, loopback=False, port=0):
-        self.offline = offline
-        self.loopback = loopback
+    def __init__(self, root, binary, name, *, mode, port=0):
+        # A new local rehearsal must never join the regular peer network
+        # simply because its author omitted a flag.
+        if mode not in ("offline", "local", "owner", "peer") or (port and mode != "local"):
+            raise ValueError("Unknown test network mode or port outside loopback")
+        self.mode = mode
         self.port = port
         self.path = root / name
         self.key = root / (name + ".seed")
@@ -66,8 +70,8 @@ class Node(Control):
             raise
 
     def start(self):
-        args = ["serve", "--offline"] if self.offline else ["serve"]
-        if self.loopback:
+        args = ["serve", "--offline"] if self.mode == "offline" else ["serve"]
+        if self.mode == "local":
             args.extend(["--loopback", "--port", str(self.port)])
         self.proc = subprocess.Popen(self.command + args, cwd=self.path,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
@@ -77,6 +81,11 @@ class Node(Control):
                 raise RuntimeError(f"{self.path.name} did not start")
             try:
                 if self.rpc("identity") == self.device:
+                    snapshot = self.rpc("status")
+                    if (snapshot.get("network") is not (self.mode != "offline")
+                            or snapshot.get("loopback_only") is not (self.mode == "local")):
+                        self.stop(crash=True)
+                        raise RuntimeError("The test daemon has the wrong network mode")
                     return
             except OSError:
                 pass
@@ -143,7 +152,7 @@ def run(args, root, nodes):
     binary = root / "kithraild"
     shutil.copy2(args.binary, binary)
     for name in ["owner", "reviewer", "worker"]:
-        nodes.append(Node(root, binary, name, loopback=True))
+        nodes.append(Node(root, binary, name, mode="local"))
     owner = nodes[0]
     spec = {"version": 1, "name": "Reliability test", "vision": "Test event delivery"}
     project = owner.rpc("create", spec=spec)["project"]

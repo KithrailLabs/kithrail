@@ -327,7 +327,7 @@ class Trial:
                 "Peers disagree on the daemon versions or binaries")
         output(phase="paired", run=self.run_id, index=self.index,
                systems=[participants[d]["system"] for d in self.members],
-               local_rehearsal=self.args.mode == "local")
+               local_rehearsal=self.node.mode == "local")
 
     def verify_recovery(self, count, reference):
         """Restore under the same disposable identity, with networking disabled."""
@@ -460,7 +460,7 @@ class Trial:
                device=self.device, system=platform.system(), arch=platform.machine(),
                members_sha256=hashlib.sha256(encode(self.members).encode()).hexdigest(),
                schedule=options(args), profile_limit_bytes=args.max_mib*MIB,
-               local_rehearsal=args.mode == "local", notes=expected, restored=True,
+               local_rehearsal=self.node.mode == "local", notes=expected, restored=True,
                verified_writers=args.size, writes_per_participant=count,
                elapsed=round(finished-started, 2), restarts=self.restarts,
                restart_seconds=round(self.longest_restart, 2),
@@ -474,7 +474,7 @@ def temporary_node(args):
         root = Path(directory).resolve()
         binary = root / "kithraild"
         shutil.copy2(args.binary, binary)
-        node = Node(root, binary, "test", loopback=args.mode == "local")
+        node = Node(root, binary, "test", mode="local" if getattr(args, "loopback", False) else args.mode)
         try:
             yield node
         finally:
@@ -518,6 +518,8 @@ def cpu_report(args, binary, elapsed, before, after):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["local", "owner", "peer"])
+    parser.add_argument("--loopback", action="store_true",
+                        help="Restrict separate owner and peer terminals to this computer")
     parser.add_argument("--owner-id", help="Verified disposable owner fingerprint, required on each peer")
     parser.add_argument("--binary", required=True, type=Path, help="Path to the trusted kithraild executable")
     parser.add_argument("--size", type=int, default=3, help="Total computers including owner")

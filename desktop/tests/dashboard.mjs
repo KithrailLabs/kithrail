@@ -603,6 +603,7 @@ try{
       'crates/avatar/Cargo.toml','crates/avatar/src/lib.rs','crates/project/Cargo.toml','crates/project/src/context.rs',
       'crates/project/src/self_project/check.py','crates/project/tests/snapshot.rs','crates/project/tests/props.rs',
       'crates/project/src/symbols.rs','crates/project/src/targets.rs','crates/project/src/window.rs','crates/protocol/src/lib.rs',
+      'crates/windows/Cargo.toml','crates/windows/src/lib.rs',
       'crates/providers/src/threads.rs','examples/base.txt','scripts/check_threads.rs']);
     const checkWidth=async()=>assert(await dialog().locator('.modal-body').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     const down=()=>dialog().locator('.modal-body').evaluate(el=>el.scrollTo(0,el.scrollHeight));
@@ -683,9 +684,9 @@ try{
     await click('Import ProjectSpec');
     await click('Kithrail source');
     await click('Develop runtime');
-    await dialog().getByText(/14 Rust crates/).waitFor();
+    await dialog().getByText(/16 Rust crates/).waitFor();
     await click('Develop Kithrail');
-    await dialog().getByText(/five Rust suites/).waitFor();
+    await dialog().getByText(/six Rust crates/).waitFor();
     await click('Choose kithrail checkout');
     await click('Preview commits and access');
     await dialog().getByText(/Allowed providers · local/).waitFor();

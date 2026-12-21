@@ -16,10 +16,12 @@ Use one project for a given branch. When you add another computer, [join that pr
 
 | Scope | Eligible changes | Required check | Minimum per guest |
 | --- | --- | --- | --- |
-| **Develop Kithrail** | Scheduling, focus, source search, symbol matching, editing context, avatars and related tests | Five Rust crates | 2 cores, 2 GiB RAM, 2 GiB disk, 192 MiB transfers, 20 minutes |
-| **Develop runtime** | The smaller scope plus planning, work allocation, agent coordination, role coverage and runtime tests | Fourteen Rust crates including the daemon runtime and its dependencies | 2 cores, 3 GiB RAM, 6 GiB disk, 512 MiB transfers, 40 minutes |
+| **Develop Kithrail** | Scheduling, focus, source search, symbol matching, editing context, avatars and related tests | Six Rust crates | 2 cores, 2 GiB RAM, 2 GiB disk, 192 MiB transfers, 20 minutes |
+| **Develop runtime** | The smaller scope plus planning, work allocation, agent coordination, role coverage and runtime tests | Sixteen Rust crates including the daemon runtime and its dependencies | 2 cores, 3 GiB RAM, 6 GiB disk, 512 MiB transfers, 40 minutes |
 
 The larger scope needs the guest's OpenSSL development libraries. Both scopes use Rust 1.99.1, Python 3.12.16 and an embedded verification script. Cargo verifies the reduced dependency set against the approved lockfile. The exact writable paths are visible before enrollment. Manifests, isolation, credentials, billing, publisher code and the verifier remain read-only. Adding a writable path requires a new review of project access.
+
+Both presets include `crates/windows` as a protected input. Cargo reads platform-specific dependency manifests even when the guest runs Linux. The native Windows jobs exercise that platform's implementation. For a checkout that predates the Windows crate, use the matching older project specification or select a newer commit and review the updated inputs before running a new baseline.
 
 ## Start work
 

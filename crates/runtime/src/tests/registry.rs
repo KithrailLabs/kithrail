@@ -199,7 +199,7 @@ async fn development_suite(runtime: bool) -> Result<()> {
     assert_eq!(report.status, 0);
     if runtime {
         for proof in [
-            "Kithrail development 14 crates",
+            "Kithrail development 16 crates",
             "test result: ok.",
             "Passed workspace checks for",
             "supervision, sync, runtime",
@@ -208,7 +208,7 @@ async fn development_suite(runtime: bool) -> Result<()> {
         }
     } else {
         for proof in [
-            "Kithrail development 5 crates",
+            "Kithrail development 6 crates",
             "every_part_is_reproducible ... ok",
             "bounded_exploration_and_eligibility ... ok",
             "connected_scopes_are_local_and_bound_to_reviewable_changes ... ok",

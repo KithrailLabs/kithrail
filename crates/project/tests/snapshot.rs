@@ -909,6 +909,18 @@ fn connected_scopes_are_local_and_bound_to_reviewable_changes() -> Result<()> {
     }
     let engine = Preset::KithrailRuntime.spec()?;
     let scoped = &engine.repos[0];
+    for spec in [&dev, &engine] {
+        let repository = &spec.repos[0];
+        assert!(repository.inputs.iter().any(|p| p == "crates/windows"));
+        assert!(
+            spec.protected_paths
+                .iter()
+                .any(|p| p == "kithrail/crates/windows")
+        );
+        for path in ["crates/windows/Cargo.toml", "crates/windows/src/lib.rs"] {
+            assert!(!editable(spec, repository, path));
+        }
+    }
     assert_eq!(engine.min_disk_mib, 6144);
     assert!(
         scoped

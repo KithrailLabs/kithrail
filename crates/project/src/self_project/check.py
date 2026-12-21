@@ -30,15 +30,22 @@ def reduced_manifest(root, targets):
     return updated
 
 
+def workspace_packages(runtime):
+    # Cargo resolves local dependency manifests for every target, even
+    # when the selected guest can only compile the Linux implementation.
+    packages = ["core", "scheduler", "protocol", "project", "avatar", "windows"]
+    if runtime:
+        packages.extend(["identity", "claude-code", "inference", "isolation", "providers", "publisher",
+                         "store", "supervision", "sync", "runtime"])
+    return packages
+
+
 def check():
     root = Path.cwd()
     runtime = sys.argv[1:] == ["runtime"]
     if sys.argv[1:] and not runtime:
         raise ValueError("Unexpected development scope")
-    packages = ["core", "scheduler", "protocol", "project", "avatar"]
-    if runtime:
-        packages.extend(["identity", "claude-code", "inference", "isolation", "providers", "publisher",
-                         "store", "supervision", "sync", "runtime"])
+    packages = workspace_packages(runtime)
     targets = ["crates/" + name for name in packages]
     manifest = reduced_manifest(root, targets)
     with tempfile.TemporaryDirectory(prefix="kithrail-test-", dir=root) as directory:

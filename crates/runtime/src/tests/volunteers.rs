@@ -636,6 +636,114 @@ fn probe(rt: &Runtime, name: &str, grounded: bool) -> Arc<ReviewProbe> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "private guests, two local bindings and scripted interruptions while generating a blind review"]
+async fn two_load_interruptions_rotate_only_the_eligible_local_review() -> Result<()> {
+    let Scenario {
+        first,
+        next,
+        project: p,
+        key,
+        _root,
+        ..
+    } = scenario().await?;
+    offer(&next, &p)?;
+    finish_job(&next).await?;
+    next.end_offer("Validated")?;
+    sync(&next, &first, &p)?;
+    let mut settings = first.settings();
+    let small = local(&p, &["review"]);
+    let mut large = small.clone();
+    large.id = "second".into();
+    large.model = "qwen3-1.7b-q8".into();
+    if let Endpoint::Local { worker } = &mut large.endpoint {
+        worker.model = large.model.clone();
+        worker.weights = std::env::var("KITHRAIL_PLANNER")?.into();
+    }
+    let interrupted = persistence::profile(&first.db, &p, &large)?;
+    let replacement = persistence::profile(&first.db, &p, &small)?;
+    settings.bindings.insert(large.id.clone(), large.clone());
+    settings.bindings.insert(small.id.clone(), small);
+    first.configure(settings)?;
+    first.pressure(reading(900));
+    let request = ComputeRequest {
+        review: true,
+        ..request(&p)
+    };
+    let preview = first.preview_compute(request.clone())?;
+    first.offer_compute(request, preview["approval"].as_str().unwrap())?;
+    let ready = probe(&first, "local", true);
+    first
+        .state
+        .lock()
+        .adapters
+        .insert(large.id.clone(), Arc::new(PendingUse(large)));
+    for iteration in 0..2 {
+        first.dispatch()?;
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                {
+                    let s = first.state.lock();
+                    let job = s.jobs.values().next().context("missing initial review")?;
+                    ensure!(
+                        job.agent.as_ref() == Some(&interrupted),
+                        "unexpected initial reviewer"
+                    );
+                    if s.progress.get(&job.key).is_some_and(|p| p.phase.is_some()) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let busy = if iteration == 0 {
+            Health {
+                cpu_pct: 99,
+                ..reading(900)
+            }
+        } else {
+            Health {
+                gpu_pct: Some(99),
+                ..reading(900)
+            }
+        };
+        first.pressure(busy);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !first.state.lock().jobs.is_empty() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+        // A missing GPU sample after a load spike keeps the gate closed.
+        // Supply a real low reading at both ends of the quiet interval.
+        let quiet = Health {
+            gpu_pct: Some(0),
+            ..reading(900)
+        };
+        first.pressure(quiet.clone());
+        first.dispatch()?;
+        assert!(first.state.lock().jobs.is_empty(), "cooldown was bypassed");
+        assert!(first.db.view(&p)?.candidates[&key].reviews.is_empty());
+        assert_eq!(ready.calls.load(Ordering::SeqCst), 0);
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        first.pressure(quiet);
+    }
+    finish_job(&first).await?;
+    let v = first.db.view(&p)?;
+    let votes = &v.candidates[&key].reviews;
+    assert_eq!(votes.len(), 1, "{:?}", first.state.lock().feed);
+    assert!(votes[&replacement].approve);
+    assert!(!votes[&replacement].reruns.is_empty());
+    assert!(!votes.contains_key(&interrupted));
+    assert_eq!(ready.calls.load(Ordering::SeqCst), 1);
+    assert!(first.db.allowances()?.is_empty());
+    assert_eq!(first.offer_status()?["summary"]["reviews"], 1);
+    first.end_offer("Finished")?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "private Linux checks, two approved local model bindings and scripted review replies"]
 async fn missing_evidence_yields_to_another_model_even_after_restart() -> Result<()> {
     let Scenario {

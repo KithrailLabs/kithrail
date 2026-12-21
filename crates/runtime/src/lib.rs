@@ -2,7 +2,7 @@
 //! Local capacity, credentials, filesystem permissions and billing stay here.
 use anyhow::{Context, Result, bail, ensure};
 use kithrail_core::*;
-use kithrail_inference::{Health, Monitor};
+use kithrail_inference::{Contribution, Health, Monitor};
 use kithrail_providers::{Completion, Endpoint, Prompt, Provider, Update};
 use kithrail_store::Store;
 use kithrail_sync::Peer;
@@ -784,15 +784,23 @@ impl Runtime {
         let at = now();
         let mut limited = vec![];
         let mut interrupted_connections = Vec::new();
+        let mut interrupted_reviews = Vec::new();
         for job in state.jobs.values() {
-            if job.blocked(config, &state.health, at).is_some() {
-                if state.health.memory_retry_secs > 0
-                    && job.local()
+            if let Some(reason) = job.blocked(config, &state.health, at) {
+                let generating = job.local()
                     && !job.token.is_cancelled()
                     && state
                         .progress
                         .get(&job.key)
-                        .is_some_and(|p| p.phase.is_some())
+                        .is_some_and(|p| p.phase.is_some());
+                if generating
+                    && matches!(job.op, Operation::Review { .. })
+                    && matches!(reason, Contribution::CPU_LIMIT | Contribution::GPU_LIMIT)
+                {
+                    interrupted_reviews.push(job.key.clone());
+                }
+                if state.health.memory_retry_secs > 0
+                    && generating
                     && let Some(p) = &job.provider
                 {
                     let b = p.binding();
@@ -821,6 +829,9 @@ impl Runtime {
             .cloned()
             .collect();
         let until = at + (2 * u64::from(state.health.memory_retry_secs)).max(90);
+        for key in interrupted_reviews {
+            workflow::review_retry::interrupted(&mut state.retry, &key, at);
+        }
         for id in interrupted_connections {
             state
                 .retry

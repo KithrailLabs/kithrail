@@ -3,6 +3,8 @@ use kithrail_providers::{Binding, Payment};
 use kithrail_scheduler::{Capacity, DispatchRank, WorkStep, can_review, experience, matched_queue};
 use std::collections::BTreeSet;
 
+pub(super) mod review_retry;
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Operation {
@@ -1033,7 +1035,9 @@ impl Runtime {
             let Some(pick) = focus.select(&node, ranked_at, &coverage, &choices) else {
                 break;
             };
-            let (rank, job) = choices.remove(pick.index);
+            let chosen = review_retry::prefer_available(&choices, pick.index, &delayed, ranked_at);
+            let switched = chosen != pick.index;
+            let (rank, job) = choices.remove(chosen);
             let need = job.load(vm_limit);
             let mut inner = self.state.lock();
             // Focus can change while bids are being collected. Already
@@ -1092,6 +1096,13 @@ impl Runtime {
             reservations = inner.reservations.clone();
             inner.jobs.insert(job.key.clone(), job.clone());
             drop(inner);
+            if switched {
+                self.activity(
+                    &job.project,
+                    "Two interrupted reviews on this device. Another eligible local model is checking the same proposal independently.",
+                    false,
+                );
+            }
             if let Some((kind, _)) = rank.queue() {
                 coverage.started(&job, kind);
             }

@@ -23,11 +23,14 @@ Use the [verification setup](verification.md#repeat-the-tests), a private tempor
 cargo test --locked -p kithrail-runtime --lib trials::reports::panel
 cargo test --locked -p kithrail-runtime --lib independence::
 cargo test --locked -p kithrail-runtime --lib outcomes::tests::
+cargo test --locked -p kithrail-runtime --lib tests::review_retry::
 cargo test --locked -p kithrail-runtime --lib -- --ignored --exact tests::parallel_edits_are_rechecked_after_one_lands
 cargo test --locked -p kithrail-runtime --lib -- --ignored --test-threads=1 --nocapture tests::volunteers::
 cargo test --locked -p kithrail-runtime --lib -- --ignored --test-threads=1 --nocapture tests::search::search_rejection_credit_handoff_and_recovery
 cargo test --locked -p kithrail-runtime --lib -- --ignored --test-threads=1 --nocapture tests::mixed::mixed_team_keeps_working_with_an_unsettled_planner
 ```
+
+The volunteer tests include two interruptions during one local review. The node must wait for fresh, low CPU and GPU readings before changing reviewers. Only the replacement signs a vote, after its own guest checks. The test checks that no charge or failed assessment was attributed to the interrupted reviewer.
 
 The parallel edits test opens two routes in a disposable repository. Both proposals pass against the same original timetable. The report keeps them separate. Integrating the first invalidates the other proposal. The agent reapplies that edit and obtains new validation and two new reviews against the revised base. All three fresh checks must show both routes opening at six. The final report must verify both integrations and leave deployment unobserved.
 

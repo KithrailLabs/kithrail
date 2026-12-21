@@ -192,6 +192,11 @@ impl Default for Contribution {
     }
 }
 impl Contribution {
+    /// Waiting for a quiet sample after a load stop must not count as a
+    /// fresh interruption.
+    pub const CPU_LIMIT: &'static str = "CPU limit";
+    pub const GPU_LIMIT: &'static str = "GPU limit";
+
     pub fn check(&self) -> Result<()> {
         self.provider_slots.check()?;
         ensure!(
@@ -253,13 +258,13 @@ impl Contribution {
             return Some("Waiting for inactivity");
         }
         if h.cpu_pct >= self.max_cpu_percent && self.max_cpu_percent < 100 {
-            return Some("CPU limit");
+            return Some(Self::CPU_LIMIT);
         }
         if local
             && self.max_gpu_percent < 100
             && h.gpu_pct.is_some_and(|p| p >= self.max_gpu_percent)
         {
-            return Some("GPU limit");
+            return Some(Self::GPU_LIMIT);
         }
         if self.max_cpu_percent < 100 && h.cpu_pressure.is_some() {
             return Some("Waiting for CPU load to settle");

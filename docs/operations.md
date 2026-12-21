@@ -585,6 +585,8 @@ For Codex, Kithrail requests a final answer without progress narration, disables
 
 Review guests exit after their checks complete. If a local interruption occurs during inference, a reviewer may resume their own complete passing reruns for 30 minutes. The private checkpoint contains encrypted evidence references. A changed candidate, project policy, local grant, VM image, tool cache or reviewer forces fresh checks. Missing or failed evidence cannot be reused. The reviewer still has to evaluate the change. Backup recovery clears these checkpoints.
 
+If CPU or GPU load interrupts the same local review twice within 30 minutes, the device first waits for load to settle. For the next 15 minutes it prefers another eligible free local reviewer for the same proposal with an equal or smaller memory requirement. The new reviewer runs independent checks. The original reviewer can retry if there is no suitable alternative. This preference stays on the device, clears on restart and leaves the approval rules unchanged. Resuming use of the computer stops idle work without counting against a reviewer.
+
 The local allowance limits **invocations**. A retry, independent review or profile request can consume an invocation. The reserve starts at 20% including a 5% emergency allowance. Confirmed windows allow gradual release near reset. Unknown windows remain conservative. Authorizations expire. The daemon never enables provider billing or reloads an account.
 
 ### Metered accounts

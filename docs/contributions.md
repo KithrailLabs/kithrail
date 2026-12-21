@@ -54,10 +54,29 @@ The second command fails for changed evidence, a changed gate, a different candi
 
 The separate Kithrail Network testnet can verify the same file. An explicitly linked test project can store an encrypted private copy and anchor a scoped fingerprint. The testnet never receives this device's signing secret. Anchoring has no effect on project authority, agent selection, payment or integration. The app has no ledger dependency, and the daemon never dispatches receipts to a network automatically.
 
+## Objective observations
+
+Use a dedicated test project and ask every participant before sharing an observation outside the project. A project member's candidate receipt expresses one observer's view. The optional objective exchange requires independently signed observations about the same complete result.
+
+1. Pause the project, disable publication, [verify the operator groups](project-controls.md#assign-independent-operators) and resume. The roster must include the owner and at least four distinct eligible operators. The statement supports up to 128 device identities. Devices under common control count once.
+2. Have the owner export the brief before any external funding. The brief binds the project scope, instruction revision, goal, policy and operator mapping. Review it over a trusted channel and agree on the exact deliverable. Keep it private.
+3. The optional testnet returns a request fingerprint. Share that exact value with the authorized observers. Run the work through the normal development and review gates. Nothing in this exchange grants compute or publication.
+4. Each observer synchronizes the project and reruns the local evidence inspection before signing. Use a separate output filename on each device. A missing proof, a changed policy, an incomplete task, an open finding challenge or a conflicting reviewer blocks a complete observation.
+5. Transfer only the signed files to the authorized recipient through a private channel. The recipient checks the signatures against the agreed owner, roster, challenge and result. Recheck the current project before integration. A valid signature by itself cannot prove that a reviewer was honest or that an observer is still authorized.
+
+```sh
+kithraild contribution brief PROJECT OBJECTIVE --output "$PRIVATE_DIR/brief.json"
+kithraild contribution attest PROJECT OBJECTIVE --challenge REQUEST --output "$PRIVATE_DIR/observation.json"
+```
+
+A single task can be attested as a verified proposal. A multi-task objective requires all deliveries to be integrated or accepted documents. An observation covers at most 128 tasks and is subject to the private export size limit. It distinguishes repository integration from proposal acceptance. It does not claim deployment.
+
+These files disclose device keys **only in public form**, operator relationships, commitments to work and evidence, findings and voting information. A recipient may correlate them with other records. They omit code, project names, instruction text, raw evidence and provider credentials. Keep the actual proofs on authorized peers and in backups. They are needed to reproduce a finding or contest its credit.
+
 ## Reproduce the integration test
 
 ```sh
 cargo test --locked -p kithraild --test contribution
 ```
 
-The tests create isolated stores with synthetic work. They check that a blocking review survives an event replay and still prevents acceptance. They also drive the daemon over its private Unix socket, verify rejection of altered content, reopen the result and check offline verification. For interoperability testing, set `KITHRAIL_TEST_RECEIPT_OUT` to a new private filename in a temporary folder. Only the fresh synthetic receipt is written there.
+The tests create isolated stores with synthetic work. They check that a blocking review survives an event replay and still prevents acceptance. They also drive the daemon over its local control channel, verify rejection of altered content, reopen the result and check offline verification. For interoperability testing, set `KITHRAIL_TEST_RECEIPT_OUT` to a new private filename in a temporary folder. Only the fresh synthetic receipt is written there.

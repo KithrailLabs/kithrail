@@ -2,6 +2,8 @@
 
 This guide covers the v1 preview. For the full desktop walkthrough, [try the coding example](getting-started.md#try-one-coding-task) or [move a first task](getting-started.md#move-a-first-task) in proposal mode. Check [what has been exercised](verification.md) before granting ongoing access. Keep the software, model worker and guest image from the same build together.
 
+See the [native build matrix](native-builds.md) for architecture coverage and the [project controls](project-controls.md) for idle guest offers, independent operators and evidence recovery.
+
 ## Installed files and profiles
 
 | Platform | Programs | Profile | Packaged resources |

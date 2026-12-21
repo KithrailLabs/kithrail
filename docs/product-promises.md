@@ -6,6 +6,8 @@ The first five promises describe what you should be able to delegate. They draw 
 
 The examples and acceptance tests describe the experience we want. The [verification record](verification.md#what-is-ready-for-a-first-project) covers what the preview has demonstrated so far. The [V2 proposal](v2-scope.md#contribution-history-and-optional-crypto-rewards) keeps payments optional. All reward tests here use simulated funds.
 
+[Test each promise](promise-verification.md) against the runtime and its isolation boundary. [Project controls](project-controls.md) covers the operator decisions behind those tests.
+
 ## One objective, one night
 
 Imagine giving Kithrail this request before closing the dashboard.

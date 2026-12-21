@@ -69,7 +69,7 @@ Start with reviewed proposals or authorize a trusted publisher to merge changes 
 
 ## Try the preview
 
-**Kithrail is in development for Apple Silicon Macs and x86-64 Linux, including headless Linux workers.** The current preview supports supervised work in proposal mode.
+The [native build matrix](docs/native-builds.md) covers Windows and Linux on ARM64 and x86-64, plus Apple Silicon macOS. Windows peers can coordinate work. For isolated execution, start with an Apple Silicon Mac or an x86-64 Linux worker. Headless Linux is supported. Start your own project in proposal mode.
 
 Try the included coding exercise without a provider login or a personal repository. In a [recorded run](docs/verification.md#exercised-paths), **four local models** fixed a Python bug. A validator and two independent reviewers each ran **64 cases** in a fresh private VM.
 
@@ -85,5 +85,5 @@ Try the included coding exercise without a provider login or a personal reposito
 | --- | --- |
 | **Operate** | [Desktop walkthrough](docs/getting-started.md) · [Project setup](docs/operations.md#run-a-project) · [Linux workers](docs/operations.md#linux-host-setup) · [Upgrades](docs/operations.md#upgrade-an-existing-node) · [Recovery](docs/operations.md#backup-and-recovery) |
 | **Build** | [Rust runtime](crates/runtime) · [Scheduler](crates/scheduler) · [Local inference](workers/inference) · [Peer sync](crates/sync) · [Tauri and Svelte dashboard](desktop) |
-| **Verify** | [Test results](docs/verification.md) · [Security and review policy](docs/security.md#review-and-integration) · [Third-party notices](docs/THIRD_PARTY.md) |
+| **Verify** | [Ten promises in practice](docs/promise-verification.md) · [Test results](docs/verification.md) · [Security and review policy](docs/security.md#review-and-integration) · [Third-party notices](docs/THIRD_PARTY.md) |
 | **Look ahead** | [Proposed v2 scope](docs/v2-scope.md) for mobile peers, on-device models and decentralized accounts |

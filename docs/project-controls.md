@@ -1,0 +1,67 @@
+# Project controls
+
+You can use all these controls without a wallet or a settlement service. Use a private project you control for the first exercise. Supply real IDs from your daemon in place of the uppercase placeholders. The command examples assume a trusted local `kithraild` serving your own profile.
+
+## Check a handoff
+
+Open the objective in the dashboard or run the following commands.
+
+```sh
+kithraild status --project PROJECT
+kithraild outcome PROJECT OBJECTIVE
+kithraild outcome PROJECT OBJECTIVE --after TASK
+kithraild status --project PROJECT --focus CANDIDATE
+```
+
+The outcome report reopens local evidence. It includes the instruction revision, outstanding work, decisions, failed attempts, current proposal, checks, reviews, available measurements and local allowance holds. Use the returned `next` cursor to request another page. Counts apply to that page. Compare `snapshot` between requests and start over if it changes. An encrypted reference without readable evidence does not establish a passing result.
+
+A verified proposal can still need a publisher. A recorded integration is a separate event. Deployment stays unobserved. Open the original checks and their protected expectations before deciding what to ship.
+
+A reviewer has a bounded number of opportunities to cite evidence. If the reviewer exhausts those prompts, the device records a local hold for that model and candidate. No vote is issued. The dispatcher can try another eligible model immediately. The hold survives restart. A genuine failed check still blocks the candidate. Interrupted work can reuse its own complete passing reruns for up to 30 minutes while the inputs, reviewer and environment match.
+
+To authorize another attempt after inspecting the issue, open **Reviews**, select the candidate and use **Retry with …**. The terminal equivalent uses the current `hold` from `review_queue[CANDIDATE].local`.
+
+```sh
+kithraild retry-review PROJECT CANDIDATE AGENT --expected HOLD
+```
+
+A previous hold cannot authorize a later retry. This removes one local hold. It grants no new provider, account or project authority.
+
+## Offer a guest for an hour
+
+1. [Join the project](operations.md#connect-a-second-device) with a trusted execution grant. The host needs a compatible isolated guest. Review the authorized project inputs. An administrator of the receiving device can inspect anything delivered there.
+2. Select the shared snapshot in environment setup. Wait for all required objects. Stop regular work on this device. A local checkout or a snapshot containing Git metadata cannot be used for this offer.
+3. In **Control center → Offer idle compute**, set the minutes and cores. Start with checks only. The optional local review setting uses previously authorized, registered CPU models. Check the paths, disk, transfers, memory, idle threshold and time window in the preview.
+4. Confirm the offer. Use **End offer now** to stop. Inspect the last signed results, interrupted job count, worker time and guest transfers on the same panel.
+
+```sh
+kithraild volunteer offer PROJECT --minutes 60 --cores 1
+kithraild volunteer offer PROJECT --minutes 60 --cores 1 --confirm APPROVAL
+kithraild volunteer status
+kithraild volunteer end
+```
+
+For local reviews add `--review` to both offer commands. Each offer allows one guest for 1 to 1,440 minutes, within the device's CPU limit. It waits for AC power, at least ten minutes of inactivity and the owner's schedule. A return to activity interrupts work. Stop, expiry, restart, pause or a change of approved snapshot or authorization ends the offer. It cannot grant publication, enable a paid provider or enroll the device in other projects. Membership and synchronization persist until changed separately.
+
+## Assign independent operators
+
+For public work, verify who controls each device and who benefits from the result. Only the project owner can sign the grouping. In **Control center → Project permissions** pause the project, withdraw publication authority and reconcile pending operations. Open **Review independence**, group related devices, exclude conflicts, preview the changes and sign. This rotates the project keys and invalidates outstanding approvals. Re-enable publication separately after reviewing the new scope.
+
+```sh
+kithraild review-groups PROJECT
+kithraild review-groups PROJECT --group LAPTOP,DESKTOP --group BUILDER --group REVIEW_A --group REVIEW_B
+```
+
+Repeat the preview command with `--confirm APPROVAL` to apply the exact grouping. Unassigned or excluded devices cannot provide independent validation or reviews. A routine public change needs at least four distinct eligible operators across authorship, validation and two approvals. Disagreement, multiple authors and high-risk work may require more. This is an owner attestation. It cannot discover undisclosed common control.
+
+## Verify project copies
+
+Use **Control center → Delivery and recovery → Verify local files** or `kithraild verify-holdings PROJECT`. This authenticates the locally retained objects required by the current view. The next sync carries a signed summary. Check the age and scope of each acknowledgement. A receipt for pause delivery cannot prove the remote process exited. A previous successful read cannot guarantee future storage.
+
+Keep a separate [encrypted backup and recovery key](operations.md#backup-and-recovery). Test recovery before retiring the last intact device. Restored profiles require fresh execution and account enrollment.
+
+## Collect independent evidence
+
+Inspect [model discovery and licensing](models.md) with `kithraild model-trials show PROJECT`. The signed comparisons identify the exact files, benchmark, hardware, sample count and unsafe results. Request independent evaluations before trusting sparse evidence. A signed recommendation alone cannot grant a model download, a license or access to project inputs.
+
+For an optional external reward experiment, see [signed observations](contributions.md#objective-observations). Use an independent test network. The app does not read wallets, send transactions, subscribe to balances or use payment status to rank technical work.

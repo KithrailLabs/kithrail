@@ -2,6 +2,8 @@
 
 This v1 preview includes historical results from earlier development builds. Reproduce the relevant checks on the revision you plan to deploy. A working workflow on one Mac and a Linux emulator does not establish production readiness on other computers. The tests below use temporary profiles, encrypted stores and disposable checkouts. No provider login, overage, live project commit or real GitHub merge is part of these checks.
 
+Start with [the ten acceptance scenarios](promise-verification.md). Check [the native matrix](native-builds.md) for the exact architecture and [the release gates](#stable-release-gates) for the hardware, provider and long-running checks that remain separate.
+
 ## Team recommendations and background discovery
 
 The runtime tests exercise a consent change, idle and power interruption, a transfer that survives a restart, cache cleanup, stale license approvals, reviewer disagreement and signed evidence delivery over loopback QUIC. A duplicate pull produces one report. The second device receives no weight file, download grant or local performance credit. Revoking the reporter removes the suggestion. Trusted peers outside the recent synchronization window stop counting toward current coverage.
@@ -265,12 +267,12 @@ python3 -B scripts/verify_install.py "$NEW_PACKAGE" --headless --crash-guest --c
 python3 -B scripts/verify_install.py "$OLD_PACKAGE" --headless --draft --upgrade-to "$NEW_PACKAGE"
 ```
 
-For the following examples, set `BIN` to the installed program directory, `KITHRAIL_VM` to `$BIN/kithrail-vm`, `KITHRAIL_IMAGE` to the approved image directory, `KITHRAIL_WORKER` to `$BIN/kithrail-model` and `KITHRAIL_WEIGHTS` to the exact bundled Qwen3 0.6B Q8_0 file. The integration fixtures need a full tool layer and a working virtualization backend. The opt-in Rust registry fixture uses one public download. Run it separately only when that transfer is authorized.
+For the following examples, set `BIN` to the installed program directory, `KITHRAIL_VM` to `$BIN/kithrail-vm`, `KITHRAIL_IMAGE` to the approved image directory, `KITHRAIL_WORKER` to `$BIN/kithrail-model` and `KITHRAIL_WEIGHTS` to the exact bundled Qwen3 0.6B Q8_0 file. The integration fixtures need a full tool layer and a working virtualization backend. Set `KITHRAIL_PLANNER` to the approved Qwen3 1.7B Q8_0 file for the second local reviewer. See [the promise checks](promise-verification.md) for the private handoff and offline-only alternatives. The opt-in Rust registry fixture uses one public download. Run it separately only when that transfer is authorized.
 
 ```sh
 cargo test --locked -p kithrail-isolation --test protection -- --ignored --nocapture
 cargo test --locked -p kithrail-isolation --test appliance -- --include-ignored --test-threads=1 --skip actual_tool_layer --skip actual_pilot_source_transfer
-cargo test --locked -p kithrail-runtime --lib -- --include-ignored --test-threads=1 --skip pinned_crate_is_cached --skip pinned_kithrail --skip broad_planning_probe --skip reviewer_challenge --skip model_driven_publication
+cargo test --locked -p kithrail-runtime --lib -- --include-ignored --test-threads=1 --skip pinned_crate_is_cached --skip pinned_kithrail --skip broad_planning_probe --skip reviewer_challenge --skip model_driven_publication --skip verified_search_during_optional_outage --skip public_trial_retention_and_restart
 cargo test --locked -p kithrail-inference --lib benchmark_and_interrupt -- --ignored --nocapture
 cargo test --locked -p kithrail-inference --lib worker_stops_on_controller_loss -- --ignored --nocapture
 ```

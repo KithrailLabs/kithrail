@@ -72,7 +72,7 @@ jobs:
       - name: Verify installed guides, licenses, peer trials and guest workspaces
         if: runner.os == 'Linux'
         working-directory: scripts
-        run: python3 -B -m unittest test_package_guides test_fleet test_self_workspaces test_backlog
+        run: python3 -B -m unittest test_package_guides test_fleet test_self_workspaces test_backlog test_host_kit
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
@@ -149,6 +149,12 @@ jobs:
           --test contribution --test headless -- --test-threads=1
       # The isolated local worker has its own lockfile. Release the application
       # artifacts first so both builds fit the standard hosted runner.
+      - name: Test private Firecracker guests when the Linux runner provides KVM
+        if: >-
+          matrix.target == 'x86_64-unknown-linux-gnu' && runner.environment == 'github-hosted' &&
+          github.repository == 'KithrailLabs/kithrail' && github.event_name == 'push'
+        timeout-minutes: 15
+        run: bash scripts/check_hosted_kvm.sh
       - name: Build and test the separate CPU inference worker
         if: runner.os != 'Windows'
         shell: bash

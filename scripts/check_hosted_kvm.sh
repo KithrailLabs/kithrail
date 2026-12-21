@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Exercise the installed Linux boundary on a fresh GitHub-hosted VM only.
+# No pull request code, user profiles, provider clients or repository tokens.
+set -euo pipefail
+if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ||
+      ${GITHUB_EVENT_NAME:-} != push || ${GITHUB_REPOSITORY:-} != KithrailLabs/kithrail ||
+      ${RUNNER_OS:-} != Linux || ${RUNNER_ARCH:-} != X64 ||
+      ( ${GITHUB_REF:-} != refs/heads/ci/native-builds && ${GITHUB_REF:-} != refs/heads/main ) ]]; then
+    echo "Use the host kit on a dedicated Linux machine. This check is only for disposable hosted builds." >&2
+    exit 2
+fi
+
+if [[ ! -c /dev/kvm ]]; then
+    echo "::notice::This hosted runner lacks /dev/kvm. No guest ran."
+    echo "**KVM unavailable** on this hosted runner. Only compilation and host tests ran." >> "$GITHUB_STEP_SUMMARY"
+    exit 0
+fi
+[[ $(id -u) != 0 && -d /run/systemd/system && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+work=$(mktemp -d "$RUNNER_TEMP/kithrail-guest.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+export TMPDIR="$work"
+target=x86_64-unknown-linux-gnu
+guest=x86_64-unknown-linux-musl
+
+# Assemble unprivileged. Use only the pinned Alpine image and musl guest.
+sudo -n apt-get install -y --no-install-recommends libarchive-tools 7zip zstd
+rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "$guest"
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+    cargo build --locked --target "$guest" -p kithrail-guest
+python3 -B scripts/build_guest.py --arch x86_64 --binary "target/$guest/debug/kithrail-guest" \
+    --output "$work/image" --cache "$work/alpine"
+cargo test --locked --target "$target" --workspace --test appliance --no-run --message-format=json > "$work/build.json"
+tests=$(jq -esr '[.[] | select(.reason=="compiler-artifact" and .target.name=="appliance" and .executable) |
+    .executable] | unique | if length==1 then .[0] else error("expected one appliance test") end' "$work/build.json")
+[[ -x $tests ]]
+
+# Verify the release before reading it. The root installer independently
+# verifies the two individual programs and all guest image files.
+version=v1.18.0
+archive=1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd
+firecracker=b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba
+jailer=ddadbaa15b5c942271a83b7040ca7259c8ccf92a9e08d44cce0b86fa407ba460
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 120 --max-filesize 16000000 \
+    "https://github.com/firecracker-microvm/firecracker/releases/download/$version/firecracker-$version-x86_64.tgz" \
+    -o "$work/release.tgz"
+printf '%s  %s\n' "$archive" "$work/release.tgz" | sha256sum --check
+for name in firecracker jailer; do
+    tar xOzf "$work/release.tgz" "release-$version-x86_64/$name-$version-x86_64" > "$work/$name"
+done
+
+# Fresh root-owned staging, with no writable ancestors. Never grant the
+# test process KVM access. It must use the ordinary socket and host policy.
+kit=$(sudo -n mktemp -d /root/kithrail.XXXXXXXX)
+sudo -n install -d -m 0755 "$kit/image"
+sudo -n install -m 0644 packaging/linux/install-host.py packaging/linux/kithrail-guest{.socket,@.service} "$kit/"
+sudo -n install -m 0755 "target/$target/debug/kithrail-vm" "$work/firecracker" "$work/jailer" "$kit/"
+sudo -n install -m 0444 "$work/image/"{kernel,image.json,initramfs.gz} "$kit/image/"
+sudo -n groupadd --system kithrail
+sudo -n /usr/bin/python3 -I -B "$kit/install-host.py" install \
+    --firecracker "$kit/firecracker" --firecracker-sha256 "$firecracker" \
+    --jailer "$kit/jailer" --jailer-sha256 "$jailer" --uid-start 1200000000 --slots 1
+sudo -n systemctl start kithrail-guest.socket
+# Called by the EXIT trap, including after a failed guest test.
+# shellcheck disable=SC2329
+finish() {
+    local result=$?
+    if ((result != 0)); then
+        sudo -n journalctl --no-pager --lines=40 -u 'kithrail-guest@*.service' || true
+    fi
+    sudo -n systemctl stop kithrail-guest.socket
+    rm -rf -- "$work"
+}
+trap 'finish' EXIT
+
+# The runner image, installed services and staging tree are discarded with
+# the VM. The guest should never see the host-only environment marker.
+sudo -n /usr/bin/setpriv --reuid="$(id -u)" --regid=kithrail --clear-groups --no-new-privs \
+    /usr/bin/env -i PATH=/usr/bin:/bin HOME="$work" TMPDIR="$work" HOME_ACCESS_TOKEN=host-only-marker \
+    KITHRAIL_VM=/usr/local/libexec/kithrail/kithrail-vm KITHRAIL_IMAGE=/var/lib/kithrail/image \
+    "$tests" --ignored --exact actual_private_guest actual_installation_diagnostic --test-threads=1 --nocapture \
+    | tee "$work/results"
+grep -Fq 'test result: ok. 2 passed; 0 failed' "$work/results"
+for _ in {1..50}; do
+    remaining=$(sudo -n find /var/lib/kithrail/jails -mindepth 1 -name 'job-*' -print -quit)
+    if [[ -z $remaining ]]; then
+        echo "**KVM passed** with the installed jailer, private edits and fresh guest recovery." >> "$GITHUB_STEP_SUMMARY"
+        exit 0
+    fi
+    sleep 0.2
+done
+echo "A temporary jail remained after guest shutdown." >&2
+exit 1

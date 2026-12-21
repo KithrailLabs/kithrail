@@ -30,6 +30,14 @@ Each runner checks that a native resource sample arrives inside the daemon’s 7
 
 The worker’s development profile optimizes the locked `gemm-f16` kernel separately. The generic Linux ARM64 build can then keep both the baseline path and the path selected on processors with half-precision arithmetic. Avoid adding a global CPU feature flag when reproducing the job.
 
+### Check Linux guest isolation
+
+On pushes to this repository, the standard GitHub-hosted Linux x86-64 job checks for `/dev/kvm`. Read the step summary for this result. GitHub treats [nested virtualization as experimental](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners). A runner without KVM reports that it did not exercise a guest. A failed launch on a runner with KVM fails the job.
+
+The [hosted check](../scripts/check_hosted_kvm.sh) builds the musl guest, verifies the pinned Alpine images and checks both the release archive and individual binaries from [Firecracker 1.18.0](https://github.com/firecracker-microvm/firecracker/releases/tag/v1.18.0). It installs a single jail slot on the disposable runner. An unprivileged test process uses the regular socket service. The tests verify a private edit, host file and environment separation, loopback-only networking and a second boot with fresh storage. The job checks for leftover jails. It uses no project checkout inside the guest or provider credentials.
+
+Pull requests, self-hosted runners and other repositories skip this step. Use the [Linux installation procedure](operations.md#linux-host-setup) to qualify the actual worker separately.
+
 ## What a passing job means
 
 These are development builds. The jobs do not sign or distribute packages, run model generation, start a desktop session or require hardware virtualization. The tests use no provider accounts. Use the [release checks](verification.md#stable-release-gates) before distributing builds.

@@ -23,6 +23,16 @@ export type Dialog = 'trials' | 'providers' | 'allocation' | 'licenses' | 'ollam
 export type Role = 'owner' | 'maintainer' | 'contributor' | 'executor';
 export interface Device {id:string; encryption:string; endpoint:string}
 export interface Grant {device:Device;role:Role;expires:number;trusted:boolean}
+export function evaluationBlock(data:Snapshot,device=data.device.id):string {
+  const grant=data.policy?.grants[device];
+  if(!grant?.trusted||grant.role==='contributor'||(grant.expires&&grant.expires<=data.time))
+    return 'This device needs active, trusted execution access to sign checks and reviews.';
+  const roster=data.policy?.public_reviews;
+  if(!roster)return '';
+  const operator=roster.operators[device];
+  if(!operator)return 'Ask the project owner to assign this device to an operator before offering checks or reviews.';
+  return roster.excluded.includes(operator)?'The project owner excluded this operator from checks and reviews.':'';
+}
 export interface WorkerRoles {
   agents:number;planners:number;authors:number;reviewers:number;independent:number;
   visual:number;assistants:number;discovery:number;covered:boolean
@@ -232,6 +242,7 @@ export const trialSkill={
 };
 export type SkillTrial=keyof typeof trialSkill;
 export interface LocalTeam {
+  held?:Record<string,string>;
   picks:{model:string;strength:SkillTrial;cached:boolean;bytes:number;ram_mib:number;history:number;reason:string}[];
   download_bytes:number;peers:number;reviewers:number;peer_strengths:SkillTrial[];memory_mib:number;problem:string|null;
 }

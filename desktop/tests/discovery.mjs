@@ -14,6 +14,7 @@ export function discoveryFixture(rpc){
   const score={correct:6,unsafe_approval:false,peak_mib:888,millis:1240};
   const report='e'.repeat(64),suite='f'.repeat(64);
   let decision=null,owner;
+  let heldModel;
   const expected=()=>revision?revision.toString(16).padStart(64,'0'):initialRevision;
   async function respond(request){
     if(request.op==='change_trial'){
@@ -38,6 +39,10 @@ export function discoveryFixture(rpc){
     }
     assert(!['setup_local','setup_team','contribute','setup_provider','import_ollama'].includes(request.op));
     const data=await rpc(request);
+    if(heldModel&&request.op==='status'&&data.view?.project===project){
+      data.local_team.held={[heldModel]:'Unsafe approval reported. Automatic recommendations are suspended.'};
+      data.local_team.picks=data.local_team.picks.filter(p=>p.model!==heldModel);
+    }
     if(request.op!=='status'||!data.view||data.view.project!==project||!prepared)return data;
     const t=data.model_trials;
     t.expected=expected();
@@ -94,8 +99,17 @@ export function discoveryFixture(rpc){
     assert.equal(await dialog().getByText(/memory floor · /).count(),before.local_team.picks.length);
     assert(!(await dialog().getByLabel(/Review ongoing model discovery/).isChecked()));
     await capture('local-recommendation');
+    // A peer report arrives after the picker has frozen its selection.
+    // Never replace the approved list silently or submit the stale team.
+    heldModel=before.local_team.picks[0].model;
+    await dialog().getByText(/Recommendations on hold/).waitFor();
+    await dialog().getByText(/Unsafe approval reported/).waitFor();
+    assert(await button('Enable local team').isDisabled());
+    assert.equal(await dialog().getByText(/memory floor · /).count(),before.local_team.picks.length);
     await click('One model');
-    await dialog().getByRole('combobox',{name:'Local model'}).waitFor();
+    await dialog().getByRole('combobox',{name:'Local model'}).selectOption(heldModel);
+    await dialog().getByText(/before choosing these weights manually/).waitFor();
+    heldModel=undefined;
     await save('Cancel');
     prepared=true;
     await page.setViewportSize({width:1040,height:710});

@@ -215,6 +215,7 @@ fn pick(
 pub(crate) struct Recommendation<'a> {
     pub view: &'a View,
     pub policy: &'a Policy,
+    pub holds: &'a ModelHolds,
     pub settings: &'a Settings,
     pub health: &'a Health,
     pub links: &'a Map<Link>,
@@ -271,6 +272,7 @@ impl Runtime {
         let Recommendation {
             view,
             policy,
+            holds,
             settings: s,
             health,
             links,
@@ -309,8 +311,13 @@ impl Runtime {
         }
         let local = view.spec.allowed_providers.contains("local");
         let mut rows = vec![];
+        let mut held = Map::new();
         let docs = view.spec.repos.is_empty();
         for model in models {
+            if let Some(reason) = holds.reason(&model.sha256) {
+                held.insert(model.name.clone(), reason);
+                continue;
+            }
             let cached = installed.contains(&model.name);
             if !local
                 || u64::from(model.ram_mib) > memory
@@ -368,6 +375,10 @@ impl Runtime {
             Some("Waiting for a memory reading")
         } else if !local {
             Some("The project does not allow local models")
+        } else if picks.is_empty() && !held.is_empty() {
+            Some(
+                "No eligible recommendation. Check model comparisons and device limits in Resources.",
+            )
         } else if picks.is_empty() {
             Some(
                 "No available model fits the license, memory and storage limits. Review limits or import a compatible model.",
@@ -376,7 +387,7 @@ impl Runtime {
             None
         };
         Ok(
-            json!({"picks":picks,"download_bytes":bytes,"peers":peers,"reviewers":reviewers,
+            json!({"picks":picks,"held":held,"download_bytes":bytes,"peers":peers,"reviewers":reviewers,
             "peer_strengths":peer_strengths,"memory_mib":memory,"problem":problem}),
         )
     }
@@ -514,6 +525,7 @@ mod tests {
             rt.recommend_team(Recommendation {
                 view,
                 policy,
+                holds: &ModelHolds::default(),
                 settings,
                 health: &Health {
                     total_mib,

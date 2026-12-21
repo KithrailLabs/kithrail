@@ -201,6 +201,7 @@ impl Runtime {
         };
         let mut selected_view = None;
         let mut selected_policy = None;
+        let mut validation = false;
         let mut peers = Map::new();
         for p in self.db.projects()? {
             let charter = self.db.charter(&p)?;
@@ -217,6 +218,11 @@ impl Runtime {
             let pending = self.db.pending(&p)?;
             let reason = focus::skipped(&settings, &view, grant, pending);
             allocation_preview.observe(&view, &allocation.policy, &jobs, projected_at, reason);
+            let coverage = inventory.inspect(&view, grant, policy);
+            let select = selected == Some(p.as_str()) || selected_view.is_none();
+            if select {
+                validation = coverage.validation;
+            }
             projects.push(ProjectSummary {
                 id: p.clone(),
                 name: if view.spec.name.is_empty() {
@@ -225,7 +231,7 @@ impl Runtime {
                     view.spec.name.clone()
                 },
                 role: grant.role,
-                coverage: inventory.inspect(&view, grant, policy),
+                coverage,
                 pending,
                 paused: view.paused,
                 tasks: current.len(),
@@ -252,7 +258,7 @@ impl Runtime {
                     json!({"endpoint":endpoint,"online":online,"last_sync":last}),
                 );
             }
-            if selected == Some(p.as_str()) || selected_view.is_none() {
+            if select {
                 compact = bytes > 2 * 1024 * 1024;
                 selected_policy = Some(policy.clone());
                 selected_view = Some(view);
@@ -791,6 +797,14 @@ impl Runtime {
             }
             hash.finalize().to_hex().to_string()
         });
+        // Verify each signed comparison once per snapshot. The panels and
+        // the local team picker must use the same evidence, even during sync.
+        let (comparisons, model_holds) = if let Some(view) = &selected_view {
+            let (summary, holds) = self.trial_summary(view, &settings)?;
+            (Some(summary), holds)
+        } else {
+            (None, trials::ModelHolds::default())
+        };
         let team = selected_view
             .as_ref()
             .zip(selected_policy.as_ref())
@@ -798,6 +812,7 @@ impl Runtime {
                 self.recommend_team(trials::team::Recommendation {
                     view,
                     policy,
+                    holds: &model_holds,
                     settings: &settings,
                     health: &health,
                     links: &links,
@@ -856,10 +871,6 @@ impl Runtime {
             .transpose()?;
         // Project history can contain many thousands of trial stamps and
         // reproduction records. The dashboard carries bounded summaries.
-        let comparisons = selected_view
-            .as_ref()
-            .map(|view| self.trial_report(view, &settings))
-            .transpose()?;
         if let Some(view) = selected_view.as_mut() {
             view.trials.clear();
             view.evaluation_panels.clear();
@@ -912,7 +923,7 @@ impl Runtime {
         };
         let local = json!({
             "replicated_input":replicated_input,"example":example,"suggested_objective":suggested_objective,"relocation":settings.relocation()?,
-            "installation":installation,"cargo":cargo,"cargo_problem":cargo_problem,"package_bytes":self.db.package_usage()?,"local_backend":self.local_backend(),"catalog":models,"ollama":labels,"model_licenses":licenses,"installed":installed,"upgrade_backup":self.db.upgrade_backup()?,"restored_at":self.db.local::<u64>("restored-at")?,"accounts":accounts,"account_usage":account_usage,"bindings":bindings,"contribution":limits,"validation":enrolled && selected_view.as_ref().and_then(|v|settings.projects.get(&v.project)).is_some_and(|a|a.validation),"assigned":selected_view.as_ref().is_some_and(|v|settings.projects.contains_key(&v.project)),"enrolled":enrolled,"shared_sources":shared_sources,"vm":vm,"disk_bytes":storage,"artifact_bytes":self.db.cache_usage()?,"cache_disk_allowance":self.db.cache_disk_allowance()?,"cache_mib":settings.max_cache_mib,"sync_mib":settings.max_sync_mib,
+            "installation":installation,"cargo":cargo,"cargo_problem":cargo_problem,"package_bytes":self.db.package_usage()?,"local_backend":self.local_backend(),"catalog":models,"ollama":labels,"model_licenses":licenses,"installed":installed,"upgrade_backup":self.db.upgrade_backup()?,"restored_at":self.db.local::<u64>("restored-at")?,"accounts":accounts,"account_usage":account_usage,"bindings":bindings,"contribution":limits,"validation":validation,"assigned":selected_view.as_ref().is_some_and(|v|settings.projects.contains_key(&v.project)),"enrolled":enrolled,"shared_sources":shared_sources,"vm":vm,"disk_bytes":storage,"artifact_bytes":self.db.cache_usage()?,"cache_disk_allowance":self.db.cache_disk_allowance()?,"cache_mib":settings.max_cache_mib,"sync_mib":settings.max_sync_mib,
             "guest_tools":guest_tools,"guest_gaps":guest_gaps,"guest_issue":guest_issue,"host_limits":doctor::host_limits().ok().flatten(),"baseline":baseline,"baseline_key":baseline_key,"resource_limits":resource_limits,"limits_hash":settings.limits_hash(),"blocked":limits.blocked(&health,now(),true),
             "automatic_guest_blocked":limits.automatic_guest_blocked(&health,now(),false),"missing":missing,"recommendations":recommendations
         });

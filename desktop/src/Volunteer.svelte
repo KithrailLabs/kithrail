@@ -1,10 +1,11 @@
 <script lang="ts">
   import {Clock3, HandHeart} from '@lucide/svelte';
-  import {idleDuration, size, short, type ComputePreview} from './client';
+  import {evaluationBlock, idleDuration, size, short, type ComputePreview} from './client';
   import type {Desk} from './workspace.svelte';
   let {ws}:Desk=$props();
   let d=$derived(ws.data!);
   let offer=$derived(d.volunteer);
+  let blocked=$derived(evaluationBlock(d));
   let history=$derived(offer?.summary);
   let minutes=$state(60);
   let cores=$state(1);
@@ -55,6 +56,8 @@
       <p>Lend a private guest to <strong>{ws.current?.name}</strong> for a fixed time. The guest can run required checks on the shared project. No wallet, subscription, publishing or host checkout access.</p>
       {#if ws.view?.paused}
         <small>Resume this project before offering compute.</small>
+      {:else if blocked}
+        <small>{blocked}</small>
       {:else if d.contribution.enabled}
         <small>Stop regular work on this computer before offering a single guest.</small>
       {:else if !d.enrolled || !d.replicated_input}

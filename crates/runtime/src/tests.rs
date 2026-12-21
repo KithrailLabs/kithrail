@@ -1112,6 +1112,7 @@ async fn correction_trial(exercise: Exercise) -> Result<()> {
                             replicated: false,
                             approved_spec: digest(&final_view.spec),
                             validation: true,
+                            recommended: false,
                         };
                         lagging.setup_local(&p, scope, None, vec![]).await?;
                         let tree = lagging

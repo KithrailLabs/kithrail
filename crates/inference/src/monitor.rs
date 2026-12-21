@@ -93,9 +93,15 @@ impl Health {
                     as u16;
             }
         }
+        let missing = self.total_mib == 0 && self.free_mib == 0;
         let last = |old: Option<Instant>, load: Option<u8>, limit: u8| {
             if !rules.enabled || limit >= 100 {
                 return None;
+            }
+            // Missing system samples cannot prove a quiet interval.
+            // Never start a cooldown for an unsupported, idle sensor.
+            if old.is_some() && (missing || load.is_none()) {
+                return Some(at);
             }
             if load.is_some_and(|n| n >= limit) {
                 return Some(at);
@@ -570,6 +576,45 @@ mod tests {
         }
         assert!(c.blocked(&sample(now, false, 4096), 0, false).is_none());
         assert_eq!(sample(now + 601, true, 4096).memory_retry_secs, 15);
+    }
+    #[test]
+    fn a_missing_sample_cannot_clear_a_cpu_or_gpu_cooldown() {
+        let rules = Contribution {
+            enabled: true,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut previous = Health::default();
+        let mut sample = |secs, mut h: Health| {
+            h.track_pressure(&previous, &rules, start + Duration::from_secs(secs));
+            previous = h.clone();
+            h
+        };
+        let good = Health {
+            free_mib: 8192,
+            gpu_pct: Some(10),
+            ..Default::default()
+        };
+        let unavailable = Health {
+            gpu_pct: None,
+            ..good.clone()
+        };
+        assert!(sample(0, unavailable.clone()).gpu_pressure.is_none());
+        sample(
+            1,
+            Health {
+                cpu_pct: 95,
+                gpu_pct: Some(95),
+                ..good.clone()
+            },
+        );
+        let lost = sample(16, Health::default());
+        assert!(lost.cpu_pressure.is_some() && lost.gpu_pressure.is_some());
+        let recovering = sample(30, unavailable);
+        assert!(recovering.cpu_pressure.is_some() && recovering.gpu_pressure.is_some());
+        let cpu_only = sample(31, good.clone());
+        assert!(cpu_only.cpu_pressure.is_none() && cpu_only.gpu_pressure.is_some());
+        assert!(sample(45, good).gpu_pressure.is_none());
     }
     #[test]
     fn missed_sensor_samples_cannot_clear_memory_backoff() {

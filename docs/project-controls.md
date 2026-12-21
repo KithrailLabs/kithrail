@@ -29,7 +29,7 @@ A previous hold cannot authorize a later retry. This removes one local hold. It 
 
 ## Offer a guest for an hour
 
-1. [Join the project](operations.md#connect-a-second-device) with a trusted execution grant. The host needs a compatible isolated guest. Review the authorized project inputs. An administrator of the receiving device can inspect anything delivered there.
+1. [Join the project](operations.md#connect-a-second-device) with a trusted execution grant. If the project requires [independent operators](#assign-independent-operators), your device needs a group that can sign checks. The host needs a compatible isolated guest. Review the authorized project inputs. An administrator of the receiving device can inspect anything delivered there.
 2. Select the shared snapshot in environment setup. Wait for all required objects. Stop regular work on this device. A local checkout or a snapshot containing Git metadata cannot be used for this offer.
 3. In **Control center → Offer idle compute**, set the minutes and cores. Start with checks only. The optional local review setting uses previously authorized, registered CPU models. Check the paths, disk, transfers, memory, idle threshold and time window in the preview.
 4. Confirm the offer. Use **End offer now** to stop. Inspect the last signed results, interrupted job count, worker time and guest transfers on the same panel.

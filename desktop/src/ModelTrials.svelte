@@ -1,16 +1,14 @@
 <script lang="ts">
   import {untrack} from 'svelte';
   import {ArrowRight,ShieldCheck,FlaskConical} from '@lucide/svelte';
-  import {request,size,trialSkill,short,type TrialTerms,type TrialPolicy} from './client';
+  import {evaluationBlock,request,size,trialSkill,short,type TrialTerms,type TrialPolicy} from './client';
   import type {Desk} from './workspace.svelte';
   import Installation from './Installation.svelte';
   import TrialPanel from './TrialPanel.svelte';
   let {ws}:Desk=$props();
   const d=untrack(()=>ws.data!);
   const project=d.view?.project;
-  const roster=d.policy?.public_reviews;
-  const seat=roster?.operators[d.device.id];
-  const trusted=d.policy?.grants[d.device.id]?.trusted && (!roster||(seat&&!roster.excluded.includes(seat)));
+  const trusted=$derived(!!ws.data&&!evaluationBlock(ws.data));
   const original=d.model_trials;
   const policy=original?.policy;
   const mib=1048576;

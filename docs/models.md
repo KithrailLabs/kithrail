@@ -40,7 +40,11 @@ Project work comes first. Desktop trials require ten minutes of inactivity and A
 
 Kithrail measures the strongest eligible local alternative before trying a challenger. A weak track record on multiple real assignments has priority over a cold start. Six fixed questions screen each skill. A new model must solve at least five, strictly improve the local result and avoid unsafe review approvals. These checks give a small scheduling preference and never count as completed tasks or independent reviews. The geometry test checks numeric coordinates and surface normals. It cannot assess the quality of artwork, topology, animation or rendering.
 
-**Project reports** shows recent results from currently trusted devices with a matching test suite. The node checks the report signature, project and age, counts a device once per model digest and skill and prefers corroborated results. A tie between positive and negative reports or an unsafe approval prevents that recommendation. Normal exploration can still independently find the same public file. A report cannot choose a download URL, grant permission or skip a local test.
+**Project reports** shows recent results from trusted devices running the same test suite. Kithrail checks the signature, project, age and test conditions. It counts one result per device or verified operator for a file, source history, suite and skill. Tied or negative results cannot trigger a referral. A report cannot choose a download URL, grant permission or skip a local test.
+
+An unsafe approval suspends automatic recommendations for the same weight digest in this project, including cached copies under other names. A missing signed report pauses selection of the matching weights until the evidence arrives. An incomplete evidence scan suspends recommendations while it is incomplete. Team setup checks again before enrollment, including after downloads. Existing assignments stay in place. Review the warning and its evidence in **Resources → Project reports** before choosing a model manually.
+
+Withdrawing a report leaves its warning visible. To resolve it, record two fresh, independent comparisons on the same inputs and have the authorized maintainer sign the resolution. Replaying older results cannot clear the warning.
 
 ### What stays on this computer
 

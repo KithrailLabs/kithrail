@@ -6,7 +6,7 @@
   import { agentProviders, chooseRepository, clone, idleDuration, label, short, size, request, type Device, type GuestLimits } from './client';
   import Installation from './Installation.svelte';
   import Ollama from './Ollama.svelte';
-  import {licenseProblem, trialSkill, type LocalModel} from './client';
+  import {evaluationBlock, licenseProblem, trialSkill, type LocalModel} from './client';
   import GuestGaps from './GuestGaps.svelte';
   import type { Desk } from './workspace.svelte';
   let {ws}:Desk=$props();
@@ -46,7 +46,8 @@
     picker?.focus();
   }
   const names:Record<string,string>={'qwen3-0.6b-q8':'Qwen3 · 0.6B Q8','qwen2.5-coder-1.5b-q4':'Qwen2.5 Coder · 1.5B Q4','qwen3-1.7b-q8':'Qwen3 · 1.7B Q8','qwen3-4b-q4':'Qwen3 · 4B Q4'};
-  let model=$state(initial.find(m=>m.name===id)?.name??initial.find(m=>!licenseProblem(d.model_licenses,m))?.name??initial[0]?.name??'');
+  const choices=initial.filter(m=>!d.local_team?.held?.[m.name]);
+  let model=$state(initial.find(m=>m.name===id)?.name??choices.find(m=>!licenseProblem(d.model_licenses,m))?.name??choices[0]?.name??'');
   const gaps=d.guest_gaps??[];
   const planningOnly=gaps.length>0||!!view?.spec.architecture&&view.spec.architecture!==d.health.arch;
   const plan=d.local_team;
@@ -61,7 +62,8 @@
   const missing=group.filter(m=>!d.installed.includes(m.name));
   const total=missing.reduce((bytes,m)=>bytes+m.bytes,0);
   const largest=Math.max(0,...group.map(m=>m.ram_mib));
-  const trustedHere=d.policy?.grants[d.device.id]?.trusted;
+  const reviewBlock=evaluationBlock(d);
+  const trustedHere=!reviewBlock;
   const localAllowed=view?.spec.allowed_providers.includes('local');
   let environment=$state(id==='environment'||!localAllowed);
   let validation=$state(!!trustedHere&&!planningOnly&&(d.validation||!configuredHere()));
@@ -77,7 +79,8 @@
   let selected=$derived(models.find(m=>m.name===model));
   let rules=$derived(ws.data?.model_licenses);
   let blocked=$derived(licenseProblem(rules,selected));
-  let groupBlocked=$derived(group.map(m=>licenseProblem(rules,m)).find(Boolean));
+  let holds=$derived(ws.data?.local_team?.held??plan?.held??{});
+  let groupBlocked=$derived(group.map(m=>licenseProblem(rules,m)||holds[m.name]).find(Boolean));
   let installed=$derived(d.installed?.includes(model)||added.includes(model));
   let download=$state(false);
   let discover=$state(false);
@@ -203,6 +206,9 @@
         <div class="stack">
           <strong>Find models for my team</strong>
           {#if plan}
+            {#if Object.keys(holds).length}
+              <small class="amber" role="status">Recommendations on hold · {Object.keys(holds).length}. See Project reports in Resources.</small>
+            {/if}
             <small>{plan.peers} trusted {plan.peers===1?'peer':'peers'} online · {plan.reviewers} peer {plan.reviewers===1?'reviewer':'reviewers'} · {size(plan.memory_mib*1048576)} for a model here</small>
             {#if d.policy?.public_reviews}
               <p>Each independent operator counts once. Extra models here can help with other tasks, but a change written here needs three other operators for validation and review.</p>
@@ -235,6 +241,7 @@
       {:else}
       <label>Local model
         <select aria-label="Local model" bind:this={picker} bind:value={model}>
+          {#if !model}<option value="" disabled>Review model reports and choose a model</option>{/if}
           {#each models as m}
             <option value={m.name} disabled={m.ram_mib>d.health.total_mib}>{imports[m.name]??names[m.name]??m.name} · {licenseProblem(rules,m)?'License blocked':d.installed?.includes(m.name)||added.includes(m.name)?'Installed':imports[m.name]?'Re-import':size(m.bytes)}{imports[m.name]?' · '+short(m.sha256):''}</option>
           {/each}
@@ -243,6 +250,9 @@
       <button class="text-btn" type="button" aria-expanded={browsing} disabled={ws.working} onclick={()=>browsing=!browsing}>{browsing?'Close Ollama library':'Import from Ollama'}</button>
       {#if browsing}<fieldset><legend>Ollama library</legend><Ollama {ws} onpick={selectImport}/></fieldset>{/if}
       {#if selected}
+        {#if holds[selected.name]}
+          <div class="hint amber" role="status">{holds[selected.name]} Review the evidence in Resources before choosing these weights manually.</div>
+        {/if}
         <div class="row"><Cpu size={18} class="lilac"/><small>{selected.license} · {size(selected.ram_mib*1048576)} memory floor · SHA-256 {short(selected.sha256)}</small></div>
         {#if d.local_backend!=='cpu'}
           <label class="check"><input type="checkbox" bind:checked={gpu}/>Use {d.local_backend==='metal'?'Metal':'CUDA'} for this model</label>
@@ -311,7 +321,7 @@
             {#each view.spec.checks as c}<p>{c.repo}{c.repo!==c.name?' · '+c.name:''}</p><GuestCommand argv={c.argv} expected={c.expected_stdout} cue={c.capture_after_stdout}/>{/each}
           </details>{/if}
         {/if}
-      {:else if !trustedHere}<p>Only a trusted device can validate candidates.</p>{/if}
+      {:else if !trustedHere}<p>{reviewBlock}</p>{/if}
       {#if !environment||validation}
         {#if d.contribution.headless}
           <div class="hint"><ShieldCheck size={17}/>Headless mode skips the idle check for this computer. You can change it in Control center.</div>
@@ -427,7 +437,7 @@
     {#if risk}<label class="check"><input type="checkbox" required bind:checked={ready}/>I confirm the scope of this change</label>{/if}
     <div class="modal-actions">
       <button type="button" onclick={()=>ws.close()} disabled={ws.working}>Cancel</button>
-      <button type="submit" class={kind==='revoke'||kind==='detach'?'danger':'primary'} disabled={ws.working||risk&&!ready||team&&(!usable||!!groupBlocked)||kind==='setup'&&!environment&&!team&&(!!blocked||!!imports[model]&&!installed)}>{kind==='setup'&&environment?'Save environment':team?'Enable local team':submitLabels[kind]}</button>
+      <button type="submit" class={kind==='revoke'||kind==='detach'?'danger':'primary'} disabled={ws.working||risk&&!ready||team&&(!usable||!!groupBlocked)||kind==='setup'&&!environment&&!team&&(!selected||!!blocked||!!imports[model]&&!installed)}>{kind==='setup'&&environment?'Save environment':team?'Enable local team':submitLabels[kind]}</button>
     </div>
   </form>
 {/if}

@@ -759,14 +759,12 @@ impl Runtime {
     fn pressure(&self, mut health: Health) -> Vec<Arc<dyn Provider>> {
         self.expire_offer();
         let mut state = self.state.lock();
-        health.track_pressure(
-            &state.health,
-            &state.settings.contribution,
-            std::time::Instant::now(),
-        );
+        // A temporary offer runs with regular contributions disabled. Use
+        // its effective rules for cooldowns as well as the initial stop.
+        let effective = state.execution_rules();
+        health.track_pressure(&state.health, &effective, std::time::Instant::now());
         state.health = health;
         state.interrupt_unsafe_test();
-        let effective = state.execution_rules();
         let config = &effective;
         if config.enabled
             && config.max_cpu_percent < 100

@@ -25,6 +25,29 @@ const WEEK: u64 = 7 * 24 * 3600;
 const MAX_SEEN: usize = 128;
 const IDLE: u64 = 600;
 
+/// A retag, a different specialty or a local cache hit cannot remove
+/// an outstanding warning about the same bytes. The dashboard projects
+/// these reasons onto the local catalog without sending the whole index.
+#[derive(Default)]
+pub(crate) struct ModelHolds {
+    warnings: BTreeSet<Id>,
+    pending: BTreeSet<Id>,
+    truncated: bool,
+}
+impl ModelHolds {
+    pub(crate) fn reason(&self, weights: &str) -> Option<&'static str> {
+        if self.warnings.contains(weights) {
+            Some("Unsafe approval reported. Automatic recommendations are suspended.")
+        } else if self.truncated {
+            Some("Evidence scan incomplete. Automatic recommendations are suspended.")
+        } else if self.pending.contains(weights) {
+            Some("Waiting for authenticated comparison files.")
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TrialPolicy {
@@ -270,6 +293,10 @@ impl Runtime {
     }
 
     pub(super) fn trial_report(&self, v: &View, s: &Settings) -> Result<Value> {
+        Ok(self.trial_summary(v, s)?.0)
+    }
+
+    pub(super) fn trial_summary(&self, v: &View, s: &Settings) -> Result<(Value, ModelHolds)> {
         let all = grants(&self.db)?;
         let grant = all.get(&v.project);
         let h: History = self.db.local(&ledger(&v.project))?.unwrap_or_default();
@@ -296,14 +323,15 @@ impl Runtime {
             }
             state.trial_hold().map(str::to_owned)
         });
-        let summary = self.trial_digest(v, s, grant.map(|g| &g.policy), &h)?;
-        Ok(
+        let (summary, holds) = self.trial_digest(v, s, grant.map(|g| &g.policy), &h)?;
+        Ok((
             json!({"expected":revision(v,s,grant),"policy":grant.map(|g|&g.policy),"problem":problem,
             "reports":summary["reports"],"panels":summary["panels"],"panel_count":summary["total"],
             "truncated":summary["truncated"],"blocked":blocked,"stale":stale,"history":{"message":h.message,"kept":h.kept,
             "recent":h.recent,"skipped":h.skipped,"next_scan":h.next_scan,"next_explore":h.next_explore,
             "reserved_bytes":h.reserved_bytes,"tested":h.seen.len()}}),
-        )
+            holds,
+        ))
     }
 
     pub(super) fn set_trials(

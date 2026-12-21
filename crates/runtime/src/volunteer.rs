@@ -182,10 +182,16 @@ impl Runtime {
         let v = self.access(p)?;
         let charter = self.db.charter(p)?;
         let node = self.db.identity().id();
-        let grant = charter.current().execution_grant(&node, now())?;
+        let policy = charter.current();
+        let at = now();
+        let grant = policy.execution_grant(&node, at)?;
         ensure!(
-            grant.trusted && v.epoch == charter.current().epoch,
+            grant.trusted && v.epoch == policy.epoch,
             "trusted execution access is required to sign checks"
+        );
+        ensure!(
+            policy.evaluator(&node, at).is_some(),
+            "this project requires an eligible operator for checks and reviews"
         );
         ensure!(
             !v.paused && self.db.pending(p)? == 0,

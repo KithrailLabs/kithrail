@@ -263,11 +263,25 @@ impl Settings {
             }
             let v = db.view(p)?;
             let ch = db.charter(p)?;
-            let grant = ch.current().execution_grant(&db.identity().id(), now())?;
+            let node = db.identity().id();
+            let at = now();
+            let grant = ch.current().execution_grant(&node, at)?;
             ensure!(
                 grant.trusted || !assignment.validation,
                 "validation requires a trusted device"
             );
+            // Keep an existing, dormant preference from interfering with
+            // unrelated changes. A new authorization needs an eligible seat.
+            if assignment.validation
+                && !previous
+                    .and_then(|s| s.projects.get(p))
+                    .is_some_and(|old| old.validation && old.covers(&v))
+            {
+                ensure!(
+                    ch.current().evaluator(&node, at).is_some(),
+                    "validation requires an eligible operator for this project"
+                );
+            }
             ensure!(
                 assignment.covers(&v),
                 "the approved project specification is stale"
@@ -684,6 +698,9 @@ pub(crate) struct LocalScope {
     pub replicated: bool,
     pub approved_spec: Id,
     pub validation: bool,
+    /// SetupTeam accepts a previous recommendation. Selecting an individual
+    /// model manually is a separate action with its own license and quota.
+    pub recommended: bool,
 }
 
 impl Runtime {
@@ -742,6 +759,7 @@ impl Runtime {
             replicated,
             approved_spec,
             validation,
+            recommended,
         } = scope;
         ensure!(
             if team.is_empty() {
@@ -762,21 +780,38 @@ impl Runtime {
         );
         let v = self.db.view(p)?;
         let policy = self.db.charter(p)?;
-        let grant = policy
-            .current()
-            .execution_grant(&self.db.identity().id(), now())?;
+        let node = self.db.identity().id();
+        let at = now();
+        let grant = policy.current().execution_grant(&node, at)?;
         ensure!(
             approved_spec == digest(&v.spec),
             "project changed. Review the current input paths and checks before enrollment"
         );
         ensure!(
-            !validation || grant.trusted,
-            "validation requires a trusted device"
+            !validation || policy.current().evaluator(&node, at).is_some(),
+            "validation requires a trusted device and an eligible operator"
         );
         ensure!(
             team.is_empty() || v.spec.allowed_providers.contains("local"),
             "local models are not authorized in this project"
         );
+        let check_recommendation = || -> Result<()> {
+            if recommended {
+                let current = self.access(p)?;
+                ensure!(
+                    current.epoch == v.epoch && digest(&current.spec) == approved_spec,
+                    "Project changed during setup. Review the local team again."
+                );
+                let holds = self.model_holds(&current)?;
+                for model in local.models.iter().filter(|m| names.contains(&m.name)) {
+                    if let Some(reason) = holds.reason(&model.sha256) {
+                        bail!("{} · {reason} Refresh the recommended team.", model.name);
+                    }
+                }
+            }
+            Ok(())
+        };
+        check_recommendation()?;
         let (mut s, revision) = {
             let state = self.state.lock();
             (state.settings.clone(), state.configuration.child_token())
@@ -863,6 +898,9 @@ impl Runtime {
         for (index, options) in team.into_iter().enumerate() {
             let progress = install.as_ref().context("missing model enrollment")?;
             ensure!(!revision.is_cancelled(), "setup cancelled");
+            if index > 0 {
+                check_recommendation()?;
+            }
             let name = options.model.as_deref().unwrap_or("qwen3-0.6b-q8");
             let model = local
                 .models
@@ -1066,6 +1104,8 @@ impl Runtime {
         if validation || while_active.is_some() {
             s.contribution.enabled = true;
         }
+        // The peer evidence may have changed while a download was running.
+        check_recommendation()?;
         self.apply_settings(s, Some(&revision))
     }
 }

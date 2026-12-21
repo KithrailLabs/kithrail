@@ -128,6 +128,47 @@ async fn offers_never_grant_membership_or_host_access() -> Result<()> {
     assert!(host.offer_status()?["summary"].is_null());
     assert!(host.settings().projects.is_empty());
     assert!(host.settings().bindings.is_empty());
+
+    // A trusted device still needs an eligible operator to lend a guest.
+    // Exercise both preview and confirmation after a signed policy change.
+    let other = node(root.path(), "operator")?;
+    join(&owner, &other, p)?;
+    let me = owner.db.identity().id();
+    for exclude in [false, true] {
+        owner.db.append(p, Action::Pause { paused: true })?;
+        let proposal = || ReviewGroups::Independent {
+            groups: if exclude {
+                vec![vec![me.clone(), other.db.identity().id()]]
+            } else {
+                vec![vec![me.clone()]]
+            },
+            exclude: if exclude { vec![me.clone()] } else { vec![] },
+        };
+        let preview = owner.review_groups(p, Some(proposal()), None)?;
+        let approval = preview["approval"].as_str().unwrap().to_owned();
+        owner.review_groups(p, Some(proposal()), Some(approval))?;
+        owner.db.append(p, Action::Pause { paused: false })?;
+        sync(&owner, &other, p)?;
+        for review in [false, true] {
+            let q = ComputeRequest {
+                review,
+                ..request(p)
+            };
+            for result in [
+                other.preview_compute(q.clone()),
+                other.offer_compute(q, "stale"),
+            ] {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("eligible operator")
+                );
+            }
+        }
+        assert!(other.offer_status()?["summary"].is_null());
+        assert!(!other.settings().contribution.enabled);
+    }
     Ok(())
 }
 
@@ -302,6 +343,30 @@ async fn volunteer_preemption_handoff_and_restart() -> Result<()> {
     println!("Temporary guest reclaimed in {:?}", start.elapsed());
     assert!(first.db.view(p)?.candidates[&key].checks.is_empty());
     assert_eq!(first.offer_status()?["summary"]["interrupted"], 1);
+    // A single low reading after a load spike must not restart the guest.
+    // Only the temporary offer is enabled here.
+    first.pressure(Health {
+        cpu_pct: 100,
+        ..reading(700)
+    });
+    first.pressure(reading(700));
+    assert_eq!(
+        first.offer_status()?["blocked"],
+        "Waiting for CPU load to settle"
+    );
+    first.dispatch()?;
+    assert!(first.state.lock().jobs.is_empty());
+    first.pressure(Health {
+        memory_pressure: true,
+        ..reading(700)
+    });
+    first.pressure(reading(700));
+    assert_eq!(
+        first.offer_status()?["blocked"],
+        "Waiting for memory to settle"
+    );
+    first.dispatch()?;
+    assert!(first.state.lock().jobs.is_empty());
     first.end_offer("Owner returned")?;
     assert!(first.offer_compute(request(p), &prior).is_err());
     assert!(!first.settings().projects[p].validation);

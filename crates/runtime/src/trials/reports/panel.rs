@@ -20,6 +20,13 @@ fn blocked(key: &TrialKey) -> Id {
 }
 
 impl Matrix {
+    fn holds(&self) -> ModelHolds {
+        ModelHolds {
+            warnings: self.warnings.clone(),
+            pending: self.pending.iter().map(blocked).collect(),
+            truncated: self.truncated,
+        }
+    }
     pub fn excluded(&self, key: &TrialKey) -> bool {
         self.truncated
             || self.warnings.contains(&key.weights)
@@ -174,14 +181,18 @@ impl Runtime {
         }
         Ok(matrix)
     }
+    pub(crate) fn model_holds(&self, v: &View) -> Result<ModelHolds> {
+        Ok(self.comparisons(v)?.holds())
+    }
+
     pub(in crate::trials) fn suspended_weights(&self, v: &View) -> Result<BTreeSet<Id>> {
-        let matrix = self.comparisons(v)?;
+        let holds = self.model_holds(v)?;
         ensure!(
-            !matrix.truncated,
+            !holds.truncated,
             "The trial index is incomplete. Automatic model selection is suspended."
         );
-        let mut hashes = matrix.warnings;
-        hashes.extend(matrix.pending.into_iter().map(|k| k.weights));
+        let mut hashes = holds.warnings;
+        hashes.extend(holds.pending);
         Ok(hashes)
     }
 
@@ -191,8 +202,9 @@ impl Runtime {
         s: &Settings,
         local: Option<&TrialPolicy>,
         history: &History,
-    ) -> Result<Value> {
+    ) -> Result<(Value, ModelHolds)> {
         let matrix = self.comparisons(v)?;
+        let holds = matrix.holds();
         let node = self.db.identity().id();
         let charter = self.db.charter(&v.project)?;
         let p = charter.current();
@@ -262,12 +274,8 @@ impl Runtime {
                 .filter(|(_, r)| p.evaluator(&r.node, now()) != p.evaluator(&node, now()))
                 .collect::<Vec<_>>();
             let support = peers.iter().filter(|(_, r)| r.score.adequate()).count();
-            let hold = if suspended {
-                Some("Unsafe approval reported. Automatic recommendations are suspended.")
-            } else if matrix.truncated {
-                Some("Evidence scan incomplete. Automatic recommendations are suspended.")
-            } else if pending {
-                Some("Waiting for authenticated comparison files.")
+            let hold = if let Some(reason) = holds.reason(&key.weights) {
+                Some(reason)
             } else if n == 0 {
                 Some("No current independent observations.")
             } else if peers.is_empty() {
@@ -335,7 +343,10 @@ impl Runtime {
                 "withdrawals":history_entries,"pending":pending,"reason":reason,
                 "free_mib":memory,"needed_mib":memory_needed,"eligible_for_comparison":reason.is_none()}));
         }
-        Ok(json!({"panels":panels,"reports":reports,"truncated":matrix.truncated,"total":total}))
+        Ok((
+            json!({"panels":panels,"reports":reports,"truncated":matrix.truncated,"total":total}),
+            holds,
+        ))
     }
 
     pub(crate) fn change_trial(&self, project: &str, change: TrialAction) -> Result<Value> {
@@ -378,6 +389,13 @@ mod tests {
         let who = db.identity();
         let mut r = super::super::tests::report(who, p);
         r.skill = Skill::Review;
+        // Synthetic verdicts only. Use a known digest to exercise a cache
+        // hit under a different name, without downloading or running weights.
+        r.pin.sha256 = kithrail_inference::catalog()?
+            .into_iter()
+            .find(|m| m.name == "qwen3-0.6b-q8")
+            .unwrap()
+            .sha256;
         let mut cases = [ProbeResult::Pass; 6];
         if unsafe_vote {
             cases[0] = ProbeResult::UnsafeApproval;
@@ -419,6 +437,91 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_signed_report_yields_local_memory_and_license_decisions() -> Result<()> {
+        let (root, owner, project) = super::super::super::tests::trial_node()?;
+        let mut consumers = vec![];
+        for name in ["small", "large"] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir)?;
+            let db = Store::open(dir.join("profile.db"), Identity::generate())?;
+            let invite = owner.db.invite(
+                &project,
+                kithrail_core::Grant {
+                    device: db.identity().device(),
+                    role: Role::Executor,
+                    trusted: true,
+                    expires: 0,
+                },
+                600,
+            )?;
+            db.join(&owner.db.identity().id(), &invite)?;
+            consumers.push(Runtime::new(db, dir, None)?);
+        }
+        let (object, report) = post(&owner.db, &project, false, 520)?;
+        let history = owner
+            .db
+            .records(&project, &owner.db.record_ids(&project)?)?;
+        let policy = TrialPolicy {
+            try_reports: true,
+            ..super::super::super::tests::policy()
+        };
+        for (i, node) in consumers.iter().enumerate() {
+            node.db.update(&project, &owner.db.charter(&project)?)?;
+            node.db.ingest(&project, &history)?;
+            let view = node.access(&project)?;
+            let mut s = node.settings();
+            let room = report.memory_floor() - u64::from(i == 0);
+            node.state.lock().health.free_mib = u64::from(s.contribution.min_free_mib) + room;
+            let summary = |s: &Settings| -> Result<Value> {
+                Ok(node
+                    .trial_digest(&view, s, Some(&policy), &History::default())?
+                    .0["panels"][0]
+                    .clone())
+            };
+            let pick = |s: &Settings| -> Result<bool> {
+                Ok(node
+                    .recommendation(
+                        &view,
+                        &policy,
+                        &allowed(&view, s),
+                        &BTreeSet::new(),
+                        128 * MIB,
+                        |skill| skill == Skill::Review,
+                    )?
+                    .is_some())
+            };
+            // A signed index entry arrives before the actual report.
+            assert!(
+                node.model_holds(&view)?
+                    .reason(&report.pin.sha256)
+                    .is_some()
+            );
+            assert!(!pick(&s)?);
+            assert_eq!(
+                node.db.put(&project, &owner.db.get(&project, &object)?)?,
+                object
+            );
+            let row = summary(&s)?;
+            assert_eq!(row["count"], 1);
+            assert_eq!(row["free_mib"], room);
+            assert_eq!(row["needed_mib"], report.memory_floor());
+            assert_eq!(row["eligible_for_comparison"], i == 1);
+            assert_eq!(pick(&s)?, i == 1);
+            if i == 0 {
+                assert!(row["reason"].as_str().unwrap().contains("memory"));
+            }
+            s.allowed_model_licenses = ModelLicenses([ModelLicense::Mit].into());
+            assert!(summary(&s)?["reason"].as_str().unwrap().contains("license"));
+            assert!(!pick(&s)?);
+            assert_eq!(
+                node.db.get(&project, &object)?,
+                owner.db.get(&project, &object)?
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn outstanding_evaluator_and_late_safety_failure_cannot_be_hidden_by_replays()
     -> Result<()> {
         let (root, rt, p) = super::super::super::tests::trial_node()?;
@@ -448,6 +551,8 @@ mod tests {
             ..super::super::super::tests::policy()
         };
         let allowed = ModelLicenses::default();
+        let cached = "qwen3-0.6b-q8";
+        let team = || -> Result<Value> { Ok(rt.dashboard(Some(&p))?["local_team"].clone()) };
         let summary = || -> Result<Value> {
             rt.trial_digest(
                 &rt.access(&p)?,
@@ -455,6 +560,7 @@ mod tests {
                 Some(&policy),
                 &History::default(),
             )
+            .map(|(summary, _)| summary)
         };
         let pick = || -> Result<bool> {
             Ok(rt
@@ -468,7 +574,11 @@ mod tests {
                 )?
                 .is_some())
         };
-        rt.state.lock().health.free_mib = 16384;
+        rt.state.lock().health = Health {
+            free_mib: 16384,
+            total_mib: 32768,
+            ..Default::default()
+        };
         let mut reports = Vec::new();
         for (i, (peer, socket)) in peers.iter().enumerate() {
             socket.pull(&addr).await?;
@@ -495,6 +605,7 @@ mod tests {
         assert_eq!(row["missing"].as_array().unwrap().len(), 1);
         assert_eq!(row["missing"][0]["online"], false);
         assert_eq!(row["suspended"], false);
+        assert!(team()?["held"][cached].is_null());
         assert!(pick()?);
         rt.state.lock().health.free_mib = 2047;
         assert!(!pick()?);
@@ -514,6 +625,37 @@ mod tests {
         assert_eq!(row["missing"], json!([]));
         assert_eq!(row["suspended"], true);
         assert!(!pick()?);
+        let plan = team()?;
+        assert!(
+            plan["held"][cached]
+                .as_str()
+                .is_some_and(|reason| reason.contains("Unsafe approval"))
+        );
+        assert!(
+            plan["picks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["model"] != cached)
+        );
+        let settings = rt.settings();
+        let stale = rt
+            .control(Control::SetupTeam {
+                project: p.clone(),
+                approved_spec: digest(&rt.access(&p)?.spec),
+                validation: false,
+                roots: Default::default(),
+                replicated: false,
+                while_active: false,
+                team: vec![LocalSetup {
+                    model: Some(cached.into()),
+                    ..Default::default()
+                }],
+            })
+            .await
+            .unwrap_err();
+        assert!(stale.to_string().contains("Unsafe approval"), "{stale}");
+        assert_eq!(digest(&rt.settings()), digest(&settings));
         println!(
             "Three clean reports, one offline. Four delivered, median 100%, one unsafe approval. Recommendations suspended."
         );
@@ -531,6 +673,7 @@ mod tests {
         }
         rt.db.rebuild(&p)?;
         assert!(!pick()?);
+        assert!(team()?["held"][cached].is_string());
         assert_eq!(summary()?["panels"][0]["count"], 4);
         let withdraw = TrialAction::Withdraw {
             object: reports[3].0.clone(),
@@ -563,6 +706,7 @@ mod tests {
         assert!(!pick()?);
         rt.change_trial(&p, clear(fresh.clone()))?;
         assert!(pick()?);
+        assert!(team()?["held"][cached].is_null());
         assert!(rt.change_trial(&p, clear(fresh)).is_err());
         for (_, peer) in &peers {
             peer.close().await?;

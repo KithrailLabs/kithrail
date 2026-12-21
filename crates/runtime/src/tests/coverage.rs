@@ -260,6 +260,24 @@ async fn signing_an_operator_roster_updates_coverage_across_policy_changes() -> 
     }
     let conflicted = rotate(group, vec![peer.id()])?;
     assert_eq!(conflicted["validation"], false);
+    assert_eq!(rt.dashboard(Some(&p))?["validation"], false);
+    assert!(rt.settings().projects[&p].validation);
+    let setup = rt
+        .control(Control::SetupEnvironment {
+            project: p.clone(),
+            approved_spec: digest(&db.view(&p)?.spec),
+            validation: true,
+            while_active: None,
+            roots: Default::default(),
+            replicated: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(setup.to_string().contains("eligible operator"));
+    let mut unrelated = rt.settings();
+    unrelated.max_tokens = 2048;
+    rt.configure(unrelated)?;
+    assert_eq!(rt.dashboard(Some(&p))?["validation"], false);
     assert_eq!(conflicted["general"]["reviewers"], 0);
     assert_eq!(conflicted["general"]["authors"], 1);
     let unknown = rotate(vec![vec![peer.id()]], vec![])?;
@@ -268,6 +286,11 @@ async fn signing_an_operator_roster_updates_coverage_across_policy_changes() -> 
     for role in ["authors", "reviewers", "assistants"] {
         assert_eq!(unknown["general"][role], 0);
     }
+    assert_eq!(
+        rotate(vec![vec![me], vec![peer.id()]], vec![])?["validation"],
+        true
+    );
+    assert_eq!(rt.dashboard(Some(&p))?["validation"], true);
     Ok(())
 }
 

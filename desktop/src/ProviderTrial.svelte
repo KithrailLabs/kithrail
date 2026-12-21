@@ -1,7 +1,7 @@
 <script lang="ts">
   import {ArrowUpRight,CheckCircle2} from '@lucide/svelte';
   import {services} from './ProviderOptions.svelte';
-  import type {Candidate} from './client';
+  import {evaluationBlock,type Candidate} from './client';
   import type {Desk} from './workspace.svelte';
   let {ws,candidate}:Desk&{candidate?:Candidate}=$props();
   const view=$derived(ws.view!);
@@ -19,7 +19,7 @@
       activity:[...new Set(success)].join(', '),authors,approvals};
   }));
   const ready=$derived(local.filter(b=>b.directed_budget??b.budget));
-  const trusted=$derived(!!data.policy?.grants[data.device.id]?.trusted);
+  const trusted=$derived(!evaluationBlock(data));
   const planners=$derived(ready.filter(b=>b.skills.includes('plan')||b.skills.includes('classify')));
   const authors=$derived(ready.filter(b=>b.skills.includes('implement')));
   const reviewers=$derived(ready.filter(b=>trusted&&b.skills.includes('review')));

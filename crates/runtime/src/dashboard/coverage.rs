@@ -76,7 +76,7 @@ pub struct Coverage {
     enrolled: bool,
     operator_reviews: bool,
     operator_missing: bool,
-    validation: bool,
+    pub(super) validation: bool,
     visual_checks: bool,
     pending: usize,
     restricted: usize,

@@ -1,15 +1,11 @@
 <script lang="ts">
-  import {size,short,trialSkill,type Comparison,type TrialReport} from './client';
+  import {evaluationBlock,size,short,trialSkill,type Comparison,type TrialReport} from './client';
   import type {Workspace} from './workspace.svelte';
 
   let {ws,panel,reports,project}:{ws:Workspace;panel:Comparison;reports:TrialReport[];project:string}=$props();
   let first=$derived(reports[0]);
   let reference=$derived(reports.find(r=>!r.legacy));
-  let roster=$derived(ws.data?.policy?.public_reviews);
-  let eligible=$derived(ws.members.filter(([id,g])=>{
-    const op=roster?.operators[id];
-    return g.role!=='contributor' && g.trusted && (!roster||(op&&!roster.excluded.includes(op)));
-  }));
+  let eligible=$derived(ws.members.filter(([id])=>ws.data&&!evaluationBlock(ws.data,id)));
   let action=$state<'request'|'withdraw'|'resolve'|''>('');
   let previous=$state<string|null>(null);
   let object=$state('');

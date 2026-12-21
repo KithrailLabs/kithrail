@@ -405,12 +405,31 @@ try{
     assert(coverage.operator_reviews&&!coverage.operator_missing&&!coverage.directed.covered);
     await click('Resume project');
     await button('Pause project').waitFor();
+    await button('Preview access and limits').waitFor();
+    await click('Pause project');
+    await button('Resume project').waitFor();
+    await page.getByText(/Review independence · One seat per operator/).click();
+    await exclude.check();
+    await click('Preview policy change');
+    await click('Sign policy and rotate keys');
+    await page.getByText(/0 trusted operator groups/).waitFor({state:'hidden'});
+    await click('Resume project');
+    await page.getByText(/excluded this operator from checks and reviews/).waitFor();
+    assert.equal(await button('Preview access and limits').count(),0);
+    const restricted=await state();
+    assert.equal(restricted.view.epoch,changed.view.epoch+1);
+    assert(!restricted.volunteer.active&&!restricted.contribution.enabled);
+    await navigate('Projects');
+    await click('Set up environment');
+    await dialog().getByText(/excluded this operator from checks and reviews/).waitFor();
+    assert.equal(await dialog().getByLabel('Run required candidate checks on this computer').count(),0);
+    await page.keyboard.press('Escape');
     await navigate('Organization');
     await page.getByText('Local team coverage',{exact:true}).click();
     await page.getByText(/Models and devices controlled by one operator/).waitFor();
     await page.getByText(/Routine changes need four operators/).first().waitFor();
     await fit();
-    console.log('Verified encrypted inputs, scoped a 15 minute guest offer, stopped it and signed a paused operator policy.');
+    console.log('Verified encrypted inputs, offered a guest, stopped it and confirmed a signed exclusion blocks new offers.');
   }
 
   async function persistentGoals(){

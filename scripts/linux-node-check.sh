@@ -8,6 +8,7 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t tmpfs -o size=128m tmpfs /tmp
 export TMPDIR=/tmp HOME=/tmp
+export XDG_SESSION_ID=offlinecheck
 export KITHRAIL_HOME=/tmp/node KITHRAIL_KEY_FILE=/tmp/device
 # File limits can be set at a parent service slice. The helper has
 # different cgroups for Firecracker. This controller governs only the daemon.
@@ -73,6 +74,9 @@ project=$(sed -n 's/^  "project": "\([a-f0-9]*\)".*/\1/p' /tmp/project)
 test -n "$project"
 echo 'Checking live v2 memory bounds in a nested service'
 check_memory 256
+test -f /tmp/session-probed
+grep -q '"idle_secs": null' /tmp/readings
+echo 'Kithrail reported memory without assuming a stalled session was idle'
 echo max >"$cg/team/memory.high"
 check_memory 384
 echo 234881024 >"$cg/team/memory.high"

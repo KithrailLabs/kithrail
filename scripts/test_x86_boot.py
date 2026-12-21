@@ -146,6 +146,10 @@ exec /bin/busybox switch_root /work /test-jailer-only
             # Never include a host daemon in the distributed task image.
             overlay=Cpio()
             overlay.write("sbin/kithraild",binary,stat.S_IFREG|0o755)
+            # Deliberately stall the emulated session service. The daemon
+            # must still report the real cgroup ceiling and never infer idle.
+            overlay.write("usr/bin/loginctl", b"#!/bin/sh\n: > /tmp/session-probed\nexec /bin/busybox sleep 300\n",
+                          stat.S_IFREG|0o755)
             overlay.write("test-init",Path(__file__).with_name("linux-node-check.sh").read_bytes(),stat.S_IFREG|0o755)
             check=tmp/"check.gz"
             check.write_bytes((args.image/"initramfs.gz").read_bytes()+overlay.finish())

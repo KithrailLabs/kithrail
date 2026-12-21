@@ -271,6 +271,42 @@ impl Contribution {
     }
 }
 
+/// A session service may be starting or unavailable. A blocked system command
+/// must not take the whole hardware monitor down with it. Keep this well under
+/// the mandatory 700 ms deadline for a complete resource sample.
+#[cfg(unix)]
+fn sensor_output(program: &str, args: &[&str]) -> Option<String> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use std::{io::Read, process::Stdio};
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut child = Command::new(program)
+        .env_clear()
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    // Never wait for an inherited pipe or parse a truncated power reading.
+    let stdout = child.stdout.take()?;
+    fcntl_setfl(&stdout, fcntl_getfl(&stdout).ok()? | OFlags::NONBLOCK).ok()?;
+    let mut output = String::new();
+    stdout.take(8193).read_to_string(&mut output).ok()?;
+    (output.len() <= 8192).then_some(output)
+}
+
 #[cfg(windows)]
 pub fn inactivity() -> Option<u64> {
     kithrail_windows::idle_seconds()
@@ -296,12 +332,8 @@ pub fn inactivity() -> Option<u64> {
 }
 #[cfg(target_os = "macos")]
 fn power() -> Option<bool> {
-    let out = Command::new("/usr/bin/pmset")
-        .env_clear()
-        .args(["-g", "batt"])
-        .output()
-        .ok()?;
-    let status = std::str::from_utf8(&out.stdout).ok()?.lines().next()?;
+    let out = sensor_output("/usr/bin/pmset", &["-g", "batt"])?;
+    let status = out.lines().next()?;
     if status.contains("AC Power") {
         Some(true)
     } else if status.contains("Battery Power") {
@@ -321,21 +353,22 @@ pub fn inactivity() -> Option<u64> {
     if !kithrail_core::valid_name(&session) || session.starts_with('-') {
         return None;
     }
-    let output = Command::new("/usr/bin/loginctl")
-        .env_clear()
-        .args([
+    let raw = sensor_output(
+        "/usr/bin/loginctl",
+        &[
             "show-session",
             &session,
             "-p",
             "IdleHint",
             "-p",
             "IdleSinceHintMonotonic",
-        ])
-        .output()
-        .ok()?;
-    let raw = std::str::from_utf8(&output.stdout).ok()?;
-    if !raw.lines().any(|s| s == "IdleHint=yes") {
+        ],
+    )?;
+    if raw.lines().any(|s| s == "IdleHint=no") {
         return Some(0);
+    }
+    if !raw.lines().any(|s| s == "IdleHint=yes") {
+        return None;
     }
     let since = raw
         .lines()
@@ -422,7 +455,9 @@ pub(crate) fn linux_model_fits(required_mib: u32) -> Result<bool> {
 impl Monitor {
     pub fn new() -> Result<Self> {
         let mut system = System::new()?;
-        system.refresh_cpu_all();
+        // Frequency polling can require a slow per-core device read. We
+        // only use the utilization and number of processors for dispatch.
+        system.refresh_cpu_usage();
         Ok(Self {
             system,
             components: Components::new_with_refreshed_list().ok(),
@@ -431,7 +466,7 @@ impl Monitor {
     }
     pub fn sample(&mut self) -> Health {
         self.system.refresh_memory();
-        self.system.refresh_cpu_all();
+        self.system.refresh_cpu_usage();
         let mut h = Health {
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
@@ -473,6 +508,45 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn slow_or_failed_session_probes_cannot_block_the_next_sample() {
+        let start = Instant::now();
+        assert!(sensor_output("/bin/sleep", &["10"]).is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(sensor_output("/bin/sleep", &["invalid"]).is_none());
+        assert_eq!(
+            sensor_output("/bin/echo", &["available"]).as_deref(),
+            Some("available\n")
+        );
+    }
+
+    #[test]
+    #[ignore = "read native hardware on a disposable runner"]
+    fn native_resource_sample() -> Result<()> {
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let mut monitor = Monitor::new()?;
+            eprintln!("Sensor initialization took {:?}", started.elapsed());
+            for _ in 0..3 {
+                let at = Instant::now();
+                let health = monitor.sample();
+                let elapsed = at.elapsed();
+                eprintln!("Resource sample took {elapsed:?}");
+                if elapsed < Duration::from_millis(700) {
+                    let _ = send.send(health);
+                    break;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let health = recv.recv_timeout(Duration::from_secs(20))?;
+        assert_eq!(health.arch, std::env::consts::ARCH);
+        assert!(health.cores > 0 && health.total_mib > 0);
+        Ok(())
+    }
+
     #[test]
     fn provider_ceilings_default_independently_and_reject_invalid_limits() -> Result<()> {
         let previous: Contribution = serde_json::from_str(r#"{"slots":8}"#)?;

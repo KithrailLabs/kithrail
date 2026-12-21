@@ -125,12 +125,19 @@ fn checked_join_and_explicit_headless_authorization() -> Result<()> {
     assert_eq!(accept(&offer)?["project"], p);
     let start = Instant::now();
     let scope = loop {
-        if let Ok(value) = peer.run(&["scope", p]) {
+        // The control socket and project can be ready before the first
+        // hardware sample. Team selection needs that sample before it can
+        // estimate the download allowance this test exercises.
+        if let Ok(value) = peer.run(&["scope", p])
+            && value["architecture"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        {
             break value;
         }
         ensure!(
             start.elapsed().as_secs() < 25,
-            "project did not synchronize"
+            "project or initial hardware reading did not become available"
         );
         thread::sleep(Duration::from_millis(200));
     };
@@ -150,11 +157,12 @@ fn checked_join_and_explicit_headless_authorization() -> Result<()> {
         peer.run(&["enroll", p, "--spec", hash, "--snapshot"])
             .is_err()
     );
-    assert!(
-        peer.run(&["enroll", p, "--spec", hash, "--team"])
-            .unwrap_err()
-            .to_string()
-            .contains("one-time allowance")
+    let failure = peer
+        .run(&["enroll", p, "--spec", hash, "--team"])
+        .unwrap_err();
+    ensure!(
+        failure.to_string().contains("one-time allowance"),
+        "unexpected team enrollment error {failure}"
     );
     assert!(
         peer.run(&[

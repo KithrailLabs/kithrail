@@ -1,6 +1,6 @@
 [package]
 name = "kithrail-model"
-version = "0.1.13"
+version = "0.1.14"
 publish = false
 edition = "2024"
 

@@ -145,8 +145,8 @@ try{
       releaseChecks++;
       if(releaseChecks===2)throw Error('Temporary release check failure');
       const available=releaseChecks>2;
-      return {state:available?'available':'unpublished',installed:'0.1.12',latest:available?'0.1.13':null,
-        page:'https://github.com/KithrailLabs/kithrail/releases'+(available?'/tag/v0.1.13':'')};
+      return {state:available?'available':'unpublished',installed:'0.1.13',latest:available?'0.1.14':null,
+        page:'https://github.com/KithrailLabs/kithrail/releases'+(available?'/tag/v0.1.14':'')};
     }
     if(request.op==='relocate' && moveProbe){
       assert(needsMove&&!needsUpdate&&!canDispatch);
@@ -239,7 +239,7 @@ try{
       }
     }
     if(needsUpdate&&request.op==='status'){
-      reply.upgrade={installed:'0.1.12',running:'0.1.0',older:true};
+      reply.upgrade={installed:'0.1.14',running:'0.1.13',older:true};
       reply.contribution.enabled=canDispatch;
     }
     if(request.op==='stop_local')canDispatch=false;
@@ -247,7 +247,7 @@ try{
   });
   await page.exposeFunction('restartProbe',async args=>{
     assert(checkRestart&&needsUpdate&&!canDispatch);
-    assert.deepEqual(args,{device:device.id,expected:'0.1.0',online:false});
+    assert.deepEqual(args,{device:device.id,expected:'0.1.13',online:false});
     assert.equal((await rpc({op:'status'})).contribution.enabled,false);
     await stop();
     const old=device.id;
@@ -1103,8 +1103,8 @@ try{
   await dialog().getByText(/Temporary release check failure/).waitFor();
   assert.equal(await dialog().getByTitle('Copy release link').count(),0);
   await click('Check for releases');
-  await dialog().getByText('Version 0.1.13 is available.').waitFor();
-  assert.equal((await dialog().getByTitle('Copy release link').textContent()).trim(),'https://github.com/KithrailLabs/kithrail/releases/tag/v0.1.13');
+  await dialog().getByText('Version 0.1.14 is available.').waitFor();
+  assert.equal((await dialog().getByTitle('Copy release link').textContent()).trim(),'https://github.com/KithrailLabs/kithrail/releases/tag/v0.1.14');
   assert.equal(releaseChecks,3);
   assert(await dialog().evaluate(el=>el.scrollWidth<=el.clientWidth+1));
   await capture('release-check');

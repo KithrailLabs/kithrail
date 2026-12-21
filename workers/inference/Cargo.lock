@@ -2769,7 +2769,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-model"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -2788,7 +2788,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-supervision"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "libc",
 ]

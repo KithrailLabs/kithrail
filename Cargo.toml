@@ -5,7 +5,7 @@ default-members = ["crates/kithraild", "crates/guest"]
 exclude = ["workers/inference"]
 
 [workspace.package]
-version = "0.1.13"
+version = "0.1.14"
 edition = "2024"
 rust-version = "1.95"
 publish = false

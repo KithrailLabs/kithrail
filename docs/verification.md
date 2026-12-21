@@ -43,6 +43,14 @@ The preview supports a local, supervised workflow on committed inputs. Use a tes
 
 ## Exercised paths
 
+### Preview 0.1.14
+
+The desktop connector reopened a temporary 0.1.13 profile from [the original public app](https://github.com/KithrailLabs/kithrail/commit/6ff7069da123edfeb06089571e3198827d5001be). It refused to switch while contributions were enabled. After a pause, removing the disposable key left the old daemon running. Restoring the key allowed the new build to open the same identity, paused and offline. This exercise used the test key file. Check operating-system credential access separately on a signed installation.
+
+The [account rehearsal](#shared-account-and-scheduled-reset) used a scripted App Server inside a networkless x86-64 Linux guest. Three simulated models returned first and last names and portraits in three calls. The second project reused all three identities after a restart. A usage denial held the next call until a scheduled reset and a new reading. The local call cap still held. No reset credit was redeemed. A second run lowered the provider limit from two to one during two active calls and verified the new limit after reopening.
+
+The [restricted development workspace](continuous-work.md#connect-the-checkout-once) at [the scope correction](https://github.com/KithrailLabs/kithrail/commit/2d4223eac41059ab3c2181201d847d13e8862a3b) fetched 131 packages in 24,739,918 bytes. Its six crates passed 62 tests inside a networkless ARM Linux guest on Apple Silicon. The scheduling workspace fetched 63 packages in 16,622,040 bytes and passed 29 tests. The runtime preset fetched 579 packages in 141,977,171 bytes. Its 16-crate guest passed 351 tests, skipped 68 opt-in tests and retained 3,297 MiB of free disk space. Each preset reused its prepared registry without another download. The [peer comparison](peer-trial.md#compare-synchronization-costs) records synchronization costs separately.
+
 ### Mixed teams in 0.1.12
 
 The [three-peer test](../crates/runtime/src/tests/mixed.rs) exercised the [continuous queue](continuous-work.md) with scripted Codex, Claude, Cursor and local replies. The first planner used two calls for an introduction and an issue plan. With its entire metered allowance still reserved, it could take no more work. Another planner became eligible after a fresh included-usage reading and handled the next direct request. A failed edit went back for correction. The issue, one suggested follow-up and a direct request landed in order, with six independent approvals. All three peers agreed after a lost merge reply. The trial took 211 seconds on one Mac.

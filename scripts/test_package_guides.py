@@ -1,7 +1,9 @@
 """Check installed help without building the app or contacting GitHub."""
+import json
 from pathlib import Path
 import re
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -9,6 +11,24 @@ import package
 
 
 class InstalledGuides(unittest.TestCase):
+    def test_desktop_daemon_and_worker_report_the_same_preview(self):
+        ui = package.ROOT / "desktop"
+        for name in ["package.json", "package-lock.json", "src-tauri/tauri.conf.json"]:
+            manifest = json.loads((ui / name).read_bytes())
+            self.assertEqual(manifest["version"], package.VERSION, name)
+            if name == "package-lock.json":
+                self.assertEqual(manifest["packages"][""]["version"], package.VERSION)
+        worker = package.ROOT / "workers/inference"
+        manifest = tomllib.loads((worker / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["package"]["version"], package.VERSION)
+        for root, programs in [(package.ROOT, {"kithraild", "kithrail-desktop", "kithrail-runtime"}),
+                               (worker, {"kithrail-model"})]:
+            lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
+            local = {row["name"]: row["version"] for row in lock["package"]
+                     if "source" not in row and row["name"].startswith("kithrail")}
+            self.assertTrue(programs | {"kithrail-supervision"} <= local.keys())
+            self.assertEqual(set(local.values()), {package.VERSION}, local)
+
     def test_readme_and_all_local_guides_can_be_followed_from_the_package(self):
         revision = "a" * 40
         with tempfile.TemporaryDirectory() as folder, patch.object(

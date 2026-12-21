@@ -252,7 +252,7 @@ def apple_bundle(args, bundle, scratch):
     info = {"CFBundleIdentifier":"com.kithraillabs.kithrail","CFBundleName":"Kithrail",
             "CFBundleDisplayName":"Kithrail","CFBundleExecutable":"Kithrail","CFBundlePackageType":"APPL",
             "CFBundleInfoDictionaryVersion":"6.0","CFBundleShortVersionString":VERSION,
-            "CFBundleVersion":"14","CFBundleIconFile":"Kithrail.icns","LSMinimumSystemVersion":"13.0",
+            "CFBundleVersion":"15","CFBundleIconFile":"Kithrail.icns","LSMinimumSystemVersion":"13.0",
             "LSApplicationCategoryType":"public.app-category.developer-tools",
             "NSHighResolutionCapable":True,"NSPrincipalClass":"NSApplication",
             "NSLocalNetworkUsageDescription":"Connect to trusted Kithrail peers on your local network."}

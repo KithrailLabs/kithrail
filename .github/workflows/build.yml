@@ -87,6 +87,17 @@ jobs:
       - name: Build dashboard
         working-directory: desktop
         run: npm run build
+      - name: Build Cursor adapter and test the closed turn protocol
+        working-directory: workers/cursor
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          node --test tests/turn.mjs
+      # The locked SDK has no native Windows ARM64 distribution.
+      - name: Load the Cursor SDK without an account
+        if: matrix.target != 'aarch64-pc-windows-msvc'
+        working-directory: workers/cursor
+        run: node dist/main.js --probe
       - name: Build daemon and desktop with embedded dashboard
         run: cargo build --locked --target ${{ matrix.target }} -p kithraild -p kithrail-desktop
       - name: Build native guest launcher
@@ -102,12 +113,14 @@ jobs:
         run: >-
           cargo test --locked --target ${{ matrix.target }} --workspace --test peers -- --test-threads=1
           notifications_query_only_the_current_sending_member
+          owner_leaving_the_old_topic_prompts_a_membership_check
           pause_delivery_and_custody_survive_disconnect_and_encrypted_recovery
       - name: Check model eligibility, operator independence and recovery
         run: >-
           cargo test --locked --target ${{ matrix.target }} --workspace --lib -- --test-threads=2
           tests::coverage:: independence:: trials::team:: trials::reports:: network::tests:: outcomes::tests::
           notifications_are_scoped_and_coalesced_until_read
+          a_silent_first_handshake_refreshes_the_enrolled_contact
           tests::weight_licenses::restricting_this_computer tests::volunteers::offers_never_grant_membership
           doctor::tests::an_executable_does_not_enable_windows_guests
       - name: Check provider boundaries and resource limits
@@ -128,3 +141,14 @@ jobs:
         run: >-
           cargo test --locked --no-fail-fast --target ${{ matrix.target }} --workspace --test accounts
           --test contribution --test headless -- --test-threads=1
+      # The isolated local worker has its own lockfile. Release the application
+      # artifacts first so both builds fit the standard hosted runner.
+      - name: Build and test the separate CPU inference worker
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cargo clean
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/kithrail-cpu"
+          python3 -B scripts/model_build.py test --target "${{ matrix.target }}" -- --test-threads=2
+          test "$("$CARGO_TARGET_DIR/${{ matrix.target }}/debug/kithrail-model" --backend)" = cpu
+          (cd scripts && python3 -B -m unittest test_model_build)

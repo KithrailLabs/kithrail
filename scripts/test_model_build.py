@@ -1,4 +1,5 @@
 """Build reproducibility and input-integrity checks for the CPU lookup."""
+import hashlib
 import os
 from pathlib import Path
 import tempfile
@@ -40,6 +41,35 @@ class ModelBuild(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "cache"):
                 model_build.lookup_config(self.worker, self.root, {"CARGO_HOME": str(self.root)}, True)
             run.assert_not_called()
+
+    def test_first_download_reads_only_the_verified_registry_archive(self):
+        content = b"source fixture"
+        checksum = hashlib.sha256(content).hexdigest()
+        (self.root / "Cargo.lock").write_text(
+            'name = "fixture"\nversion = "1.0.0"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            f'checksum = "{checksum}"\n'
+        )
+        env = {"CARGO_HOME": str(self.root / "cargo")}
+        archive = Path(env["CARGO_HOME"]) / "registry/cache/registry-id/fixture-1.0.0.crate"
+
+        def fetch(command, **options):
+            self.assertEqual(command, ["cargo", "info", "--registry", "crates-io", "fixture@1.0.0"])
+            self.assertEqual(options["env"], env)
+            self.assertTrue(Path(options["cwd"]).is_dir())
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(content)
+
+        def source():
+            return model_build.read_engine(self.root, env, False, "fixture", "1.0.0", checksum)
+
+        with patch("model_build.subprocess.run", side_effect=fetch) as run:
+            self.assertEqual(source(), content)
+            self.assertEqual(source(), content)
+            archive.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                source()
+            run.assert_called_once()
 
     def test_target_notices_follow_the_worker_platform(self):
         from package import lookup_notices

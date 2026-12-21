@@ -58,9 +58,9 @@ def read_engine(worker, env, offline, engine=ENGINE, version=VERSION, checksum=C
     if not any(cache.glob(pattern)) and not offline:
         # Fetch a specific public source independently of Cargo's graph.
         # The graph itself requires the prepared local Candle directory.
-        with tempfile.TemporaryDirectory() as cache:
+        with tempfile.TemporaryDirectory(prefix="kithrail-cargo-info-") as scratch:
             subprocess.run(["cargo", "info", "--registry", "crates-io", engine + "@" + version],
-                           cwd=cache, env=env, stdout=subprocess.DEVNULL, check=True)
+                           cwd=scratch, env=env, stdout=subprocess.DEVNULL, check=True)
     for archive in sorted(cache.glob(pattern)):
         data = archive.read_bytes()
         if hashlib.sha256(data).hexdigest() == checksum:

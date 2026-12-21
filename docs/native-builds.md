@@ -6,15 +6,19 @@ The [Native builds workflow](../.github/workflows/build.yml) builds the daemon a
 | --- | --- | --- | --- |
 | Windows ARM64 | `windows-11-arm` | `aarch64-pc-windows-msvc` | Dashboard, daemon and peer coordination |
 | Windows x86-64 | `windows-2025` | `x86_64-pc-windows-msvc` | Dashboard, daemon and peer coordination |
-| macOS ARM64 | `macos-15` | `aarch64-apple-darwin` | Dashboard, daemon and guest launcher |
-| Linux ARM64 | `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` | Dashboard, daemon and guest launcher |
-| Linux x86-64 | `ubuntu-24.04` | `x86_64-unknown-linux-gnu` | Dashboard, daemon and guest launcher |
+| macOS ARM64 | `macos-15` | `aarch64-apple-darwin` | Dashboard, daemon, guest launcher and CPU worker |
+| Linux ARM64 | `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` | Dashboard, daemon, guest launcher and CPU worker |
+| Linux x86-64 | `ubuntu-24.04` | `x86_64-unknown-linux-gnu` | Dashboard, daemon, guest launcher and CPU worker |
 
 ## Read a run
 
 Check the commit SHA and all five conclusions in [Actions](https://github.com/KithrailLabs/kithrail/actions/workflows/build.yml). Each runner installs the locked frontend dependencies without lifecycle scripts, checks and builds the Svelte UI, then links the Rust programs with the lockfile enforced. It links every test binary for that host and runs selected tests. Platform-specific tests use their native APIs. Unix process signals, file modes and guest tests stay on Unix hosts.
 
-Native tests cover project rules, local IPC, scheduling, encrypted storage, avatar generation, device and project license limits, independent operator groups, model reports and provider limits. Disposable daemon profiles exercise backup and restore, device enrollment, loopback sync, private contribution receipts and revocation. Each platform checks that a queued notification cannot contact a revoked peer. It also checks that gossip loss leaves durable records recoverable. The Windows jobs exercise the named pipe, account-only file access and refusal to run unsupported local helpers.
+Each runner builds the TypeScript Cursor adapter and tests cancellation, tool refusal and final receipts with synthetic responses. Four runners also load the SDK without signing in. The pinned SDK lacks a native Windows ARM64 package. A successful import on Windows x86-64 does not grant the Windows daemon permission to launch a provider.
+
+The macOS and Linux jobs build the separate Rust inference worker using its own lockfile. They check the CPU backend, stream boundaries and tensor operations with synthetic inputs. An empty-cache regression checks that a newly fetched crate is verified against its pinned digest. These jobs never download model weights.
+
+Native tests cover project rules, local IPC, scheduling, encrypted storage, avatar generation, device and project license limits, independent operator groups, model reports and provider limits. Disposable daemon profiles exercise backup and restore, device enrollment, loopback sync, private contribution receipts and revocation. Each platform checks that a queued notification cannot contact a revoked peer. It also checks recovery after gossip loss, an unresponsive first handshake and an owner leaving the old topic after key rotation. The Windows jobs exercise the named pipe, account-only file access and refusal to run unsupported local helpers.
 
 The two Linux jobs also verify peer trial accounting and assemble the installed documentation in a temporary directory. They check local links, headings, example files and license texts. Guides and examples open offline. Links to files that ship only in the repository use the build's Git revision when available.
 
@@ -24,7 +28,7 @@ The workflow runs on pull requests, pushes to `main` and `ci/native-builds`, and
 
 ## What a passing job means
 
-These are development builds. The jobs do not sign or distribute packages, bundle weights, run the optional inference worker, start a desktop session or require hardware virtualization. The tests use no provider accounts. Use the [release checks](verification.md#stable-release-gates) before distributing builds.
+These are development builds. The jobs do not sign or distribute packages, run model generation, start a desktop session or require hardware virtualization. The tests use no provider accounts. Use the [release checks](verification.md#stable-release-gates) before distributing builds.
 
 Windows keeps the default profile under `%LOCALAPPDATA%\Kithrail` and uses the user's credential store. Only the local user can open the control pipe. Windows has no isolated development backend in this build. Enroll a compatible execution peer for work that requires a private guest. Hosting a dashboard on ARM64 also does not turn a project requiring x86-64 into an ARM64 workload.
 
@@ -32,7 +36,7 @@ Use the [installation guide](operations.md#build-from-source) to provision Apple
 
 ## Reproduce the build
 
-Use a disposable source directory with an external Cargo target directory. Select the row's native stable toolchain, Node 24 and the platform dependencies from the workflow. On Windows use the MSVC build tools for the selected architecture and a compatible WebView2 runtime. The Windows daemon reserves 8 MiB of main-thread stack for debug startup. This also applies to a normal build outside Actions.
+Use a disposable source directory with an external Cargo target directory. Select the row's native stable toolchain, Node 24, Python 3.11 or later and the platform dependencies from the workflow. On Windows use the MSVC build tools for the selected architecture and a compatible WebView2 runtime. The Windows daemon reserves 8 MiB of main-thread stack for debug startup. This also applies to a normal build outside Actions.
 
 ```sh
 rustc -vV
@@ -40,13 +44,26 @@ cd desktop
 npm ci --ignore-scripts --no-audit --no-fund
 npm run check
 npm run build
-cd ..
+cd ../workers/cursor
+npm ci --ignore-scripts --no-audit --no-fund
+npm run build
+node --test tests/turn.mjs
+cd ../..
 cargo build --locked -p kithraild -p kithrail-desktop
 cargo test --locked --workspace --no-run
 cargo test --locked --workspace --test organization -- --test-threads=2
-cargo test --locked --workspace --test peers -- --test-threads=1 notifications_query_only_the_current_sending_member pause_delivery_and_custody_survive_disconnect_and_encrypted_recovery
+cargo test --locked --workspace --test peers -- --test-threads=1 notifications_query_only_the_current_sending_member owner_leaving_the_old_topic_prompts_a_membership_check pause_delivery_and_custody_survive_disconnect_and_encrypted_recovery
+cargo test --locked -p kithrail-sync --lib a_silent_first_handshake_refreshes_the_enrolled_contact
 cargo test --locked --lib -p kithrail-core -p kithrail-protocol -p kithrail-scheduler -p kithrail-avatar -p kithrail-store -p kithrail-windows
 cargo test --locked --no-fail-fast --workspace --test accounts --test contribution --test headless -- --test-threads=1
 ```
 
-On macOS and Linux also run `cargo build --locked -p kithrail-isolation --bin kithrail-vm`. Use the [workflow](../.github/workflows/build.yml) for the exact runtime, provider and desktop test filters. CI supplies the full matching `--target` explicitly for each Rust command. Keep test data and generated output outside a working checkout.
+Except on Windows ARM64, use `node workers/cursor/dist/main.js --probe` to verify SDK loading. On macOS and Linux, also run the following commands from the source root.
+
+```sh
+cargo build --locked -p kithrail-isolation --bin kithrail-vm
+python3 -B scripts/model_build.py test -- --test-threads=2
+(cd scripts && python3 -B -m unittest test_model_build)
+```
+
+Use the [workflow](../.github/workflows/build.yml) for the exact runtime, provider and desktop test filters. CI supplies the full matching `--target` explicitly for each Rust command. Keep test data and generated output outside a working checkout.

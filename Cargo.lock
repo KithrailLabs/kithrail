@@ -3450,7 +3450,6 @@ name = "kithrail-isolation"
 version = "0.1.13"
 dependencies = [
  "anyhow",
- "async-trait",
  "base64 0.22.1",
  "blake3",
  "block2",
@@ -3474,7 +3473,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
- "tracing",
 ]
 
 [[package]]
@@ -3505,7 +3503,6 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "kithrail-windows",
- "libc",
  "serde",
  "serde_json",
  "tempfile",

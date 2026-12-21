@@ -2,6 +2,7 @@
 name = "kithrail-isolation"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
@@ -10,7 +11,6 @@ kithrail-protocol.workspace = true
 kithrail-supervision.workspace = true
 kithrail-project.workspace = true
 anyhow.workspace = true
-async-trait.workspace = true
 base64.workspace = true
 blake3.workspace = true
 hex.workspace = true
@@ -23,7 +23,6 @@ sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-tracing.workspace = true
 
 [target.'cfg(target_os="macos")'.dependencies]
 objc2 = "0.6"

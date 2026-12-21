@@ -1,0 +1,79 @@
+{
+  "value": [
+    {
+      "name": "qwen3-0.6b-q8",
+      "family": "Qwen3",
+      "license": "Apache-2.0",
+      "source": "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf",
+      "file": "Qwen3-0.6B-Q8_0.gguf",
+      "sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031",
+      "bytes": 639446688,
+      "ram_mib": 2048,
+      "context": 8192,
+      "skills": [
+        "classify",
+        "summarize",
+        "match",
+        "estimate",
+        "draft"
+      ]
+    },
+    {
+      "name": "qwen2.5-coder-1.5b-q4",
+      "family": "Qwen2.5-Coder",
+      "license": "Apache-2.0",
+      "source": "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/f86cb2c1fa58255f8052cc32aeede1b7482d4361/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+      "file": "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+      "sha256": "cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046",
+      "bytes": 1117320768,
+      "ram_mib": 3072,
+      "context": 8192,
+      "skills": [
+        "code",
+        "implement",
+        "review",
+        "assist"
+      ]
+    },
+    {
+      "name": "qwen3-1.7b-q8",
+      "family": "Qwen3",
+      "license": "Apache-2.0",
+      "source": "https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d2787eaed51d12237eafdfe7c5f6077/Qwen3-1.7B-Q8_0.gguf",
+      "file": "Qwen3-1.7B-Q8_0.gguf",
+      "sha256": "061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a",
+      "bytes": 1834426016,
+      "ram_mib": 4096,
+      "context": 8192,
+      "skills": [
+        "classify",
+        "plan",
+        "draft",
+        "review",
+        "assist",
+        "discover"
+      ]
+    },
+    {
+      "name": "qwen3-4b-q4",
+      "family": "Qwen3",
+      "license": "Apache-2.0",
+      "source": "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf",
+      "file": "Qwen3-4B-Q4_K_M.gguf",
+      "sha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+      "bytes": 2497280256,
+      "ram_mib": 5632,
+      "context": 8192,
+      "skills": [
+        "plan",
+        "code",
+        "implement",
+        "review",
+        "assist",
+        "discover",
+        "draft"
+      ]
+    }
+  ],
+  "signature": "k6DrcxK0_nxgL3vHMWACbbUOtQCBYbeU3EDDg9NcFgTwGHM36SGxXIwhSVOsTpNiegyQlQ37VC5aZ6MjGogIAQ"
+}

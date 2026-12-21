@@ -1,0 +1,1 @@
+Fix can_board in boarding.py. Return True only if train_station equals passenger_station, stopped is true, doors_open is true, and seats_free is greater than zero. Otherwise return False. Keep the function signature unchanged.

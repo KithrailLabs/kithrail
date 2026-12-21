@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "name": "Game pilot",
+  "vision": "Develop the Rust game and its assets together. Reusable systems and source art belong in game.shared. Use Studio planning, export and hash validation for the receiving game. Honor asset provenance, distribution restrictions and repository instructions. Observation and proposals only.",
+  "allowed_providers": ["local"],
+  "publish": false,
+  "architecture": "x86_64",
+  "min_disk_mib": 65536,
+  "guest_requirements": {"cores":2,"memory_mib":5632,"seconds":2700,"transfer_mib":65536},
+  "git_metadata": ["game.shared", "game.godot"],
+  "repos": [
+    {
+      "name": "game.shared",
+      "remote": "local/game.shared",
+      "branch": "main",
+      "revision": "0000000000000000000000000000000000000000",
+      "inputs": ["src", "viewer", "README.md", "asset-manifest.yml", "rust-toolchain.toml"],
+      "writable": ["src"],
+      "generated": []
+    },
+    {
+      "name": "game.godot",
+      "remote": "local/game.godot",
+      "branch": "main",
+      "revision": "0000000000000000000000000000000000000000",
+      "inputs": ["AGENTS.md","ARCHITECTURE.md","README.md","rust","scenes","addons","Data","assets","shared-export.json","Scripts","Shaders","CharacterAssets","EditorTools","Tools","Tests","docs","project.godot","icon.svg","icon.svg.import","run_python_tests.py","export_presets.cfg"],
+      "excluded": [
+        "Tests/WorldExperience/VisualRuntime/Assets",
+        "Tests/WorldExperience/VisualRuntime/Data",
+        "Tests/WorldExperience/VisualRuntime/Shaders",
+        "Tests/WorldExperience/WaterGraphicsAcceptance/Runtime/Assets",
+        "Tests/WorldExperience/WaterGraphicsAcceptance/Runtime/Data",
+        "Tests/WorldExperience/WaterGraphicsAcceptance/Runtime/Shaders"
+      ],
+      "writable": ["rust/game","scenes/rust","Tests"],
+      "generated": ["rust/shared","assets/shared","shared-export.json"]
+    }
+  ],
+  "protected_paths": ["game.shared/src/rust/Cargo.lock","game.shared/viewer/rust/export","game.shared/viewer/rust/studio/src/pack_task.rs","game.shared/viewer/rust/studio/src/terrain_pack.rs","game.godot/rust/game/Cargo.lock","game.godot/Tools"],
+  "dependencies": [
+    "game.shared/src/rust/Cargo.lock","game.shared/viewer/mcp/Cargo.lock",
+    "game.shared/viewer/rust/build/Cargo.lock","game.shared/viewer/rust/studio/Cargo.lock",
+    "game.shared/viewer/rust/export/Cargo.lock","game.shared/viewer/rust/mailbox/Cargo.lock",
+    "game.shared/viewer/rust/authoring/Cargo.lock","game.godot/rust/game/Cargo.lock",
+    "game.godot/rust/model-tools/Cargo.lock","game.godot/rust/regression/Cargo.lock",
+    "game.godot/rust/shared/Cargo.lock","game.godot/shared-export.json"
+  ],
+  "toolchains": {"godot":"4.7.2-standard","rust":"1.99.1","git":"2.52.1","python3":"3.12.16","bash":"5.3.3","blender":"5.1.2","studio":"0000000000000000000000000000000000000000","display":"xvfb-software","jq":"1.7.1","sha256sum":"9.7","cp":"9.7"},
+  "skills": ["game.godot/AGENTS.md","game.shared/viewer/README.md","game.godot/rust/REGRESSION-INVENTORY.md"],
+  "tools": ["list_assets","select_asset","plan_export","export_assets","export_shared_code","validate_export","capture_screenshot"],
+  "plan_patterns": [
+    {
+      "prefixes": ["add trains", "add a railway", "implement train travel", "add passenger rail", "plan a passenger rail link"],
+      "reason": "Define the route simulation and station art separately in game.shared. Integrate both through Studio before exercising boarding, save continuity and gameplay in game.godot.",
+      "tasks": [
+        {"key":"routing","title":"Connect generated settlements with deterministic rail routes in game.shared","domain":"code","criteria":["Identical seeds reproduce the route and stations.","Unreachable settlements do not prevent world generation."],"needs":{"difficulty":4,"reasoning":4}},
+        {"key":"art","title":"Author reusable train and station assets in game.shared","domain":"art","criteria":["Record ownership, licensing and source files.","Studio can preview the selected station, track and rolling stock."],"needs":{"creativity":5}},
+        {"key":"simulation","title":"Simulate service intervals and passengers on the shared route graph","domain":"code","depends":["routing"],"criteria":["Passengers can board and alight at valid stops.","A stopped service resumes without duplicating passengers."]},
+        {"key":"integration","title":"Integrate planned Studio exports and boarding controls into the game","domain":"code","depends":["simulation","art"],"criteria":["Studio validates the shared manifest and generated files.","A player can enter a train, travel to the other town and leave."],"needs":{"difficulty":4}},
+        {"key":"compatibility","title":"Check save compatibility for existing worlds and active passengers","domain":"test","depends":["integration"],"risk":"high","criteria":["An old world loads without losing existing data.","A round trip preserves passengers, positions and generator identity."]},
+        {"key":"playtest","title":"Exercise rail travel, rendering and frame cost in a graphical session","domain":"test","depends":["integration"],"criteria":["Record an actual boarding and arrival, with screenshots.","Report frame times and simulation cost against the same world without rail service."]}
+      ]
+    }
+  ],
+  "checks": [
+    {"name":"shared","repo":"game.shared","argv":["bash","-ec","set -- src/rust/*-core/Cargo.toml\ntest \"$#\" = 1 && test -f \"$1\" || exit 1\nexec cargo test --locked --offline --manifest-path \"$1\""]},
+    {"name":"export","repo":"game.godot","argv":["bash","Tools/verify_shared_export.sh"]},
+    {"name":"studio-plan","repo":"game.shared","argv":["bash","-ec","set -o pipefail\nexport CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=\"$TMPDIR/exports\"\ncargo run --release --locked --offline --quiet --manifest-path viewer/rust/export/Cargo.toml -- --viewer viewer plan_export '{\"shared_code\":true}' > \"$TMPDIR/export-plan.json\"\njq -r '\"Studio shared code plan · \\(.files | length) outputs · \\(.conflicts | length) conflicts\", (.files | to_entries[] | select(.value.status != \"unchanged\") | \"\\(.value.status)  \\(.key)\")' \"$TMPDIR/export-plan.json\"\njq -e '.ok == true and .selection.shared_code == true and .conflicts == [] and (.files | length > 0)' \"$TMPDIR/export-plan.json\" >/dev/null"]},
+    {"name":"studio-sources","repo":"game.shared","argv":["bash","-ec","export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=\"$TMPDIR/exports\"\nresult=0\ncargo run --release --locked --offline --quiet --manifest-path viewer/rust/export/Cargo.toml -- --viewer viewer validate_export > \"$TMPDIR/export-validation.json\" || result=$?\njq -r '(.files | to_entries[] | select(.value != \"exported\") | \"\\(.value)  \\(.key)\"), (.dependency_errors | to_entries[] | \"dependency  \\(.key)  \\(.value)\"), \"Studio validation · \\(.files | length) outputs · \\(.dependency_errors | length) collection errors\", (.files | to_entries | group_by(.value)[] | \"\\(length)  \\(.[0].value)\")' \"$TMPDIR/export-validation.json\"\ntest \"$result\" -eq 0\njq -e '.ok == true and .manifest_present == true and .dependency_errors == {} and (.files | length > 0 and all(.[]; . == \"exported\"))' \"$TMPDIR/export-validation.json\" >/dev/null"]},
+    {"name":"host","repo":"game.godot","argv":["bash","Tools/test_rust_host.sh"]},
+    {"name":"gameplay","repo":"game.godot","argv":["bash","Tools/test_gameplay.sh"]},
+    {"name":"studio-build","repo":"game.shared","argv":["cargo","run","--locked","--offline","--manifest-path","viewer/rust/build/Cargo.toml"]},
+    {"name":"studio-import","repo":"game.shared","argv":["godot","--headless","--import","--path","viewer"]},
+    {"name":"studio","repo":"game.shared","argv":["cargo","test","--locked","--manifest-path","viewer/mcp/Cargo.toml","--test","live_studio","--","--ignored"]},
+    {"name":"build","repo":"game.godot","argv":["bash","Tools/build_rust_host.sh"]},
+    {"name":"stage-display","repo":"game.godot","argv":["bash","-ec","bash Tools/stage_rust_game.sh \"$TMPDIR/kithrail-launch\""]},
+    {"name":"visual","repo":"game.godot","argv":["bash","-ec","set -Ceu\nfolder=\"$TMPDIR/kithrail-launch\"\nprintf '%s\\n' '[application]' 'boot_splash/show_image=false' > \"$folder/override.cfg\"\nmkdir \"$TMPDIR/kithrail-menu-data\"\ncat > \"$folder/kithrail-menu.gd\" <<'GDSCRIPT'\nextends SceneTree\n\nfunc _initialize() -> void:\n    observe.call_deferred()\n\nfunc observe() -> void:\n    var fixture := OS.get_cmdline_user_args()\n    if fixture.size() != 1 or not fixture[0].is_absolute_path() or DisplayServer.get_name() == \"headless\":\n        push_error(\"Menu inspection requires a private save directory and a display\")\n        quit(1)\n        return\n    var game_id := str(ProjectSettings.get_setting(\"application/config/name\", \"\"))\n    if not game_id.is_valid_identifier():\n        push_error(\"Expected a game identifier for the menu check\")\n        quit(1)\n        return\n    ProjectSettings.set_setting(game_id.to_lower() + \"/testing/disposable_save_data\", fixture[0])\n    if change_scene_to_file(\"res://scenes/rust/Launch.tscn\") != OK:\n        quit(1)\n        return\n    var start := Time.get_ticks_msec()\n    var next_log := 45000\n    var frames := 0\n    while Time.get_ticks_msec() - start < 1600000:\n        await RenderingServer.frame_post_draw\n        frames += 1\n        if not is_instance_valid(current_scene):\n            continue\n        var game := current_scene.get_node_or_null(\"Scene/\" + game_id)\n        if game == null:\n            continue\n        var scene = game.get_node_or_null(\"UI/Backdrop\")\n        var cover := game.get_node_or_null(\"Startup/Cover\") as Control\n        var play := game.get_node_or_null(\"UI/Menu/Rows/Play\") as Control\n        var music := game.get_node_or_null(\"MenuMusic\") as AudioStreamPlayer\n        if scene == null or cover == null or play == null or music == null:\n            push_error(\"Expected game menu controls are missing\")\n            quit(1)\n            return\n        var elapsed := Time.get_ticks_msec() - start\n        var ready: bool = scene.coverage_ready and scene.loaded_tiles == scene.expected_tiles and scene.loaded_tiles > 150 and not cover.visible and play.is_visible_in_tree() and music.playing\n        if ready or elapsed >= next_log:\n            print(\"Menu at %d ms, frame %d, %d/%d tiles, cover %s, play %s, music %s\" % [elapsed, frames, scene.loaded_tiles, scene.expected_tiles, cover.visible, play.is_visible_in_tree(), music.playing])\n            next_log = elapsed + 60000\n        if ready:\n            print(\"Game menu ready\")\n            return\n    push_error(\"The rendered menu did not reach the requested state\")\n    quit(1)\nGDSCRIPT\nexec godot --path \"$folder\" --rendering-method gl_compatibility --rendering-driver opengl3 --audio-driver Dummy --single-window --windowed --resolution 800x480 --script res://kithrail-menu.gd -- \"$TMPDIR/kithrail-menu-data\""],"visual":true,"capture_after_stdout":"Game menu ready"}
+  ]
+}

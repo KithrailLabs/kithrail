@@ -1,0 +1,37 @@
+import {inFocus, type Project, type ProjectMode, type TeamCoverage, type WorkerRoles} from './client';
+
+// Rust calculates authority and independence. The dashboard only describes
+// gaps, so it never infers a remote worker's availability or payment limits.
+export function roleSummary(r:WorkerRoles) {
+  const needs=[];
+  if(!r.planners)needs.push('a planner');
+  if(!r.authors)needs.push('an author');
+  if(r.independent<2)needs.push(r.independent===0?'two independent reviewers':'one more independent reviewer');
+  if(!needs.length)return 'Routine work covered';
+  return 'Needs '+new Intl.ListFormat('en',{type:'conjunction'}).format(needs);
+}
+
+export function roleNotes(c:TeamCoverage) {
+  return [
+    c.pending&&c.pending+' awaiting registration',
+    c.restricted&&c.restricted+' outside provider or license rules',
+    c.delayed&&c.delayed+' waiting to retry',
+    c.unfunded&&c.unfunded+' without available allowance',
+    c.directed.agents>c.general.agents&&(c.directed.agents-c.general.agents)+' limited to human requests and critical work'
+  ].filter(Boolean).join(' · ');
+}
+
+export function coverageSummary(p:Project,focus?:ProjectMode) {
+  if(p.role==='contributor')return 'Contributor access';
+  if(p.paused)return 'Project paused';
+  if(p.pending)return 'Waiting for sync';
+  if(focus&&!inFocus(focus,p.id))return 'Outside project focus';
+  const c=p.coverage;
+  if(!c?.enrolled)return 'Review project access';
+  if(c.pending&&!c.directed.agents)return 'Awaiting registration';
+  if(c.unfunded&&!c.directed.agents)return 'Check the allowance';
+  if(!c.general.covered&&c.directed.covered)return 'Ready for human requests and critical work';
+  if(!c.directed.covered)return roleSummary(c.directed);
+  if(!c.validation)return 'Candidate checks need a trusted validator';
+  return roleSummary(c.general);
+}

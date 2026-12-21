@@ -1,0 +1,6 @@
+{
+  "identifier":"dashboard",
+  "description":"The local dashboard can listen for daemon state changes. Files, processes, networking and the shell have no webview capability.",
+  "windows":["main"],
+  "permissions":["core:event:allow-listen","core:event:allow-unlisten"]
+}

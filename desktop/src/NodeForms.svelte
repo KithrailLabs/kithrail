@@ -1,0 +1,430 @@
+<script lang="ts">
+  import GuestCommand from './GuestCommand.svelte';
+  import HostLimits from './HostLimits.svelte';
+  import { onMount, untrack } from 'svelte';
+  import { Copy, ShieldCheck, Pause, Play, KeyRound, Cpu, AlertTriangle } from '@lucide/svelte';
+  import { agentProviders, chooseRepository, clone, idleDuration, label, short, size, request, type Device, type GuestLimits } from './client';
+  import Installation from './Installation.svelte';
+  import Ollama from './Ollama.svelte';
+  import {licenseProblem, trialSkill, type LocalModel} from './client';
+  import GuestGaps from './GuestGaps.svelte';
+  import type { Desk } from './workspace.svelte';
+  let {ws}:Desk=$props();
+  const {kind,id}=untrack(()=>ws.modal!);
+  const d=untrack(()=>ws.data!);
+  const view=d.view;
+  const project=view?.project;
+  const limits=$state(clone(d.contribution));
+  const providerSlots=limits.provider_slots;
+  const resources=$state(clone(d.resource_limits));
+  const minimums:Partial<GuestLimits>={...view?.spec.guest_requirements,disk_mib:view?.spec.min_disk_mib??0};
+  const fields:[keyof GuestLimits,string,string][]=[
+    ['disk_mib','Writable disk',' MiB'],['transfer_mib','File transfers',' MiB'],
+    ['memory_mib','Memory',' MiB'],['cores','CPU cores',''],['pids','Processes',''],['seconds','Time',' s']
+  ];
+  const floors=fields.filter(([key])=>(minimums[key]??0)>0);
+  const host:Partial<GuestLimits>=d.host_limits??{};
+  const tooSmall=floors.some(([key])=>(minimums[key]??0)>(host[key]??Infinity));
+  let raw=$state('');
+  let output=$state(kind==='identity'?JSON.stringify(d.device):'');
+  let role=$state('contributor');
+  let trusted=$state(false);
+  let valid=$state(24);
+  let days=$state(0);
+  const initial=d.catalog??[];
+  let models=$state.raw(initial);
+  let imports=$state<Record<string,string>>({...d.ollama});
+  let added=$state<string[]>([]);
+  let browsing=$state(false);
+  let picker=$state<HTMLSelectElement>();
+  function selectImport(entry:LocalModel,tag:string){
+    if(!models.some(m=>m.name===entry.name))models=[...models,entry];
+    if(entry.source.startsWith('ollama:'))imports[entry.name]=tag;
+    added.push(entry.name);
+    model=entry.name;
+    browsing=false;
+    picker?.focus();
+  }
+  const names:Record<string,string>={'qwen3-0.6b-q8':'Qwen3 · 0.6B Q8','qwen2.5-coder-1.5b-q4':'Qwen2.5 Coder · 1.5B Q4','qwen3-1.7b-q8':'Qwen3 · 1.7B Q8','qwen3-4b-q4':'Qwen3 · 4B Q4'};
+  let model=$state(initial.find(m=>m.name===id)?.name??initial.find(m=>!licenseProblem(d.model_licenses,m))?.name??initial[0]?.name??'');
+  const gaps=d.guest_gaps??[];
+  const planningOnly=gaps.length>0||!!view?.spec.architecture&&view.spec.architecture!==d.health.arch;
+  const plan=d.local_team;
+  let team=$state(kind==='setup'&&id==='team'&&!!view?.spec.allowed_providers.includes('local'));
+  let reviewDiscovery=$state(false);
+  let teamDownload=$state(false);
+  let gpu=$state(false);
+  // Keep the exact recommendation visible through confirmation. A new
+  // dashboard sample cannot silently add another download to this dialog.
+  const members=plan?.picks.map(p=>p.model)??[];
+  const group=members.map(name=>initial.find(m=>m.name===name)).filter((m):m is LocalModel=>!!m);
+  const missing=group.filter(m=>!d.installed.includes(m.name));
+  const total=missing.reduce((bytes,m)=>bytes+m.bytes,0);
+  const largest=Math.max(0,...group.map(m=>m.ram_mib));
+  const trustedHere=d.policy?.grants[d.device.id]?.trusted;
+  const localAllowed=view?.spec.allowed_providers.includes('local');
+  let environment=$state(id==='environment'||!localAllowed);
+  let validation=$state(!!trustedHere&&!planningOnly&&(d.validation||!configuredHere()));
+  function configuredHere(){return d.bindings.some(b=>b.projects.includes(project??''));}
+  async function browse(name:string){
+    try{
+      const folder=await chooseRepository();
+      if(folder)roots[name]=folder;
+    }catch(e){ws.issue=String(e);}
+  }
+  const usable=!plan?.problem&&group.length>0&&group.length===members.length&&largest+resources.guest.memory_mib+limits.min_free_mib<=d.health.total_mib;
+  const configured=!!view && d.bindings.some(b=>b.provider==='local'&&b.projects.includes(view.project));
+  let selected=$derived(models.find(m=>m.name===model));
+  let rules=$derived(ws.data?.model_licenses);
+  let blocked=$derived(licenseProblem(rules,selected));
+  let groupBlocked=$derived(group.map(m=>licenseProblem(rules,m)).find(Boolean));
+  let installed=$derived(d.installed?.includes(model)||added.includes(model));
+  let download=$state(false);
+  let discover=$state(false);
+  let teamDiscover=$state(false);
+  let active=$state(d.contribution.idle_seconds===0);
+  $effect(()=>{
+    const b=d.bindings.find(b=>b.model===model&&b.provider==='local'&&b.projects.includes(project??''));
+    gpu=d.bindings.find(binding=>binding.model===model&&binding.provider==='local')?.gpu??false;
+    discover=b?.skills.includes('discover')??false;
+    download=false;
+  });
+  let replicated=$state(!!d.replicated_input);
+  let roots=$state<Record<string,string>>({});
+  let pause=$state(true);
+  let ready=$state(false);
+  let expectedOwner=$state('');
+  let risk=$derived(['revoke','invite','pause'].includes(kind));
+  const submitLabels:Record<string,string>={invite:'Create invitation',join:'Join project',setup:'Enable local work',settings:'Save limits',pair:'Connect',revoke:'Revoke and rotate keys',detach:id?'Withdraw model':'Withdraw this computer',pause:'Apply to owned projects'};
+  onMount(()=>{
+    if(kind==='ticket')void request<string>('ticket',{project}).then(t=>output=t).catch(e=>ws.issue=String(e));
+  });
+  async function submit(e:SubmitEvent){
+    e.preventDefault();
+    if(ws.working)return;
+    try{
+      if(kind==='join'){
+        const {owner,invite,ticket}=JSON.parse(raw);
+        if(!owner||owner!==expectedOwner.trim())throw Error('Owner ID does not match the one you verified.');
+        await ws.act<{project:string}>('join',{owner,invite,ticket},'Invitation accepted',r=>ws.select(r.project));
+      }else if(kind==='invite'){
+        const device:Device=JSON.parse(raw);
+        const expires=days?Math.floor(Date.now()/1000)+days*86400:0;
+        await ws.act('invite',{project,grant:{device,role,trusted:role!=='contributor'&&trusted,expires},ttl:valid*3600},'Invitation signed',v=>output=JSON.stringify(v));
+      }else if(kind==='setup'){
+        const access={project,approved_spec:d.spec_hash,validation,roots:replicated?{}:Object.fromEntries(Object.entries(roots).filter(([,v])=>v?.trim())),replicated};
+        if(environment){
+          const change=validation&&!d.contribution.headless&&active!==(d.contribution.idle_seconds===0);
+          await ws.act('setup_environment',change?{...access,while_active:active}:access,validation?'Candidate validation enabled':'Environment saved');
+          return;
+        }
+        const scope={...access,while_active:active};
+        if(team){
+          if(groupBlocked)throw Error(groupBlocked);
+          if(!usable)throw Error(plan?.problem??'No suitable recommendation. Review one model instead.');
+          if(total&&!teamDownload)throw Error('Confirm the model downloads before continuing.');
+          const teamModels=group.map(m=>({model:m.name,discover:teamDiscover||null,quota_mib:missing.includes(m)?Math.ceil(m.bytes/1048576):0}));
+          let saved=false;
+          await ws.act('setup_team',{...scope,team:teamModels},'Local team enabled',()=>{saved=true;ws.navigate('Workforce');});
+          if(saved&&reviewDiscovery&&!ws.modal&&project===ws.project)ws.open('trials');
+          return;
+        }
+        if(blocked)throw Error(blocked);
+        if(!selected)throw Error('Choose a model.');
+        if(!installed&&imports[model])throw Error('The verified local weights are missing. Check this model in Resources.');
+        if(!installed&&!download)throw Error('Confirm the one-time model download first.');
+        const options={model,discover,gpu,quota_mib:download?Math.ceil(selected.bytes/1048576):0};
+        await ws.act('setup_local',{...scope,options},'Local model enabled');
+      }else if(kind==='settings'){
+        await ws.act('contribute',{settings:limits,limits:id==='agents'?null:resources,expected:d.limits_hash},'Contribution limits saved');
+      }else if(kind==='pair'){
+        await ws.act('pair',{ticket:raw.trim()},'Peer synchronized');
+      }else if(kind==='detach'){
+        await ws.act('detach',{project,binding:id||null},id?'Model withdrawn from this project':'Local project access withdrawn');
+      }else if(kind==='revoke'){
+        await ws.act('revoke',{project,device:id},'Revoked future access and rotated the project key');
+      }else if(kind==='pause'){
+        await ws.act('pause',{project:null,paused:pause},pause?'Pause requests signed':'Resume requests signed');
+      }
+    }catch(e){ws.issue=String(e);}
+  }
+</script>
+{#if kind==='setup'&&ws.data?.installation}
+  <Installation {ws}/>
+{:else if output||kind==='ticket'}
+  <div class="stack">
+    {#if kind==='identity'}
+      <p>Send this public device identity to the project owner. Confirm the device ID with them separately.</p>
+      <button class="text-btn mono" title={d.device.id} onclick={()=>ws.copy(d.device.id)}>Copy ID · {short(d.device.id)}<Copy size={14}/></button>
+    {:else if kind==='invite'}
+      <p>Share this invitation privately with the intended device. The recipient needs your owner ID from a separate trusted channel.</p>
+      <button class="text-btn mono" onclick={()=>ws.copy(d.device.id)}>Copy owner ID · {short(d.device.id)}<Copy size={14}/></button>
+    {:else}
+      <p>This ticket lets enrolled peers find your device. It contains connection details and grants no membership.</p>
+    {/if}
+    <textarea readonly class="mono" aria-label="Public data" rows="7" value={output} onfocus={e=>e.currentTarget.select()}></textarea>
+    <div class="modal-actions"><button onclick={()=>ws.close()}>Done</button>
+      <button class="primary" disabled={!output} onclick={()=>ws.copy(output)}><Copy size={15}/>{kind==='identity'?'Copy identity':kind==='invite'?'Copy invitation':'Copy ticket'}</button>
+    </div>
+  </div>
+{:else}
+  <form onsubmit={submit}>
+    {#if kind==='invite'}
+      <label>Device identity<textarea required rows="4" class="mono" bind:value={raw} placeholder="Paste the device identity JSON"></textarea></label>
+      <label>Project role<select bind:value={role}><option value="contributor">Contributor</option><option value="executor">Execution node</option><option value="maintainer">Maintainer</option></select></label>
+      <div class="form-grid"><label>Invitation hours<input type="number" min="1" max="168" required bind:value={valid}/></label>
+        <label>Access days · 0 for no expiry<input type="number" min="0" max="3650" required bind:value={days}/></label></div>
+      {#if role==='contributor'}
+        <small>Can access project history and shared files, propose work and collaborate. Running agents requires a separate execution role.</small>
+      {:else}
+        <small>{role==='maintainer'?'Can steer and pause work, manage tasks and run agents.':'Can run agents with the device owner’s local permission.'}</small>
+        <label class="check"><input type="checkbox" bind:checked={trusted}/>Trust validation and review evidence from this device</label>
+      {/if}
+      <div class="hint amber"><KeyRound size={18}/>Signing grants access to project history and shared files. It rotates the project key and invalidates pending approvals.</div>
+    {:else if kind==='join'}
+      <p>Confirm the owner’s full device ID separately. Never paste a recovery key or a provider credential.</p>
+      <label>Verified owner ID<input class="mono" required bind:value={expectedOwner} minlength="64" maxlength="64" spellcheck="false"/></label>
+      <label>Signed invitation<textarea class="mono" required rows="6" bind:value={raw} spellcheck="false"></textarea></label>
+    {:else if kind==='pair'}
+      <p>Pair with an enrolled device using its connection ticket. Confirm the ticket came from that peer.</p>
+      <label>Ticket<textarea class="mono" rows="5" required bind:value={raw}></textarea></label>
+    {:else if kind==='setup'&&view}
+      <GuestGaps issue={d.guest_issue} {gaps} edit={()=>ws.open('settings','guest')}/>
+      {#if planningOnly&&d.validation}<p class="warning">Saving this setup turns off local validation for this project.</p>{/if}
+      <div class="segmented stretch">
+        <button type="button" class:selected={!team&&!environment} disabled={!localAllowed} onclick={()=>{environment=false;team=false;}}>One model</button>
+        <button type="button" class:selected={team} disabled={!localAllowed||!plan} onclick={()=>{environment=false;team=true;}}>Local team</button>
+        <button type="button" class:selected={environment} onclick={()=>{environment=true;team=false;}}>Environment</button>
+      </div>
+      {#if environment}
+        <p>Approve the input paths and guest tools for this project without adding a model or downloading weights.</p>
+        {#if configuredHere()}<p>Existing models keep their project access. Withdraw them in Local access if you only want to run checks here.</p>{/if}
+      {:else if team}
+        <div class="stack">
+          <strong>Find models for my team</strong>
+          {#if plan}
+            <small>{plan.peers} trusted {plan.peers===1?'peer':'peers'} online · {plan.reviewers} peer {plan.reviewers===1?'reviewer':'reviewers'} · {size(plan.memory_mib*1048576)} for a model here</small>
+            {#if plan.peer_strengths.length}<small>Peers have a track record in {plan.peer_strengths.map(key=>trialSkill[key].toLowerCase()).join(', ')}.</small>{/if}
+            <p>{planningOnly?'This computer can help with planning, classification and assistance. Compatible peers handle implementation and validation.':'Kithrail looks for coverage across the project, checks available licenses and prefers weights already here. The models can take turns using memory.'}</p>
+          {:else}
+            <p>Update the running node to get recommendations. You can still choose one model.</p>
+          {/if}
+        </div>
+        {#if group.length}<fieldset>
+          <legend>Recommended here</legend>
+          {#each group as member,i}
+            {@const pick=plan?.picks[i]}
+            <div class="line"><div class="grow"><strong>{imports[member.name]??names[member.name]??member.name}</strong>
+              {#if pick}<small>{pick.reason} · {trialSkill[pick.strength]}{pick.history?' · '+pick.history+' recorded outcomes':''}</small>{/if}
+              <small>{size(member.ram_mib*1048576)} memory floor · {member.license}</small></div>
+              <small>{d.installed.includes(member.name)?'Installed':size(member.bytes)}</small></div>
+          {/each}
+        </fieldset>{/if}
+        {#if groupBlocked}<div class="hint amber">{groupBlocked} Choose a compatible model.</div>
+        {:else if !usable}<div class="hint amber">{plan?.problem??'No group fits here. Choose one model or import compatible weights.'}</div>
+        {:else}
+          {#if configured}<p>These models can take any eligible task here. Their saved identities and other projects stay intact.</p>{/if}
+          {#if total}<label class="check"><input type="checkbox" bind:checked={teamDownload} required/>Download {size(total)} of {[...new Set(missing.map(m=>m.license))].join(' and ')} weights from the signed catalog and verify each file</label>{/if}
+          <small>Largest model needs {size(largest*1048576)} plus guest memory. A routine change needs two independent approvals. A split vote needs a third reviewer.</small>
+          {#if d.model_trials}<label class="check"><input type="checkbox" bind:checked={reviewDiscovery}/>Review ongoing model discovery after setup</label>
+            <small>Try new releases and learn from peer comparisons within a separate download allowance.</small>{/if}
+        {/if}
+      {:else}
+      <label>Local model
+        <select aria-label="Local model" bind:this={picker} bind:value={model}>
+          {#each models as m}
+            <option value={m.name} disabled={m.ram_mib>d.health.total_mib}>{imports[m.name]??names[m.name]??m.name} · {licenseProblem(rules,m)?'License blocked':d.installed?.includes(m.name)||added.includes(m.name)?'Installed':imports[m.name]?'Re-import':size(m.bytes)}{imports[m.name]?' · '+short(m.sha256):''}</option>
+          {/each}
+        </select>
+      </label>
+      <button class="text-btn" type="button" aria-expanded={browsing} disabled={ws.working} onclick={()=>browsing=!browsing}>{browsing?'Close Ollama library':'Import from Ollama'}</button>
+      {#if browsing}<fieldset><legend>Ollama library</legend><Ollama {ws} onpick={selectImport}/></fieldset>{/if}
+      {#if selected}
+        <div class="row"><Cpu size={18} class="lilac"/><small>{selected.license} · {size(selected.ram_mib*1048576)} memory floor · SHA-256 {short(selected.sha256)}</small></div>
+        {#if d.local_backend!=='cpu'}
+          <label class="check"><input type="checkbox" bind:checked={gpu}/>Use {d.local_backend==='metal'?'Metal':'CUDA'} for this model</label>
+          <small>Applies to every project using this model on this computer. Task guests have no GPU access.</small>
+        {/if}
+        {#if blocked}
+          <div class="hint amber" role="status">{blocked}</div>
+        {:else if !installed&&imports[model]}
+          <div class="hint amber">The verified copy is missing. {selected.source.startsWith('hub:')?'Check the trial history in Resources.':'Re-import these weights from Ollama first.'}</div>
+        {:else if !installed}
+          <label class="check"><input type="checkbox" required bind:checked={download}/>Download {size(selected.bytes)} once from the signed catalog and verify its hash</label>
+        {/if}
+      {/if}
+      {/if}
+      {#if !environment}
+        <fieldset><strong>Automatic task matching</strong>
+          <small>Kithrail learns which agents do well on each kind of work. Agents can take any eligible task on {view.spec.name}, including work outside their specialties.</small>
+          <small>{trustedHere?'Authors cannot approve their own changes.':'Reviews require a trusted peer.'}</small>
+          {#if team}
+            <label class="check"><input type="checkbox" bind:checked={teamDiscover}/>Allow the whole team to propose improvements when idle</label>
+            <small>Leave unchecked to keep each model’s current idle permissions.</small>
+          {:else}
+            <label class="check"><input type="checkbox" bind:checked={discover}/>Allow this model to propose improvements when idle</label>
+          {/if}
+          {#if team?teamDiscover:discover}<small>Other agents may start working on a proposed improvement automatically.</small>{/if}
+        </fieldset>
+      {/if}
+      {#if !d.enrolled && configuredHere()}
+        <fieldset><strong>Renew project access</strong>
+          {#each d.bindings.filter(b=>b.projects.includes(view.project)) as binding}
+            <p>{binding.provider} · {binding.model}</p>
+          {/each}
+          <label class="check"><input type="checkbox" required/>Apply this new specification to existing connections. Models I did not change will keep their listed permissions.</label>
+        </fieldset>
+      {/if}
+      {#if view.spec.repos.length}
+        <label class="check"><input type="checkbox" bind:checked={replicated} disabled={!view.snapshot||validation&&!!view.spec.git_metadata?.length}/>Use the signed shared snapshot</label>
+        {#each view.spec.repos as r}
+          <div class="item">
+            {#if replicated}
+              <strong>{r.name} · {short(r.revision)}</strong>
+            {:else}
+              <div class="row"><label class="grow">{r.name} · {short(r.revision)}<input required={!d.enrolled} placeholder={d.enrolled?"Keep the enrolled checkout":"Absolute checkout directory"} bind:value={roots[r.name]} spellcheck="false"/></label>
+                <button type="button" style="align-self:end" aria-label={'Browse for '+r.name} onclick={()=>browse(r.name)}>Browse…</button></div>
+            {/if}
+            <small>Read scope · {r.inputs.join(', ')||'No files'}</small>
+            {#if r.excluded?.length}<small>Excluded · {r.excluded.join(', ')}</small>{/if}
+            {#if r.writable.length}<small>Proposed edits · {r.writable.join(', ')}</small>
+            {:else}<small>Read-only · No edits allowed</small>{/if}
+            {#if r.generated?.length}<small>Managed outputs · {r.generated.join(', ')}</small>{/if}
+            {#if view.spec.git_metadata?.includes(r.name)}<small>Local execution also grants the guest this commit’s metadata and all tracked path names. Excluded file contents stay outside the guest.</small>{/if}
+          </div>
+        {/each}
+        {#if view.spec.protected_paths?.length}
+          <details class="item"><summary>Protected inputs · {view.spec.protected_paths.length}</summary>
+            {#each view.spec.protected_paths as path}<small><code>{path}</code></small>{/each}
+          </details>
+        {/if}
+      {/if}
+      {#if !!trustedHere&&!planningOnly}
+        <label class="check"><input type="checkbox" bind:checked={validation}
+          onchange={e=>{if(e.currentTarget.checked&&view.spec.git_metadata?.length)replicated=false;}}/>Run required candidate checks on this computer</label>
+        {#if validation}
+          <small>Uses a fresh VM for each candidate. Results and approved evidence are shared with authorized peers.</small>
+          {#if view.spec.checks.length}<details class="item"><summary>Guest checks · {view.spec.checks.length}</summary>
+            {#each view.spec.checks as c}<p>{c.repo}{c.repo!==c.name?' · '+c.name:''}</p><GuestCommand argv={c.argv} expected={c.expected_stdout} cue={c.capture_after_stdout}/>{/each}
+          </details>{/if}
+        {/if}
+      {:else if !trustedHere}<p>Only a trusted device can validate candidates.</p>{/if}
+      {#if !environment||validation}
+        {#if d.contribution.headless}
+          <div class="hint"><ShieldCheck size={17}/>Headless mode skips the idle check for this computer. You can change it in Control center.</div>
+        {:else}
+          <label class="check"><input type="checkbox" bind:checked={active}/>Allow local generation and automatic VM work while I’m active</label>
+          <div class="hint"><ShieldCheck size={17}/>
+            {#if active}
+              This applies to every project on this computer. Power and load limits still apply.
+            {:else}
+              All projects wait for {idleDuration(d.contribution.idle_seconds||600)} without input. You can still run a baseline yourself.
+            {/if}
+          </div>
+        {/if}
+      {/if}
+    {:else if kind==='settings'}
+      {#if id!=='agents'}
+        <label class="check"><input type="checkbox" bind:checked={limits.enabled}/>Enable background contributions</label>
+      {/if}
+      <fieldset>
+        <strong>Concurrency on this computer</strong>
+        <label>Concurrent jobs<input type="number" required min="1" max="16" bind:value={limits.slots}/></label>
+        <small>This total covers every provider and project, including validation jobs.</small>
+        {#if providerSlots}
+          <strong>Active agents per provider</strong>
+          <div class="form-grid">
+            {#each agentProviders as provider}
+              <label>{label(provider)} agents<input type="number" required min="1" max="16" step="1" bind:value={providerSlots[provider]}/></label>
+            {/each}
+          </div>
+          {#if Number.isInteger(limits.slots)&&limits.slots>=1&&limits.slots<=16&&Object.values(providerSlots).some(n=>n>limits.slots)}
+            <small class="amber">Raise Concurrent jobs to use a higher provider limit. The device currently allows {limits.slots} {limits.slots===1?'job':'jobs'} at once.</small>
+          {/if}
+          <small>All models stay enrolled. Each limit covers introductions and work across all accounts on this computer.</small>
+        {/if}
+        <small>Changing only concurrency lets active jobs finish. A lower limit holds back new starts.</small>
+      </fieldset>
+      {#if id!=='agents'}
+      <div class="form-grid">
+        <label>CPU threshold · %<input type="number" required min="0" max="100" bind:value={limits.max_cpu_percent}/></label>
+        <label>GPU threshold · %<input type="number" required min="0" max="100" bind:value={limits.max_gpu_percent}/></label>
+        <label>Free memory · MiB<input type="number" required min="0" bind:value={limits.min_free_mib}/></label>
+        <label>Temperature · °C<input type="number" required min="1" max="100" bind:value={limits.max_celsius}/></label>
+      </div>
+      <label>Idle threshold · seconds<input type="number" required min="0" max="86400" bind:value={limits.idle_seconds}/></label>
+      <label class="check"><input type="checkbox" bind:checked={limits.allow_battery}/>Allow work on battery or unknown power</label>
+      {#if d.health.os==='linux'}<label class="check"><input type="checkbox" bind:checked={limits.headless}/>Headless server · ignore user inactivity</label>{/if}
+      <div class="line"><strong>Available hours · UTC</strong><button type="button" class="text-btn" onclick={()=>limits.utc_hours=limits.utc_hours.length===24?[]:Array.from({length:24},(_,i)=>i)}>{limits.utc_hours.length===24?'Clear':'Select all'}</button></div>
+      <div class="hours">{#each Array(24) as _,hour}
+        <button type="button" class:chosen={limits.utc_hours.includes(hour)} aria-pressed={limits.utc_hours.includes(hour)}
+          onclick={()=>limits.utc_hours=limits.utc_hours.includes(hour)?limits.utc_hours.filter(h=>h!==hour):[...limits.utc_hours,hour].sort((a,b)=>a-b)}>{String(hour).padStart(2,'0')}</button>
+      {/each}</div>
+      <details open={id==='guest'}>
+        <summary data-dialog-focus={id==='guest'?'guest':undefined}>Guest and model limits</summary>
+        <p>Edits apply to every project on this computer. Work that needs more resources waits for a compatible peer.</p>
+        {#if floors.length}
+          <fieldset><strong>Minimums for {view?.spec.name}</strong>
+            {#each floors as [key,label,unit]}
+              {@const need=minimums[key]??0}
+              {@const fits=resources.guest[key]>=need}
+              {@const aboveHost=need>(host[key]??Infinity)}
+              <small class:amber={!fits||aboveHost}>{label} · {need}{unit} required · {aboveHost?'Above host maximum':fits?'Meets minimum':'Below minimum'}</small>
+            {/each}
+            {#if tooSmall}
+              <small>Use a peer with more capacity or ask the host administrator. Editing this device’s limits alone cannot meet the project requirements.</small>
+            {/if}
+          </fieldset>
+        {/if}
+        {#if d.host_limits}<HostLimits caps={d.host_limits} guest={resources.guest}/>{/if}
+        <div class="form-grid">
+          <label>Virtual CPU cores<input type="number" required min="1" max="32" bind:value={resources.guest.cores}/></label>
+          <label>Guest memory · MiB<input type="number" required min="256" max="131072" bind:value={resources.guest.memory_mib}/></label>
+          <label>Writable disk · MiB<input type="number" required min="64" max="524288" bind:value={resources.guest.disk_mib}/></label>
+          <label>Guest processes<input type="number" required min="8" max="4096" bind:value={resources.guest.pids}/></label>
+          <label>Guest lifetime · seconds<input type="number" required min="5" max="21600" bind:value={resources.guest.seconds}/></label>
+          <label>Guest file transfers · MiB<input type="number" required min="0" max="4294967295" bind:value={resources.guest.transfer_mib}/></label>
+          <label>Keep free on disk · MiB<input type="number" required min="0" max="4294967295" bind:value={resources.guest.min_free_mib}/></label>
+          <label>Output tokens per call<input type="number" required min="128" max="8192" bind:value={resources.max_tokens}/></label>
+          <label>Turns per attempt or review<input type="number" required min="1" max="20" bind:value={resources.max_generations}/></label>
+        </div>
+        <small>Direct guest downloads are disabled. A review that cannot cover the whole change within these limits stays open.</small>
+        {#if resources.guest.memory_mib+limits.min_free_mib>d.health.total_mib && d.health.total_mib}
+          <p class="warning">The guest and memory reserve exceed the memory on this computer.</p>
+        {/if}
+      </details>
+      <details>
+        <summary>Storage and peer transfers</summary>
+        <div class="form-grid">
+          <label>Encrypted artifact cache · MiB<input type="number" required min="0" max="4294967295" bind:value={resources.max_cache_mib}/></label>
+          <label>Artifacts per peer sync · MiB<input type="number" required min="0" max="512" bind:value={resources.max_sync_mib}/></label>
+        </div>
+        <small>The cache currently holds {size(d.artifact_bytes)}. A lower limit blocks new artifacts without deleting existing evidence. Zero transfer keeps syncing signed events and defers incoming files.</small>
+        {#if resources.max_cache_mib*1048576<=d.artifact_bytes}
+          <p class="warning">There is no space left to store new drafts or verification evidence at this limit.</p>
+        {/if}
+      </details>
+      <p>The idle threshold applies to local generation and automatic VM work across projects. Zero allows both during use. Changes outside the concurrency section interrupt active work on this computer.</p>
+      {/if}
+    {:else if kind==='detach'}
+      {#if id}
+        <p>Stop <strong>{d.bindings.find(b=>b.id===id)?.model}</strong> on {view?.spec.name}. Its identity and earlier work stay in project history. Other agents and project checks can continue.</p>
+      {:else}
+        <p>Stop this computer’s work on <strong>{view?.spec.name}</strong> and remove its local checkout, model and publication permissions for this project.</p>
+        <p>Membership and synchronization continue. Your files, downloaded models and earlier work stay intact.</p>
+      {/if}
+    {:else if kind==='revoke'}
+      <p>Remove device <code>{id}</code> from {view?.spec.name}. The new key protects future records. Already shared data can remain on that computer.</p>
+    {:else if kind==='pause'}
+      <div class="segmented stretch"><button type="button" class:selected={pause} onclick={()=>pause=true}><Pause size={15}/>Pause</button><button type="button" class:selected={!pause} onclick={()=>pause=false}><Play size={15}/>Resume</button></div>
+      <p>Sign a request for all projects you own. Disconnected peers apply the request when they reconnect.</p>
+      <p>{pause?'New projects you create will start paused until you resume the organization.':'Projects paused individually will stay paused.'}</p>
+      {#each d.projects.filter(p=>p.role==='owner') as p}<div class="item"><strong>{p.name}</strong><small>{short(p.id)}</small></div>{/each}
+    {/if}
+    {#if risk}<label class="check"><input type="checkbox" required bind:checked={ready}/>I confirm the scope of this change</label>{/if}
+    <div class="modal-actions">
+      <button type="button" onclick={()=>ws.close()} disabled={ws.working}>Cancel</button>
+      <button type="submit" class={kind==='revoke'||kind==='detach'?'danger':'primary'} disabled={ws.working||risk&&!ready||team&&(!usable||!!groupBlocked)||kind==='setup'&&!environment&&!team&&(!!blocked||!!imports[model]&&!installed)}>{kind==='setup'&&environment?'Save environment':team?'Enable local team':submitLabels[kind]}</button>
+    </div>
+  </form>
+{/if}

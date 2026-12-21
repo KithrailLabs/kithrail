@@ -1,0 +1,34 @@
+[package]
+name = "kithrail-model"
+version = "0.1.13"
+publish = false
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+# Match the engine's published lockfile. Newer minor releases select
+# incompatible Tokenizer types at the constrained-generation boundary.
+toktrie_hf_tokenizers = "=1.4.0"
+llguidance = { version="=1.4.0", default-features=false, features=["lark"] }
+mistralrs = { version = "0.8.1", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "io-std"] }
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+anyhow = "1"
+libc = "0.2"
+kithrail-supervision = { path = "../../crates/supervision" }
+
+[features]
+metal = ["mistralrs/metal"]
+cuda = ["mistralrs/cuda"]
+
+[profile.dev]
+debug = 0
+
+[dev-dependencies]
+# Exercise the exact kernels used by the locked GGUF reader.
+memmap2 = "=0.9.12"
+half = "=2.7.1"
+candle-core = {version = "=0.10.2", default-features = false}
+candle-nn = {version = "=0.10.2", default-features = false}

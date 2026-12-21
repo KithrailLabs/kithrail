@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""Exercise a disposable Kithrail organization on 3–8 trusted computers.
+
+Each computer runs this script independently. Only public device cards and
+sealed invitations cross the manual setup channel. From the first handshake
+onwards, participants use the regular authenticated peer network. No shared
+drive, project checkout, authority over a real node or SSH access is needed.
+"""
+import argparse
+import base64
+import concurrent.futures
+import contextlib
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from soak import Control, Node, full_history
+
+NAME = "Kithrail network endurance test"
+MIB = 1024 * 1024
+_output_lock = threading.Lock()
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def valid_release(version):
+    return (isinstance(version, str) and 0 < len(version) <= 64 and
+            re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version)
+            is not None)
+
+
+def executable_digest(binary):
+    """Hash the test daemon without storing its path or reading a user profile."""
+    require(binary.is_file() and not binary.is_symlink(), "Use a regular daemon executable")
+    value = hashlib.sha256()
+    with binary.open("rb") as file:
+        before = os.fstat(file.fileno())
+        require(before.st_size > 0, "Missing daemon content")
+        while chunk := file.read(MIB):
+            value.update(chunk)
+    after = binary.stat()
+    require(os.path.samestat(before, after) and before.st_size == after.st_size
+            and before.st_mtime_ns == after.st_mtime_ns, "Daemon changed during verification")
+    return value.hexdigest()
+
+
+def builds_digest(rows):
+    """Bind the advertised platform and binary to each role, in membership order."""
+    values = []
+    for device, row in rows:
+        version, binary = row.get("release"), row.get("daemon_sha256")
+        require(valid_release(version) and isinstance(binary, str)
+                and re.fullmatch("[0-9a-f]{64}", binary), "Invalid or missing daemon identification")
+        require(all(isinstance(row.get(k), str) and 0 < len(row[k]) <= 64
+                    and row[k].isprintable() and row[k].strip() for k in ("system", "arch")),
+                "Invalid participant platform")
+        values.append([device, row["system"], row["arch"], version, binary])
+    return hashlib.sha256(encode(values).encode()).hexdigest()
+
+
+def sync_sample(snapshot, project):
+    """Only counts and durations. Never log addresses, errors or decision contents."""
+    links = [l for l in snapshot["links"].values() if l["project"] == project]
+    starts = [l["pulling_since"] for l in links if l.get("pulling_since") is not None]
+    return dict(contacts=len(links), pulling=len(starts),
+                reconnects=sum(l.get("reconnects", 0) for l in links),
+                busy_seconds=max([0] + [snapshot["time"] - start for start in starts]),
+                longest_last_ms=max([0] + [l.get("last_pull_ms") or 0 for l in links]),
+                failed=sum(l.get("error") is not None for l in links))
+
+
+def output(**fields):
+    # Rehearsal peers share stdout. A separate newline write lets another
+    # peer append its receipt to this one, corrupting an otherwise valid run.
+    line = encode(fields) + "\n"
+    with _output_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def card(device):
+    """Short enough for the terminal's line input limit. Public keys only."""
+    return base64.urlsafe_b64encode(encode(device).encode()).decode()
+
+
+def parse_card(text):
+    require(len(text) <= 768, "Device card exceeds the size limit")
+    device = json.loads(base64.b64decode(text, altchars=b"-_", validate=True))
+    require(isinstance(device, dict) and set(device) == {"id", "encryption", "endpoint"}
+            and all(isinstance(x, str) and re.fullmatch("[a-f0-9]{64}", x)
+                    for x in device.values()), "Use a public test device card")
+    return device
+
+
+def open_package(path, expected):
+    require(not path.is_symlink() and path.is_file() and path.stat().st_size <= MIB,
+            "Expected an ordinary invitation file under 1 MiB")
+    with path.open("rb") as file:
+        packet = json.loads(file.read(MIB))
+    require(isinstance(packet, dict) and set(packet) == {"owner", "invite", "ticket"}
+            and packet["owner"] == expected and all(isinstance(v, str) and v for v in packet.values()),
+            "Unexpected invitation or owner fingerprint")
+    return packet
+
+
+def options(args):
+    # Each operator chooses the duration, traffic and outage schedule locally.
+    if hasattr(args, "restart_rounds"):
+        return dict(protocol=2, size=args.size, burst=args.initial, restart_rounds=args.restart_rounds,
+                    stagger_ms=list(args.stagger_ms), write_ms=args.write_ms, outage_ms=args.outage_ms)
+    return dict(protocol=2, size=args.size, seconds=args.seconds, interval=args.interval,
+                disrupt_every=args.disrupt_every)
+
+
+def create(owner, devices, args):
+    members = [owner.device["id"], *[d["id"] for d in devices]]
+    require(len(set(members)) == len(members) == args.size, "Expected distinct test devices")
+    vision = encode(dict(run=secrets.token_hex(16), members=members, **options(args)))
+    spec = dict(version=1, name=NAME, vision=vision, allowed_providers=["local"])
+    project = owner.rpc("create", spec=spec)["project"]
+    owner.rpc("create", spec=dict(spec, name="Owner only", vision=secrets.token_hex(16)))
+    packages = []
+    for device in devices:
+        grant = dict(device=device, role="contributor", trusted=False, expires=0)
+        packages.append(owner.rpc("invite", project=project, grant=grant, ttl=3600))
+    return project, packages
+
+
+def enroll(node, args, create_project=create):
+    if args.mode == "owner":
+        print("Owner fingerprint (verify on each peer)", node.device["id"], flush=True)
+        cards = []
+        for i in range(1, args.size):
+            key = parse_card(input(f"Paste public card for peer {i} and press Return\n").strip())
+            print(f"Peer {i} fingerprint", key["id"], flush=True)
+            cards.append(key)
+        project, packages = create_project(node, cards, args)
+        for device, package in zip(cards, packages):
+            path = node.path.parent / (device["id"] + ".invite")
+            with path.open("x") as out:
+                out.write(encode(package))
+            print("Transfer only this invitation to the named peer", path, flush=True)
+        return project
+    print("Test device fingerprint", node.device["id"], flush=True)
+    print("Send only this public card to the test owner", flush=True)
+    print(card(node.device), flush=True)
+    path = Path(input("Enter the local path to your sealed invitation\n").strip()).expanduser()
+    return accept(node, open_package(path, args.owner_id))
+
+
+def accept(node, packet):
+    project = node.rpc("join", **packet)["project"]
+    # Enrollment installs policy first. Complete the initial authenticated
+    # pull before inspecting the project specification.
+    node.rpc("pair", ticket=packet["ticket"])
+    return project
+
+
+def safety(snapshot, owner, project):
+    require(not snapshot["accounts"] and not snapshot["bindings"] and not snapshot["jobs"]
+            and not snapshot["contribution"]["enabled"] and not snapshot.get("enrolled"),
+            "Unrequested execution grant, job or financial exposure")
+    ids = [p["id"] for p in snapshot["projects"]]
+    require(project in ids and len(ids) == (2 if owner else 1), "Project visibility changed")
+    view = snapshot["view"]
+    require(not view["conflicts"] and view["spec"]["name"] == NAME
+            and not view["spec"]["repos"] and not view["spec"]["publish"]
+            and not snapshot["policy"]["allow_publish"], "Unexpected scope or conflict")
+
+
+def writer_digests(records, size, rounds):
+    """Verify every slot and compute an ordered commitment for each writer.
+
+    Equal projections alone cannot detect a locally acknowledged note that
+    vanished everywhere and was replaced by another writer's duplicate.
+    """
+    histories = [[None] * rounds for _ in range(size)]
+    for _, note in records:
+        sample = re.fullmatch(r"Station (0|[1-9][0-9]*) sample (0|[1-9][0-9]*)", note["title"])
+        require(sample is not None and re.fullmatch(r"[a-f0-9]{64}", note["text"]),
+                "Unexpected trial decision content")
+        participant, index = map(int, sample.groups())
+        require(participant < size and index < rounds and histories[participant][index] is None,
+                "Duplicate or unexpected trial decision")
+        histories[participant][index] = note["text"]
+    require(all(None not in series for series in histories), "A participant is missing decisions")
+    return [hashlib.sha256(encode(series).encode()).hexdigest() for series in histories]
+
+
+class Trial:
+    def __init__(self, node, project, owner, args, stop):
+        self.node, self.project, self.args = node, project, args
+        self.device = node.device["id"]
+        self.root = node.path.parent
+        self.owner = owner
+        self.stop = stop
+        self.peak = 0
+        self.restarts = 0
+        self.longest_restart = 0.0
+        self.worst_lag = 0
+        self.build = None
+        self.builds = None
+
+    def check_daemon(self, state=None):
+        # A process can survive replacement of the program on disk. Recheck
+        # both the file and the live version around every forced restart.
+        binary = executable_digest(self.node.command[0])
+        if state is None:
+            state = self.state()
+        release = state.get("release")
+        require(valid_release(release), "The trial requires a daemon that reports its version")
+        current = dict(release=release, daemon_sha256=binary)
+        require(self.build is None or self.build == current, "Trial daemon changed during the run")
+        self.build = current
+
+    def restart(self):
+        require(executable_digest(self.node.command[0]) == self.build["daemon_sha256"],
+                "Cannot restart with a different trial daemon")
+        self.node.start()
+        self.check_daemon()
+
+    def state(self):
+        require(not self.stop.is_set(), "Trial stopped")
+        current = self.node.rpc("status", project=self.project)
+        safety(current, self.device == self.owner, self.project)
+        require(current["policy"]["owner"] == self.owner, "Owner changed")
+        return current
+
+    def size(self):
+        # Count logical bytes including SQLite sidecars, backups and restored data.
+        used = 0
+        for p in self.root.rglob("*"):
+            # SQLite may remove a sidecar during the scan.
+            with contextlib.suppress(FileNotFoundError):
+                if p.name != "kithraild" and p.is_file():
+                    used += p.stat().st_size
+        self.peak = max(self.peak, used)
+        require(self.peak <= self.args.max_mib * MIB, "Local profile exceeded the trial ceiling")
+        return used
+
+    def send(self, phase, **data):
+        self.node.rpc("message", project=self.project, channel="project",
+                      text=encode(dict(run=self.run_id, phase=phase, **data)))
+
+    def until(self, label, inspect):
+        start = time.monotonic()
+        while time.monotonic() - start < self.args.deadline:
+            snapshot = self.state()
+            value = inspect(snapshot)
+            if value is not None:
+                return value
+            self.stop.wait(0.5)
+        raise RuntimeError(f"Timed out waiting for {label}")
+
+    def barrier(self, phase):
+        def gather(snapshot):
+            result = {}
+            for msg in snapshot["view"]["messages"]:
+                if msg["channel"] != "project":
+                    continue
+                event = json.loads(msg["text"])
+                require(event["run"] == self.run_id and msg["author"] in self.members,
+                        "Unknown test run or sender")
+                if event["phase"] == phase:
+                    require(msg["author"] not in result, "Duplicate test milestone")
+                    result[msg["author"]] = event
+            if set(result) == set(self.members):
+                return result
+        return self.until(phase, gather)
+
+    def connect(self):
+        manifest = json.loads(self.state()["view"]["spec"]["vision"])
+        self.members = manifest.pop("members")
+        self.run_id = manifest.pop("run")
+        require(manifest == options(self.args), "Local trial settings differ from the signed plan")
+        require(len(set(self.members)) == len(self.members) == self.args.size
+                and self.members[0] == self.owner and self.device in self.members,
+                "Invalid participant list")
+        self.index = self.members.index(self.device)
+
+        def active(snapshot):
+            grants = snapshot["policy"]["grants"]
+            if set(grants) != set(self.members):
+                return None
+            for member in self.members[1:]:
+                grant = grants[member]
+                require(grant["role"] == "contributor" and not grant["trusted"],
+                        "Unexpected execution authority")
+            return True
+        self.until("signed membership", active)
+        self.pair()
+
+    def pair(self):
+        self.check_daemon()
+        self.send("hello", ticket=self.node.rpc("ticket", project=self.project),
+                  system=platform.system(), arch=platform.machine(), **self.build)
+        participants = self.barrier("hello")
+        digest = builds_digest((d, participants[d]) for d in self.members)
+        require(self.builds is None or self.builds == digest, "Participants changed builds between cycles")
+        self.builds = digest
+        for device in self.members:
+            if device == self.device:
+                continue
+            contact = participants[device]["ticket"]
+            self.node.rpc("pair", ticket=contact)
+        self.send("paired", builds_sha256=self.builds)
+        require(all(m.get("builds_sha256") == self.builds for m in self.barrier("paired").values()),
+                "Peers disagree on the daemon versions or binaries")
+        output(phase="paired", run=self.run_id, index=self.index,
+               systems=[participants[d]["system"] for d in self.members],
+               local_rehearsal=self.args.mode == "local")
+
+    def verify_recovery(self, count, reference):
+        """Restore under the same disposable identity, with networking disabled."""
+        snapshot = self.root / "backup"
+        self.node.rpc("backup", path=str(snapshot))
+        self.size()
+        restore = self.root / "restore"
+        command = [self.node.command[0], "--home", restore, "--key-file", self.node.key]
+        owner = json.loads(subprocess.check_output(command + ["restore", snapshot],
+                                                   cwd=self.root, timeout=240))
+        require(owner["device"] == self.device and self.project in owner["projects"],
+                "Snapshot belongs to another identity or project")
+        with snapshot.open("rb") as file:
+            marker = self.run_id.encode()
+            carry = b""
+            while block := file.read(MIB):
+                require(marker not in carry + block, "Plaintext test marker in backup")
+                carry = block[-len(marker):]
+        child = subprocess.Popen(command + ["serve", "--offline"], cwd=self.root,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        try:
+            until = time.monotonic() + 60
+            while not (restore / "control.sock").exists():
+                require(child.poll() is None and time.monotonic() < until, "Restore did not start")
+                time.sleep(.15)
+            reader = Control(restore)
+            restored = reader.rpc("status", project=self.project)
+            require(not restored["network"], "Recovery started with an open network")
+            self.check_daemon(restored)
+            safety(restored, self.device == self.owner, self.project)
+            require(full_history(reader, self.project, count) == reference, "Restored decisions differ")
+            self.size()
+        finally:
+            child.terminate()
+            try:
+                child.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=10)
+
+    def write_sample(self, values):
+        require(not self.stop.is_set(), "Trial stopped")
+        text = secrets.token_hex(32)
+        self.node.rpc("note", project=self.project,
+                      note=dict(title=f"Station {self.index} sample {len(values)}",
+                                text=text, evidence=[], alternatives=[], links=[]))
+        values.append(text)
+
+    def confirm_history(self, own_samples):
+        """Require a paginated history, independent restores and signed writer receipts."""
+        args = self.args
+        count = len(own_samples)
+        expected = count * args.size
+        writers = []
+        proof = full_history(self.node, self.project, expected,
+                             lambda records: writers.extend(writer_digests(records, args.size, count)))
+        local_digest = hashlib.sha256(encode(own_samples).encode()).hexdigest()
+        require(writers[self.index] == local_digest, "Signed history differs from this writer's inputs")
+        self.check_daemon()
+        self.verify_recovery(expected, proof)
+        self.send("recovered", count=expected, ids=proof[0], digest=proof[1], written=local_digest)
+        for device, receipt in self.barrier("recovered").items():
+            require(receipt["written"] == writers[self.members.index(device)],
+                    "Signed history differs from another writer's inputs")
+            require(receipt["count"] == expected and (receipt["ids"], receipt["digest"]) == proof,
+                    "A peer restored a different history")
+        self.send("confirmed")
+        self.barrier("confirmed")
+        return proof
+
+    def exercise(self):
+        self.connect()
+        args = self.args
+        baseline = self.size()
+        count = math.ceil(args.seconds / args.interval)
+        expected = count * args.size
+        own_samples = []
+        started = time.monotonic()
+        for seq in range(count):
+            target = started + seq * args.interval
+            self.stop.wait(max(0, target - time.monotonic()))
+            require(time.monotonic() - target < args.deadline, "Participant missed its write window")
+            self.state()
+            self.write_sample(own_samples)
+            # Stop only this process's child daemon. Delivery may race a crash.
+            # Stagger outages across devices so other peers can keep writing.
+            restart = (seq + 1 + self.index) % args.disrupt_every == 0
+            if restart:
+                when = time.monotonic()
+                self.node.stop(crash=True)
+                self.stop.wait(min(5, args.interval * .25))
+                self.restart()
+                self.longest_restart = max(self.longest_restart, time.monotonic() - when)
+                self.restarts += 1
+            present = self.state()["decision_count"]
+            require(0 <= present <= expected, "Unexpected decision count")
+            lag = max(0, (seq + 1) * args.size - present)
+            self.worst_lag = max(self.worst_lag, lag)
+            used = self.size()
+            if seq % 20 == 0 or restart:
+                output(phase="writing", index=self.index, local_notes=seq+1, visible_notes=present,
+                       elapsed=round(time.monotonic()-started, 2), bytes=used, restarts=self.restarts)
+        self.stop.wait(max(0, started + args.seconds - time.monotonic()))
+        finished = time.monotonic()
+
+        next_report = 2
+
+        def complete(snapshot):
+            nonlocal next_report
+            total = snapshot["decision_count"]
+            require(total <= expected, "Unexpected extra decisions")
+            waiting = time.monotonic() - finished
+            if waiting >= next_report or total == expected:
+                sample = sync_sample(snapshot, self.project)
+                if waiting >= 2 or sample["reconnects"]:
+                    output(phase="catchup", index=self.index, seconds=round(waiting, 2),
+                           missing=expected-total, **sample)
+                next_report = waiting + 5
+            return True if total == expected else None
+
+        self.until("all test decisions", complete)
+        catchup = time.monotonic()-finished
+        proof = self.confirm_history(own_samples)
+        # Let peers finish any in-flight pull before the temporary profile exits.
+        self.stop.wait(min(18, args.interval * 2))
+        self.check_daemon()
+        self.size()
+        output(result="passed", run=self.run_id, index=self.index, nodes=args.size,
+               builds_sha256=self.builds, **self.build,
+               device=self.device, system=platform.system(), arch=platform.machine(),
+               members_sha256=hashlib.sha256(encode(self.members).encode()).hexdigest(),
+               schedule=options(args), profile_limit_bytes=args.max_mib*MIB,
+               local_rehearsal=args.mode == "local", notes=expected, restored=True,
+               verified_writers=args.size, writes_per_participant=count,
+               elapsed=round(finished-started, 2), restarts=self.restarts,
+               restart_seconds=round(self.longest_restart, 2),
+               final_sync_seconds=round(catchup, 2), worst_round_lag=self.worst_lag,
+               initial_bytes=baseline, peak_bytes=self.peak, decisions_sha256=proof[1])
+
+
+@contextlib.contextmanager
+def temporary_node(args):
+    with tempfile.TemporaryDirectory(prefix="kr-trial-") as directory:
+        root = Path(directory).resolve()
+        binary = root / "kithraild"
+        shutil.copy2(args.binary, binary)
+        node = Node(root, binary, "test", loopback=args.mode == "local")
+        try:
+            yield node
+        finally:
+            node.stop()
+
+
+def rehearse(args, stop, *, prepare=temporary_node, create_project=create, trial=Trial):
+    """Exercise the same public card, invite and session paths on one host."""
+    with contextlib.ExitStack() as stack:
+        nodes = [stack.enter_context(prepare(args)) for _ in range(args.size)]
+        owner = nodes[0]
+        cards = [parse_card(card(node.device)) for node in nodes[1:]]
+        project, packages = create_project(owner, cards, args)
+        for node, package in zip(nodes[1:], packages):
+            file = node.path.parent / "transfer.invite"
+            file.write_text(encode(package))
+            packet = open_package(file, owner.device["id"])
+            require(accept(node, packet) == project, "Unexpected project")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.size) as pool:
+            tasks = [pool.submit(trial(n, project, owner.device["id"], args, stop).exercise)
+                     for n in nodes]
+            try:
+                for future in concurrent.futures.as_completed(tasks):
+                    future.result()
+            finally:
+                stop.set()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["local", "owner", "peer"])
+    parser.add_argument("--owner-id", help="Verified disposable owner fingerprint, required on each peer")
+    parser.add_argument("--binary", required=True, type=Path, help="Path to the trusted kithraild executable")
+    parser.add_argument("--size", type=int, default=3, help="Total computers including owner")
+    parser.add_argument("--seconds", type=int, default=7*86400)
+    parser.add_argument("--interval", type=int, default=300)
+    parser.add_argument("--disrupt-every", type=int, default=12)
+    parser.add_argument("--deadline", type=int, default=1800, help="Maximum seconds to wait at each barrier")
+    parser.add_argument("--max-mib", type=int, default=1024)
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("Run without Python optimization to keep verification assertions active")
+    if (args.mode == "peer") != bool(args.owner_id) or (
+            args.owner_id and not re.fullmatch("[a-f0-9]{64}", args.owner_id)):
+        parser.error("Specify the expected --owner-id only on a peer")
+    if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
+        parser.error("Specify a built kithraild program")
+    if not (3 <= args.size <= 8 and 1 <= args.interval <= args.seconds
+            and args.disrupt_every >= args.size and args.deadline >= 15 and args.max_mib >= 16):
+        parser.error("Invalid limits, timing or participant count")
+    args.binary = args.binary.resolve()
+    os.umask(0o077)
+    stop = threading.Event()
+
+    def cancel(*_):
+        stop.set()
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, cancel)
+    signal.signal(signal.SIGINT, cancel)
+    if args.mode == "local":
+        rehearse(args, stop)
+    else:
+        with temporary_node(args) as node:
+            project = enroll(node, args)
+            owner = args.owner_id or node.device["id"]
+            Trial(node, project, owner, args, stop).exercise()
+
+
+if __name__ == "__main__":
+    main()

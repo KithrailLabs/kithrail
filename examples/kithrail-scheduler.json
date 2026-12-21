@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "name": "Kithrail scheduling",
+  "vision": "Test the committed core and scheduling rules together. Keep implementation and dependencies read-only. Propose new Rust integration tests only in crates/scheduler/tests. Prepare the local registry for kithrail-scheduler using the project’s pinned Cargo.lock before validation.",
+  "allowed_providers": [
+    "local"
+  ],
+  "publish": false,
+  "min_disk_mib": 1536,
+  "guest_requirements": {
+    "cores": 2,
+    "memory_mib": 2048,
+    "transfer_mib": 128,
+    "seconds": 900
+  },
+  "repos": [
+    {
+      "name": "kithrail",
+      "remote": "KithrailLabs/kithrail",
+      "branch": "main",
+      "revision": "0000000000000000000000000000000000000000",
+      "inputs": [
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates/core",
+        "crates/scheduler"
+      ],
+      "writable": [
+        "crates/scheduler/tests"
+      ]
+    }
+  ],
+  "protected_paths": [
+    "kithrail/Cargo.lock",
+    "kithrail/Cargo.toml",
+    "kithrail/crates/core",
+    "kithrail/crates/scheduler/Cargo.toml",
+    "kithrail/crates/scheduler/src"
+  ],
+  "dependencies": [
+    "kithrail/Cargo.lock"
+  ],
+  "cargo_roots": {
+    "kithrail/Cargo.lock": [
+      "kithrail-scheduler"
+    ]
+  },
+  "toolchains": {
+    "rust": "1.99.1",
+    "python3": "3.12.16"
+  },
+  "checks": [
+    {
+      "name": "workspace",
+      "repo": "kithrail",
+      "argv": [
+        "python3",
+        "-B",
+        "-c",
+        "from pathlib import Path\nimport os, shutil, subprocess, tempfile, tomllib\n\nroot = Path.cwd()\ntargets = ['crates/core', 'crates/scheduler']\nheader = (root/'Cargo.toml').read_text()\noriginal = tomllib.loads(header)['workspace']\nif original['members'] != ['crates/*', 'desktop/src-tauri'] or original['default-members'] != ['crates/kithraild', 'crates/guest']:\n    raise SystemExit('Review the workspace membership before testing another revision.')\nlines = header.splitlines()\nfor i, line in enumerate(lines):\n    if line.startswith(('members = ', 'default-members = ')):\n        lines[i] = line.split(' = ')[0] + ' = [\"crates/core\", \"crates/scheduler\"]'\nmanifest = '\\n'.join(lines) + '\\n'\nsection = tomllib.loads(manifest)['workspace']\nif section['members'] != targets or section['default-members'] != targets:\n    raise SystemExit('Unexpected workspace layout.')\n\ndef inventory(lock):\n    packages = tomllib.loads(lock.read_text())['package']\n    return {(p['name'], p['version'], p.get('source'), p.get('checksum')) for p in packages}\n\nwith tempfile.TemporaryDirectory(prefix='kithrail-suite-', dir=root) as temp:\n    suite = Path(temp)\n    for folder in targets:\n        shutil.copytree(root/folder, suite/folder)\n    (suite/'Cargo.toml').write_text(manifest)\n    shutil.copyfile(root/'Cargo.lock', suite/'Cargo.lock')\n    env = dict(os.environ, CARGO_BUILD_JOBS='2', CARGO_PROFILE_DEV_DEBUG='0', CARGO_PROFILE_TEST_DEBUG='0', CARGO_INCREMENTAL='0', CARGO_TARGET_DIR=str(suite/'target'))\n    subprocess.run(['cargo', 'metadata', '--offline', '--format-version', '1'], cwd=suite, env=env, stdout=subprocess.DEVNULL, check=True)\n    selected = inventory(suite/'Cargo.lock')\n    if not selected <= inventory(root/'Cargo.lock'):\n        raise SystemExit('A dependency differs from the approved lock.')\n    print('Kithrail core and scheduler ·', len(selected), 'locked packages including local crates', flush=True)\n    subprocess.run(['cargo','test','--workspace','--offline','--frozen','--tests','--','--test-threads=1'], cwd=suite, env=env, check=True)\n"
+      ]
+    }
+  ]
+}

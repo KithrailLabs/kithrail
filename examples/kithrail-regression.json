@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "name": "Kithrail regression lab",
+  "vision": "Improve CPU limit test coverage in Kithrail. Keep the local worker implementation and the acceptance harness unchanged. Propose only the missing Rust integration test.",
+  "allowed_providers": [
+    "local"
+  ],
+  "publish": false,
+  "repos": [
+    {
+      "name": "kithrail",
+      "remote": "KithrailLabs/kithrail",
+      "branch": "main",
+      "revision": "0000000000000000000000000000000000000000",
+      "inputs": [
+        "crates/providers/src/threads.rs",
+        "scripts/check_threads.rs",
+        "crates/providers/tests/thread_budget.rs"
+      ],
+      "writable": [
+        "crates/providers/tests/thread_budget.rs"
+      ]
+    }
+  ],
+  "protected_paths": [
+    "kithrail/crates/providers/src/threads.rs",
+    "kithrail/scripts/check_threads.rs"
+  ],
+  "toolchains": {
+    "rust": "1.99.1"
+  },
+  "checks": [
+    {
+      "name": "threads",
+      "repo": "kithrail",
+      "argv": [
+        "/bin/sh",
+        "-ec",
+        "if [ ! -f crates/providers/tests/thread_budget.rs ]; then echo 'missing regression coverage for the thread budget' >&2; exit 1; fi\nset --\nif [ -x /opt/tools/bin/rust-lld ]; then set -- -Clinker=rust-lld -Lnative=/usr/lib; fi\nrustc \"$@\" --edition=2024 scripts/check_threads.rs -o check_threads\n./check_threads \"$@\"\nmkdir -p activation/src activation/tests\ncp crates/providers/tests/thread_budget.rs activation/tests/\nsed 's/| now.saturating_duration_since/| now.saturating_duration_since(*at) >= Duration::from_secs(1) \\&\\& now.saturating_duration_since/' crates/providers/src/threads.rs > activation/src/threads.rs\nif cmp -s crates/providers/src/threads.rs activation/src/threads.rs; then echo 'activation fixture no longer matches the source' >&2; exit 1; fi\nrustc \"$@\" --edition=2024 --test activation/tests/thread_budget.rs -o activation/tests-bin\nif ./activation/tests-bin --exact odd_thread_budget > activation/output; then\n  echo 'missing regression coverage for immediate reduction at now, before any time has elapsed' >&2\n  exit 1\nelse\n  test \"$?\" = 101\nfi\ngrep -Fq 'test odd_thread_budget ... FAILED' activation/output\ngrep -Fq 'assertion' activation/output\necho 'Detected delayed activation'"
+      ]
+    }
+  ]
+}

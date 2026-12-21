@@ -1,0 +1,1043 @@
+use super::*;
+use kithrail_isolation::Report;
+use kithrail_project::{ChangeSet, DraftEdits, Edit, Proposal, Tree};
+
+fn numeric(spec: &ProjectSpec) -> GoalInput {
+    GoalInput {
+        expected: digest(spec),
+        persistent: true,
+        target: Some(MeasurementInput {
+            check: spec.checks[0].name.clone(),
+            comparison: Comparison::AtMost,
+            value: "120".into(),
+        }),
+    }
+}
+
+fn profile(db: &Store, project: &str, binding: &Binding) -> Result<Id> {
+    let agent = prompts::agent(
+        binding,
+        &db.identity().id(),
+        Profile {
+            name: "Fixture Worker".into(),
+            presentation: "neutral".into(),
+            avatar: Avatar::default(),
+        },
+    )?;
+    let key = agent.id();
+    db.append(project, Action::Profile { agent })?;
+    Ok(key)
+}
+
+fn plan(db: &Store, p: &str, key: &str, parallel: bool) -> Result<Id> {
+    let view = db.view(p)?;
+    let o = &view.objectives[key];
+    let mut tasks = prompts::rule_plan(&o.title, &prompts::rules(&o.title), &view.spec)?;
+    assert_eq!(tasks.len(), 1);
+    if parallel {
+        let mut other = tasks[0].clone();
+        other.key = "additional".into();
+        other.title = "Improve the time format on the schedule".into();
+        tasks.push(other);
+    }
+    let task = task_id(key, o.revision, &tasks[0].key);
+    db.append(
+        p,
+        Action::Plan {
+            objective: key.into(),
+            revision: o.revision,
+            tasks,
+        },
+    )?;
+    Ok(task)
+}
+
+const REQUEST: &str = "Shorten the route description and preserve the destination.";
+fn fixture(dir: &Path, parallel: bool) -> Result<(Store, Id, Id, Id)> {
+    let db = Store::open(dir.join("db"), Identity::generate())?;
+    let spec = kithrail_project::example()?.0;
+    let p = db.create(spec.clone())?;
+    let agent = profile(&db, &p, &local(&p, &["implement", "review"]))?;
+    db.append(
+        &p,
+        goals::objective(
+            "goal".into(),
+            1,
+            REQUEST.into(),
+            Priority::Directed,
+            numeric(&spec).resolve(&spec)?,
+        ),
+    )?;
+    let task = plan(&db, &p, "goal", parallel)?;
+    Ok((db, p, task, agent))
+}
+
+fn start_attempt(db: &Store, p: &str, task: &str, agent: &str, attempt: &str) -> Result<()> {
+    db.append(
+        p,
+        Action::Claim {
+            task: task.into(),
+            agent: agent.into(),
+            attempt: attempt.into(),
+            score: 100_000,
+            until: now() + 300,
+            basis: None,
+        },
+    )?;
+    db.append(
+        p,
+        Action::Start {
+            attempt: attempt.into(),
+        },
+    )?;
+    Ok(())
+}
+
+fn save(attempt: &str, artifact: &str, from: Option<&str>, suspend: bool) -> Action {
+    Action::Checkpoint {
+        attempt: attempt.into(),
+        artifact: Some(artifact.into()),
+        continued_from: from.map(str::to_owned),
+        suspend,
+        summary: "Saved the current route description.".into(),
+    }
+}
+
+const NEXT: &str = "Finish the description and check the resulting length.";
+fn advance(attempt: &str, artifact: &str) -> Action {
+    Action::Continue {
+        attempt: attempt.into(),
+        summary: NEXT.into(),
+        artifact: artifact.into(),
+        usage: Usage {
+            input: 170,
+            output: 61,
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn signed_progress_is_bounded_rebuildable_and_waits_for_missing_bytes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, p, task, agent) = fixture(dir.path(), false)?;
+    let a = digest("draft-one");
+    let b = digest("draft-two");
+    let c = digest("draft-three");
+    start_attempt(&db, &p, &task, &agent, "first")?;
+    assert!(db.append(&p, advance("first", &a)).is_err());
+    db.append(&p, save("first", &a, None, false))?;
+    assert!(db.append(&p, advance("first", &b)).is_err());
+    db.append(&p, advance("first", &a))?;
+    assert!(db.append(&p, save("first", &b, None, true)).is_err());
+    let v = db.view(&p)?;
+    let t = &v.tasks[&task];
+    let first = v.recovery(t).unwrap();
+    assert_eq!(first.usage.output, 61);
+    assert_eq!(v.next_step(first), Some(NEXT));
+    assert_eq!(v.attempts_used(t), 1);
+    assert!(!workflow::Inputs::local(&db, &v)?.task(&v, t));
+    start_attempt(&db, &p, &task, &agent, "interrupted")?;
+    db.append(&p, save("interrupted", &a, Some("first"), true))?;
+    let v = db.view(&p)?;
+    let latest = v.recovery(&v.tasks[&task]).unwrap();
+    assert_eq!(latest.id, "interrupted");
+    assert_eq!(v.next_step(latest), Some(NEXT));
+    start_attempt(&db, &p, &task, &agent, "second")?;
+    db.append(&p, save("second", &a, Some("interrupted"), false))?;
+    assert!(db.append(&p, advance("second", &a)).is_err());
+    db.append(&p, save("second", &b, None, false))?;
+    db.append(&p, advance("second", &b))?;
+    start_attempt(&db, &p, &task, &agent, "third")?;
+    db.append(&p, save("third", &c, None, false))?;
+    assert!(db.append(&p, advance("third", &c)).is_err());
+    db.append(
+        &p,
+        Action::Failed {
+            attempt: "third".into(),
+            reason: "Worker returned no change".into(),
+            usage: Usage::default(),
+        },
+    )?;
+    let mut v = db.view(&p)?;
+    let before = digest(&v);
+    db.rebuild(&p)?;
+    assert_eq!(digest(&db.view(&p)?), before);
+    let t = &v.tasks[&task];
+    assert_eq!(v.continuations_used(t), 2);
+    assert_eq!(v.failed_attempts(t), 1);
+    assert_eq!(v.attempts_used(t), ROUND_LIMIT);
+    // The largest wall clock value belongs to an older checkpoint.
+    v.attempts.get_mut("first").unwrap().updated = u64::MAX;
+    assert_eq!(v.recovery(t).unwrap().id, "third");
+    let question = "Choose a shorter route description.";
+    db.append(
+        &p,
+        Action::Question {
+            task: task.clone(),
+            round: 0,
+            text: question.into(),
+        },
+    )?;
+    db.append(
+        &p,
+        Action::Answer {
+            task: task.clone(),
+            round: 0,
+            question: question.into(),
+            text: "Keep only the final destination.".into(),
+        },
+    )?;
+    let v = db.view(&p)?;
+    let t = &v.tasks[&task];
+    assert_eq!(t.round, 1);
+    assert_eq!(v.attempts_used(t), 0);
+    assert!(v.recovery(t).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_edit_requires_a_current_check_and_explicit_removal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, p, task, _) = fixture(dir.path(), true)?;
+    let rt = Runtime::new(db.clone(), dir.path().into(), None)?;
+    let mut v = db.view(&p)?;
+    let spec = v.spec.clone();
+    let target = v.goals["goal"].target.clone().unwrap();
+    assert!(
+        v.tasks[&task]
+            .work
+            .criteria
+            .iter()
+            .any(|s| s.contains("at most 120"))
+    );
+    assert!(v.final_target(&v.tasks[&task]).is_none());
+    let sibling = v.tasks.keys().find(|k| *k != &task).unwrap().clone();
+    v.tasks.get_mut(&sibling).unwrap().accepted = Some(digest("combined"));
+    assert_eq!(v.final_target(&v.tasks[&task]), Some(&target));
+    assert!(v.goal_problem(&v.objectives["goal"]).is_some());
+    v.publication_order.push(digest("combined"));
+    assert!(v.goal_problem(&v.objectives["goal"]).is_none());
+    for invalid in ["", "200 ms", "1e8", "0.3333333333"] {
+        let mut request = numeric(&spec);
+        request.target.as_mut().unwrap().value = invalid.into();
+        assert!(request.resolve(&spec).is_err());
+    }
+    let mut newer = spec.clone();
+    newer.checks[0].argv.push("--different".into());
+    assert!(numeric(&spec).resolve(&newer).is_err());
+    assert!(target.check_recipe(&newer).is_err());
+    let mut fixed = spec.clone();
+    fixed.checks[0].expected_stdout = Some("4".into());
+    assert!(numeric(&fixed).resolve(&fixed).is_err());
+    let mut capture = spec.clone();
+    capture.checks[0].visual = true;
+    assert!(numeric(&capture).resolve(&capture).is_err());
+    let steer = |revision, goal| Control::Steer {
+        project: p.clone(),
+        objective: "goal".into(),
+        revision,
+        title: "Preserve the station name in the shorter description.".into(),
+        goal,
+    };
+    rt.control(steer(1, None)).await?;
+    assert_eq!(db.view(&p)?.goals["goal"].target, Some(target));
+    let parallel = plan(&db, &p, "goal", false)?;
+    db.append(
+        &p,
+        Action::Project {
+            spec: Box::new(newer.clone()),
+            previous: Some(digest(&spec)),
+        },
+    )?;
+    let v = db.view(&p)?;
+    assert_eq!(v.state(&v.tasks[&parallel], now()), State::Blocked);
+    assert!(rt.control(steer(2, None)).await.is_err());
+    assert!(rt.control(steer(2, Some(numeric(&spec)))).await.is_err());
+    rt.control(steer(
+        2,
+        Some(GoalInput {
+            expected: digest(&newer),
+            persistent: false,
+            target: None,
+        }),
+    ))
+    .await?;
+    let cleared = db.view(&p)?;
+    assert!(cleared.goals.is_empty());
+    assert_eq!(
+        cleared.state(&cleared.tasks[&parallel], now()),
+        State::Superseded
+    );
+    Ok(())
+}
+
+fn boarding() -> Edit {
+    Edit {
+        repo: "demo".into(),
+        path: "boarding.py".into(),
+        content: "def board(seats): return seats > 0\n".into(),
+        remove: false,
+    }
+}
+
+fn example_tree() -> Result<Tree> {
+    let (spec, _, mut objects) = kithrail_project::example()?;
+    let archive = serde_json::from_slice(&objects.pop().unwrap())?;
+    Tree::restore(
+        &spec,
+        archive,
+        Arc::new(move |_| Ok(objects[0].clone())),
+        65536,
+    )
+}
+
+#[tokio::test]
+async fn a_continuation_cannot_smuggle_a_ready_submission_or_an_empty_edit() -> Result<()> {
+    let tree = example_tree()?;
+    for shape in ["malformed", "candidate", "empty", "wrong-round", "valid"] {
+        let dir = tempfile::tempdir()?;
+        let (db, p, task, agent) = fixture(dir.path(), false)?;
+        let mut draft = DraftEdits::new(&tree, &task, u32::from(shape == "wrong-round"));
+        if shape != "empty" {
+            draft.stage(&tree, vec![boarding()]).await?;
+        }
+        let bytes = match shape {
+            "malformed" => b"not a draft".to_vec(),
+            "candidate" => serde_json::to_vec(
+                &draft.candidate(&tree, "Unverified proposal must not submit.".into())?,
+            )?,
+            _ => serde_json::to_vec(&draft)?,
+        };
+        let blob = db.put(&p, &bytes)?;
+        start_attempt(&db, &p, &task, &agent, "attempt")?;
+        db.append(&p, save("attempt", &blob, None, false))?;
+        db.append(&p, advance("attempt", &blob))?;
+        let v = db.view(&p)?;
+        let rt = Runtime::new(db, dir.path().into(), None)?;
+        let t = &v.tasks[&task];
+        assert!(workflow::Inputs::local(&rt.db, &v)?.task(&v, t));
+        assert_eq!(
+            rt.recover_work(&v, t, &tree).await.is_ok(),
+            shape == "valid",
+            "{shape}"
+        );
+        assert!(rt.db.view(&p)?.candidates.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn reopening_a_rejected_change_alone_cannot_spend_a_continuation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, p, task, agent) = fixture(dir.path(), false)?;
+    let tree = example_tree()?;
+    let cs = ChangeSet::create(
+        &tree,
+        &task,
+        Proposal {
+            summary: "Check the original seat count.".into(),
+            edits: vec![boarding()],
+        },
+    )?;
+    start_attempt(&db, &p, &task, &agent, "rejected")?;
+    db.append(
+        &p,
+        Action::Submit {
+            attempt: "rejected".into(),
+            changes: cs.repositories(),
+            artifact: db.put(&p, &serde_json::to_vec(&cs)?)?,
+            coauthors: Default::default(),
+            usage: Usage::default(),
+            rebased_from: None,
+        },
+    )?;
+    let view = db.view(&p)?;
+    db.append(
+        &p,
+        Action::Validate {
+            candidate: view.attempts["rejected"].result.clone().unwrap(),
+            checks: vec![Finding {
+                check: view.spec.checks[0].name.clone(),
+                passed: false,
+                proof: digest("missed goal"),
+            }],
+        },
+    )?;
+    let restored = digest("same proposal as editable source");
+    for id in ["interrupted", "retry"] {
+        start_attempt(&db, &p, &task, &agent, id)?;
+        db.append(&p, save(id, &restored, Some("rejected"), false))?;
+        assert!(db.append(&p, advance(id, &restored)).is_err());
+        if id == "interrupted" {
+            db.append(&p, save(id, &restored, None, true))?;
+            db.rebuild(&p)?;
+            let v = db.view(&p)?;
+            let t = &v.tasks[&task];
+            assert_eq!(v.recovery(t).unwrap().id, "rejected");
+            assert_eq!(v.state(t, now()), State::Rejected);
+            assert_eq!(v.attempts_used(t), 1);
+            let inputs = workflow::Inputs::local(&db, &v)?;
+            let status =
+                serde_json::to_value(goals::summaries(&v, &Map::new(), &Map::new(), &inputs))?;
+            assert_eq!(status["goal"]["observations"][0]["available"], false);
+        } else {
+            let edited = digest("corrected source");
+            db.append(&p, save(id, &edited, None, false))?;
+            db.append(&p, advance(id, &edited))?;
+            let v = db.view(&p)?;
+            let t = &v.tasks[&task];
+            assert_eq!(v.recovery(t).unwrap().id, id);
+            assert_eq!(v.attempts_used(t), 2);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn final_measurement_is_rechecked_even_with_a_passing_signed_verdict() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, p, task, agent) = fixture(dir.path(), false)?;
+    let tree = example_tree()?;
+    let cs = ChangeSet::create(
+        &tree,
+        &task,
+        Proposal {
+            summary: "Check for available seats before boarding.".into(),
+            edits: vec![boarding()],
+        },
+    )?;
+    let artifact = db.put(&p, &serde_json::to_vec(&cs)?)?;
+    start_attempt(&db, &p, &task, &agent, "attempt")?;
+    db.append(
+        &p,
+        Action::Submit {
+            attempt: "attempt".into(),
+            changes: cs.repositories(),
+            artifact: artifact.clone(),
+            coauthors: Default::default(),
+            usage: Usage::default(),
+            rebased_from: None,
+        },
+    )?;
+    let v = db.view(&p)?;
+    let key = v.attempts["attempt"].result.clone().unwrap();
+    let check = &v.spec.checks[0];
+    let report = |reading: &str, reviewer: Option<&str>| -> Result<Finding> {
+        let r = Report {
+            version: 2,
+            spec: digest(&v.spec),
+            artifact: artifact.clone(),
+            check: check.name.clone(),
+            recipe: digest(check),
+            status: 0,
+            stdout: reading.into(),
+            stderr: String::new(),
+            truncated: false,
+            millis: 5,
+            screenshot: None,
+            reviewer: reviewer.map(str::to_owned),
+        };
+        r.verify(&v.spec, &artifact)?;
+        Ok(Finding {
+            check: check.name.clone(),
+            proof: db.put(&p, &serde_json::to_vec(&r)?)?,
+            passed: true,
+        })
+    };
+    let missed = report("150", None)?;
+    db.append(
+        &p,
+        Action::Validate {
+            candidate: key.clone(),
+            checks: vec![missed.clone()],
+        },
+    )?;
+    let rt = Runtime::new(db.clone(), dir.path().into(), None)?;
+    let current = db.view(&p)?;
+    let mut c = current.candidates[&key].clone();
+    let failure = rt.verify(&current, &c).unwrap_err().to_string();
+    assert!(failure.contains("Measured 150"), "{failure}");
+    let receipt = control::inspect_receipt(&current, &missed.proof, &db.get(&p, &missed.proof)?)?;
+    assert!(
+        receipt["problem"]
+            .as_str()
+            .unwrap()
+            .contains("Measured 150")
+    );
+    c.checks = vec![report("120.0\n", None)?];
+    rt.verify(&current, &c)?;
+    let mut no_goal = c.clone();
+    no_goal.measurement = None;
+    assert!(rt.verify(&current, &no_goal).is_err());
+    c.reviews.insert(
+        "reviewer".into(),
+        Vote {
+            reviewer: "reviewer".into(),
+            family: "test".into(),
+            weight: 100,
+            approve: true,
+            blocking: false,
+            visual: false,
+            evidence: "Independent rerun.".into(),
+            suggestion: None,
+            reruns: vec![],
+        },
+    );
+    assert!(rt.verify(&current, &c).is_err());
+    for reading in ["120.000000001", "119\n120", "0.1 seconds", "-Infinity"] {
+        c.reviews.get_mut("reviewer").unwrap().reruns = vec![report(reading, Some("reviewer"))?];
+        assert!(rt.verify(&current, &c).is_err());
+    }
+    c.reviews.get_mut("reviewer").unwrap().reruns = vec![report("119", Some("reviewer"))?];
+    rt.verify(&current, &c)?;
+    Ok(())
+}
+
+// A fully deterministic protocol peer. The real database, networking,
+// eligibility, broker, VM, check programs and vote gate are used below.
+struct Editor {
+    binding: Binding,
+    first: bool,
+    interrupt: bool,
+}
+
+#[async_trait]
+impl Provider for Editor {
+    fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
+    async fn generate(&self, p: &Prompt, _: &CancellationToken, _: Stream) -> Result<Completion> {
+        let context: Value = serde_json::from_str(&p.prompt)?;
+        let fields = &p.schema.as_ref().unwrap()["properties"];
+        ensure!(
+            !p.prompt.contains("uncommitted host content"),
+            "unapproved checkout bytes escaped"
+        );
+        let reply = if fields.get("verdict").is_some() {
+            let intermediate = context["task"] == "Improve the time format on the schedule";
+            ensure!(
+                context["reproduction"][0]["passed"] == true
+                    && context["reproduction"][0]["output"]
+                        .as_str()
+                        .unwrap()
+                        .trim()
+                        == if intermediate { "200" } else { "110" },
+                "independent measurement required"
+            );
+            ensure!(
+                !p.prompt.contains("I inspected the shortened route"),
+                "unblinded reviewer"
+            );
+            let evidence = if intermediate {
+                "The new time uses a twenty-four hour format and leaves the rest of the timetable intact."
+            } else {
+                "I inspected the shortened route and reproduced the required destination and character count."
+            };
+            json!({"verdict":"approve","source_line":1,"evidence":evidence})
+        } else if context["task"]["key"] == "additional" {
+            assert!(context["required_result"].is_null());
+            json!({"action":"submit","summary":"Use a twenty-four hour time on the schedule.",
+                "edits":[{"repo":"demo","path":"src/time.txt","content":"18:30\n","remove":false}],
+                "path":"","arguments":"","tool":""})
+        } else {
+            let allowed = &fields["action"]["enum"];
+            let mut r = json!({"action":"submit","summary":"Shorten the route description and retain the arrival label.",
+                "edits":[],"path":"","arguments":"","tool":""});
+            ensure!(
+                (self.first && context["required_result"].is_null())
+                    || context["required_result"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("at most 120")),
+                "missing bound"
+            );
+            if self.first {
+                if context["turns_left"] == 2 {
+                    assert_eq!(context["staged"], json!([]));
+                    r["action"] = json!("stage");
+                    r["edits"] = json!([{"repo":"demo","path":"src/label.txt","content":"Bay 1\n","remove":false}]);
+                    if context["required_result"].is_null() {
+                        r["edits"].as_array_mut().unwrap().push(
+                            json!({"repo":"demo","path":"src/time.txt","content":"obsolete draft\n","remove":false}));
+                    }
+                } else {
+                    assert!(
+                        context["can_continue"] == true
+                            && allowed.as_array().unwrap().contains(&json!("continue"))
+                    );
+                    r["action"] = json!("continue");
+                    r["summary"] = json!(NEXT);
+                }
+            } else {
+                let correcting = context["previous_findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|note| note.as_str().unwrap().contains("Measured 150"));
+                assert_eq!(
+                    context["staged"].as_array().unwrap().len(),
+                    if correcting { 2 } else { 1 }
+                );
+                if !correcting {
+                    assert_eq!(context["next_step"], NEXT);
+                    if context.get("changed_inputs").is_some() {
+                        assert_eq!(context["changed_inputs"], json!(["demo/src/time.txt"]));
+                        assert_eq!(context["staged"][0]["path"], "demo/src/label.txt");
+                    }
+                }
+                if self.interrupt {
+                    // Simulate a lost worker after conversion but before it
+                    // has actually edited or submitted the restored bytes.
+                    anyhow::bail!("interrupted after restoring source");
+                }
+                if context.get("retrieved").is_none() {
+                    r["action"] = json!("read");
+                    r["path"] = json!(if correcting {
+                        "demo/src/route.txt"
+                    } else {
+                        "demo/src/label.txt"
+                    });
+                } else {
+                    let text = context["retrieved"]["text"]
+                        .as_str()
+                        .context("expected staged content")?;
+                    if correcting {
+                        assert_eq!(text, "North".repeat(30));
+                    } else {
+                        assert_eq!(text, "Bay 1\n");
+                    }
+                    assert!(!allowed.as_array().unwrap().contains(&json!("continue")));
+                    r["edits"] = json!([{"repo":"demo","path":"src/route.txt",
+                        "content":"North".repeat(if correcting{22}else{30}),"remove":false}]);
+                }
+            }
+            r
+        };
+        Ok(Completion {
+            text: reply.to_string(),
+            input: 40,
+            output: 75,
+            millis: 12,
+            peak_mib: 0,
+        })
+    }
+}
+
+fn trial_spec(root: &Path) -> Result<ProjectSpec> {
+    std::fs::create_dir_all(root.join("src"))?;
+    git(root, &["init", "-q", "-b", "main"])?;
+    std::fs::write(root.join("src/label.txt"), "Platform 1\n")?;
+    std::fs::write(root.join("src/time.txt"), "6:30 pm\n")?;
+    std::fs::write(root.join("src/route.txt"), "North".repeat(40))?;
+    git(root, &["add", "src"])?;
+    git(root, &["commit", "-qm", "initial timetable"])?;
+    let mut spec = ProjectSpec::observe("Timetable", "Keep the timetable readable and compact.");
+    spec.repos.push(Repository {
+        name: "demo".into(),
+        remote: "fixture/demo".into(),
+        branch: "main".into(),
+        revision: git(root, &["rev-parse", "HEAD"])?,
+        inputs: vec!["src".into()],
+        excluded: vec![],
+        writable: vec!["src".into()],
+        generated: vec![],
+    });
+    std::fs::write(root.join("src/route.txt"), "uncommitted host content")?;
+    spec.checks.push(Check {
+        name:"length".into(),repo:"demo".into(),
+        argv:vec!["/bin/sh".into(),"-ec".into(),
+            r#"test "$(cat src/time.txt)" != 'obsolete draft'; if [ "$(wc -c < src/route.txt)" -lt 200 ]; then test "$(cat src/label.txt)" = 'Bay 1'; fi; test ! -f measured; touch measured; wc -c < src/route.txt"#.into()],
+        visual:false,capture_after_stdout:None,expected_stdout:None,
+    });
+    Ok(spec)
+}
+
+fn health(rt: &Runtime) {
+    rt.state.lock().health = Health {
+        cores: 4,
+        free_mib: 8192,
+        total_mib: 16384,
+        on_ac: Some(true),
+        ..Default::default()
+    };
+}
+
+async fn open(dir: &Path, who: Identity) -> Result<Arc<Runtime>> {
+    std::fs::create_dir_all(dir)?;
+    let db = Store::open(dir.join("db"), who)?;
+    let peer = Peer::loopback(db.clone(), 0).await?;
+    let rt = Runtime::new(db, dir.into(), Some(peer))?;
+    health(&rt);
+    Ok(rt)
+}
+
+async fn sync(to: &Runtime, from: &Runtime, p: &str) -> Result<()> {
+    to.sync_one(&from.peer.as_ref().unwrap().address(p)).await?;
+    Ok(())
+}
+
+async fn step(rt: &Arc<Runtime>, p: &str, task: &str, op: Operation) -> Result<()> {
+    let view = rt.db.view(p)?;
+    let b = rt.settings().bindings["local"].clone();
+    let worker = !matches!(op, Operation::Validate { .. });
+    let node = rt.db.identity().id();
+    let first = node == rt.db.charter(p)?.current().owner;
+    let interrupt =
+        matches!(&op, Operation::Implement { attempt, .. } if attempt.starts_with("interrupted-"));
+    let job = Job {
+        key: id(),
+        project: p.into(),
+        task: Some(task.into()),
+        spec: digest(&view.spec),
+        epoch: view.epoch,
+        start: now(),
+        op,
+        token: CancellationToken::new(),
+        agent: worker.then(|| workflow::identity(&node, &b)),
+        provider: worker.then(|| {
+            Arc::new(Editor {
+                binding: b,
+                first,
+                interrupt,
+            }) as Arc<dyn Provider>
+        }),
+    };
+    rt.perform(&job).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires loopback QUIC and real disposable Linux guests"]
+async fn four_peers_resume_correct_and_measure_a_goal_across_restart() -> Result<()> {
+    exercise(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires loopback QUIC and real disposable Linux guests"]
+async fn four_peers_resume_after_a_sibling_lands_and_changes_one_source() -> Result<()> {
+    exercise(true).await
+}
+
+async fn interrupt_resume(
+    peers: &mut Vec<Arc<Runtime>>,
+    p: &str,
+    task: &str,
+    source: &str,
+) -> Result<()> {
+    let editor = peers.remove(0);
+    let home = editor.home.clone();
+    let identity = editor.db.identity().clone();
+    let attempt = format!("interrupted-{source}");
+    let op = Operation::Implement {
+        attempt: attempt.clone(),
+        score: 95000,
+    };
+    let error = step(&editor, p, task, op).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("interrupted after restoring source"),
+        "{error:#}"
+    );
+    let before = editor.db.view(p)?;
+    let t = &before.tasks[task];
+    let converted = before.attempts[&attempt].artifact.as_ref().unwrap();
+    assert_ne!(before.attempts[source].artifact.as_ref(), Some(converted));
+    assert!(!before.can_continue(t, &attempt, converted));
+    editor.peer.as_ref().unwrap().close().await?;
+    drop(editor);
+    let restarted = open(&home, identity).await?;
+    let v = restarted.db.view(p)?;
+    assert!(v.attempts[&attempt].suspended);
+    assert_eq!(v.attempts_used(&v.tasks[task]), before.attempts_used(t));
+    assert_eq!(v.recovery(&v.tasks[task]).unwrap().id, source);
+    restarted.db.rebuild(p)?;
+    assert_eq!(digest(&v), digest(&restarted.db.view(p)?));
+    peers.insert(0, restarted);
+    Ok(())
+}
+
+async fn exercise(concurrent: bool) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    let spec = trial_spec(&repo)?;
+    let identity = Identity::generate();
+    let home = dir.path().join("author");
+    let owner = open(&home, identity.clone()).await?;
+    let p = owner.db.create(spec.clone())?;
+    let mut others = vec![];
+    for i in 0..3 {
+        let peer = open(&dir.path().join(format!("peer-{i}")), Identity::generate()).await?;
+        let ticket = owner.db.invite(
+            &p,
+            Grant {
+                device: peer.db.identity().device(),
+                role: Role::Executor,
+                trusted: true,
+                expires: 0,
+            },
+            600,
+        )?;
+        peer.db.join(&identity.id(), &ticket)?;
+        others.push(peer);
+    }
+    let mut agents = vec![];
+    for (i, r) in std::iter::once(&owner).chain(&others).enumerate() {
+        let mut assignment = Assignment::new(spec.clone()).with_validation();
+        if i == 0 {
+            assignment.roots.insert("demo".into(), repo.clone());
+        } else {
+            sync(r, &owner, &p).await?;
+            assignment.replicated_input = true;
+        }
+        let b = local(
+            &p,
+            if i < 2 {
+                &["implement", "review"]
+            } else {
+                &["review"]
+            },
+        );
+        r.configure(Settings {
+            contribution: enabled(),
+            vm: Some(environment(&r.home)?),
+            max_generations: 2,
+            bindings: Map::from([(b.id.clone(), b.clone())]),
+            projects: Map::from([(p.clone(), assignment)]),
+            ..Default::default()
+        })?;
+        agents.push(profile(&r.db, &p, &b)?);
+        if i > 0 {
+            sync(&owner, r, &p).await?;
+        }
+    }
+    let preview = owner.preview_share(&p, None, "", 0).await?;
+    owner.share(&p, preview["id"].as_str()).await?;
+    let response = owner
+        .control(Control::Objective {
+            project: p.clone(),
+            title: REQUEST.into(),
+            priority: Priority::Directed,
+            from_baseline: None,
+            goal: Some(numeric(&spec)),
+        })
+        .await?;
+    let goal = response["objective"].as_str().unwrap();
+    let task = plan(&owner.db, &p, goal, concurrent)?;
+    let implement = |key: &str| Operation::Implement {
+        attempt: key.into(),
+        score: 95000,
+    };
+    step(&owner, &p, &task, implement("draft")).await?;
+    let board = owner.dashboard(Some(&p))?;
+    assert_eq!(board["resumptions"][&task]["next_step"], NEXT);
+    assert_eq!(board["goal_status"][goal]["continuations"], 1);
+    assert!(owner.db.view(&p)?.candidates.is_empty());
+    owner.peer.as_ref().unwrap().close().await?;
+    drop(owner);
+
+    let owner = open(&home, identity).await?;
+    if concurrent {
+        let sibling = task_id(goal, 1, "additional");
+        step(&owner, &p, &sibling, implement("timeformat")).await?;
+        let id = owner.db.view(&p)?.attempts["timeformat"]
+            .result
+            .clone()
+            .unwrap();
+        let validate = Operation::Validate {
+            candidate: id.clone(),
+        };
+        step(&owner, &p, &sibling, validate).await?;
+        for reviewer in &others[1..] {
+            sync(reviewer, &owner, &p).await?;
+            step(
+                reviewer,
+                &p,
+                &sibling,
+                Operation::Review {
+                    candidate: id.clone(),
+                },
+            )
+            .await?;
+            sync(&owner, reviewer, &p).await?;
+        }
+        let v = owner.db.view(&p)?;
+        let earlier = &v.candidates[&id];
+        assert!(earlier.measurement.is_none());
+        assert_eq!(earlier.gate(v.epoch, &v.spec), Gate::Approved);
+        owner.verify(&v, earlier)?;
+        std::fs::write(repo.join("src/route.txt"), "North".repeat(40))?;
+        std::fs::write(repo.join("src/time.txt"), "18:30\n")?;
+        git(&repo, &["add", "src/time.txt"])?;
+        git(&repo, &["commit", "-qm", "update display format"])?;
+        let absorb = |expected| Control::Adoption {
+            project: p.clone(),
+            candidate: id.clone(),
+            expected,
+        };
+        let preview = owner.control(absorb(None)).await?;
+        owner
+            .control(absorb(Some(serde_json::from_value(
+                preview["commits"].clone(),
+            )?)))
+            .await?;
+        let advanced = owner.db.view(&p)?;
+        assert_ne!(advanced.spec, spec);
+        assert!(advanced.final_target(&advanced.tasks[&task]).is_some());
+        assert!(
+            advanced
+                .previous_inputs(&advanced.tasks[&task], &advanced.attempts["draft"])
+                .is_some()
+        );
+        std::fs::write(repo.join("src/route.txt"), "uncommitted host content")?;
+    }
+    sync(&others[0], &owner, &p).await?;
+    if concurrent {
+        interrupt_resume(&mut others, &p, &task, "draft").await?;
+    }
+    let status = others[0].dashboard(Some(&p))?;
+    assert_eq!(status["resumptions"][&task]["next_step"], NEXT);
+    assert_eq!(status["states"][&task], "suspended");
+    assert!(
+        status["bids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["task"] == task),
+        "resume did not reach the scheduler: {}",
+        status["waiting"]
+    );
+    let mut failed_report = String::new();
+    let mut good = String::new();
+    for (attempt, passed) in [("proposal", false), ("corrected", true)] {
+        if passed && concurrent {
+            interrupt_resume(&mut others, &p, &task, "proposal").await?;
+        }
+        let editor = &others[0];
+        step(editor, &p, &task, implement(attempt)).await?;
+        sync(&owner, editor, &p).await?;
+        let id = owner.db.view(&p)?.attempts[attempt].result.clone().unwrap();
+        step(
+            &owner,
+            &p,
+            &task,
+            Operation::Validate {
+                candidate: id.clone(),
+            },
+        )
+        .await?;
+        let v = owner.db.view(&p)?;
+        let c = &v.candidates[&id];
+        assert!(c.measurement.is_some());
+        if concurrent {
+            assert_eq!(
+                std::fs::read_to_string(repo.join("src/time.txt"))?,
+                "18:30\n"
+            );
+            assert!(
+                owner
+                    .load_change(&v, c)?
+                    .changes
+                    .iter()
+                    .all(|change| change.path != "src/time.txt")
+            );
+        }
+        assert_eq!(c.authors, agents[..2].iter().cloned().collect());
+        assert_eq!(c.checks[0].passed, passed);
+        assert!(!kithrail_scheduler::can_review(c, &v.agents[&agents[0]]));
+        assert!(!kithrail_scheduler::can_review(c, &v.agents[&agents[1]]));
+        if passed {
+            assert_eq!(c.gate(v.epoch, &v.spec), Gate::Review);
+            assert!(c.reviews.is_empty());
+            good = id;
+        } else {
+            assert!(owner.verify(&v, c).is_err());
+            assert_eq!(c.gate(v.epoch, &v.spec), Gate::Failed);
+            assert_eq!(v.state(&v.tasks[&task], now()), State::Rejected);
+            let proof = &c.checks[0].proof;
+            let bytes = owner.db.get(&p, proof)?;
+            let r: Report = serde_json::from_slice(&bytes)?;
+            assert_eq!(r.status, 0);
+            assert_eq!(r.stdout.trim(), "150");
+            assert!(
+                control::inspect_receipt(&v, proof, &bytes)?["problem"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Measured 150")
+            );
+            failed_report = proof.clone();
+            sync(editor, &owner, &p).await?;
+        }
+    }
+    for reviewer in &others[1..] {
+        sync(reviewer, &owner, &p).await?;
+        step(
+            reviewer,
+            &p,
+            &task,
+            Operation::Review {
+                candidate: good.clone(),
+            },
+        )
+        .await?;
+        sync(&owner, reviewer, &p).await?;
+    }
+    let v = owner.db.view(&p)?;
+    let c = &v.candidates[&good];
+    assert_eq!(c.gate(v.epoch, &v.spec), Gate::Approved);
+    owner.verify(&v, c)?;
+    assert_eq!(v.attempts_used(&v.tasks[&task]), 2);
+    assert_eq!(v.continuations_used(&v.tasks[&task]), 1);
+    assert_eq!(c.findings().count(), 3);
+    assert!(v.tasks[&task].accepted.is_none());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/route.txt"))?,
+        "uncommitted host content"
+    );
+    assert!(!repo.join("measured").exists());
+    // A simulated maintainer applies exactly the reviewed bytes to this
+    // disposable checkout. The task stays open until the receipts agree.
+    let reconcile = |expected| Control::Adoption {
+        project: p.clone(),
+        candidate: good.clone(),
+        expected,
+    };
+    assert!(owner.control(reconcile(None)).await.is_err());
+    for edit in owner.load_change(&v, c)?.changes {
+        assert!(matches!(
+            edit.path.as_str(),
+            "src/label.txt" | "src/route.txt"
+        ));
+        std::fs::write(repo.join(&edit.path), edit.bytes()?.unwrap())?;
+    }
+    git(&repo, &["add", "src"])?;
+    git(&repo, &["commit", "-qm", "shortened timetable"])?;
+    let preview = owner.control(reconcile(None)).await?;
+    owner
+        .control(reconcile(Some(serde_json::from_value(
+            preview["commits"].clone(),
+        )?)))
+        .await?;
+    for r in &others {
+        sync(r, &owner, &p).await?;
+        r.db.rebuild(&p)?;
+        let current = r.db.view(&p)?;
+        let status = r.dashboard(Some(&p))?;
+        assert_eq!(status["goal_status"][goal]["phase"], "Completed");
+        let observations = status["goal_status"][goal]["observations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(observations.len(), 3);
+        let candidate = &current.candidates[&good];
+        for (run, (finding, reviewer)) in observations.iter().zip(candidate.findings()) {
+            assert_eq!(run["proof"], finding.proof);
+            assert_eq!(run["reviewer"], json!(reviewer));
+            assert_eq!(run["available"], true);
+        }
+        let old =
+            control::inspect_receipt(&current, &failed_report, &r.db.get(&p, &failed_report)?)?;
+        assert!(old["problem"].as_str().unwrap().contains("Measured 150"));
+        assert_eq!(digest(&current), digest(&owner.db.view(&p)?));
+        r.peer.as_ref().unwrap().close().await?;
+    }
+    owner.peer.as_ref().unwrap().close().await?;
+    Ok(())
+}

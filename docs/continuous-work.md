@@ -1,0 +1,88 @@
+# Continuous work on Kithrail
+
+Give the team an outcome in the dashboard or mark a public GitHub issue for the team. The publisher brings selected reports into the same signed queue that holds your requests. Any eligible machine can then plan, implement or review. With publication enabled, the team can move on to the next change from the newly accepted revision.
+
+For a first mixed team, [try the paused coding example](getting-started.md#try-providers-together-before-opening-a-repository). It needs no checkout or Git credentials. You can check provider assignments and validation on the built-in exercise before sending any project code.
+
+## Connect the checkout once
+
+Use one project for a given branch. When you add another computer, [join that project](operations.md#connect-a-second-device) so the machines share one history, one queue and one publication policy.
+
+1. Open **Projects → Create project → Import ProjectSpec → Kithrail source**. Choose the narrowest scope that covers the work. The table below lists the two general development options. The smaller [test and scheduler exercises](operations.md#use-kithrail-on-its-own-source) also work for a first run.
+2. Choose a local checkout of the public repository. Review **Provider permissions** and **Project model licenses**. Preview the commit and file access, then choose **Connect project**. Uncommitted edits stay outside the project. The initial mode is proposals only.
+3. In **Projects → Set up environment**, enable candidate checks on at least one trusted device. Each device that runs checks needs a compatible private guest. Use **Prepare Rust dependencies** to review the selected lockfile and approve a bounded download on each build node. The registry is cached locally. The guest compiles offline.
+4. Run a baseline with the pinned inputs. Resolve any failed check or missing tool before spending model capacity. For another device, share a scoped snapshot or connect an equivalent committed checkout.
+5. Connect [authorized providers](operations.md#authorized-providers) in **Workforce** and confirm which models can contribute to the project. [Find models for my team](models.md#find-models-for-my-team) can fill gaps with local workers. Each eligible agent can help wherever its results are strongest. Open **Setup guide** to check local coverage, validation and allowances. Set [active agents per provider](operations.md#active-agents-per-provider) and [project focus](focus.md) before enabling contributions.
+
+| Scope | Eligible changes | Required check | Minimum per guest |
+| --- | --- | --- | --- |
+| **Develop Kithrail** | Scheduling, focus, source search, symbol matching, editing context, avatars and related tests | Five Rust crates | 2 cores, 2 GiB RAM, 2 GiB disk, 192 MiB transfers, 20 minutes |
+| **Develop runtime** | The smaller scope plus planning, work allocation, agent coordination, role coverage and runtime tests | Fourteen Rust crates including the daemon runtime and its dependencies | 2 cores, 3 GiB RAM, 6 GiB disk, 512 MiB transfers, 40 minutes |
+
+The larger scope needs the guest's OpenSSL development libraries. Both scopes use Rust 1.99.1, Python 3.12.16 and an embedded verification script. Cargo verifies the reduced dependency set against the approved lockfile. The exact writable paths are visible before enrollment. Manifests, isolation, credentials, billing, publisher code and the verifier remain read-only. Adding a writable path requires a new review of project access.
+
+## Start work
+
+**Direct request.** In **Projects → Continuous work**, select **New request**. Describe the outcome and how you would verify it. For example, “In the scheduler, preserve priority for critical fixes when a second project becomes busy. Cover the change with a regression test.” Use **Submit and add another** to build a backlog. Direct requests work with all optional sources off.
+
+**GitHub issues.** On the designated publisher, choose **Choose sources**, select the public repository and decide which reports should enter the queue. Use **Preview sources** to review the repository identity and the first page, then **Enable continuous work**.
+
+| Selection | Who can introduce work |
+| --- | --- |
+| Only issues labelled `kithrail` | People who can apply that label. This is the default. |
+| Owners, members and collaborators | Issue authors reported in one of those GitHub associations. |
+| All eligible public issues | Anyone able to file an issue. This can use your authorized compute and provider allowances. |
+
+The publisher reads the [public GitHub issues API](https://docs.github.com/en/rest/issues/issues#list-repository-issues) without provider or Git credentials. It checks the repository ID, scans one page of up to 20 open entries every 15 minutes and observes GitHub backoff. **Check now** requests an earlier scan. Pull requests, locked reports, malformed input and reserved operations are excluded. Reports need a plain title of at most 512 bytes and a body of at most 8,192 bytes. An inspection contacts GitHub even with peer networking off. Leave the issue source off to avoid polling GitHub. The original title and description travel together. Planners can use the description as context. If the planner is unavailable, the built-in rules use the headline for one task so logs and reproduction steps do not become separate assignments.
+
+**Review follow-ups.** Enable this source on its own or alongside issues. An independent reviewer can approve a correct routine change and suggest a separate improvement with a concrete verification criterion. After every task in the objective has been accepted, at most one suggestion per accepted change becomes a new lower-priority request. The reviewer’s suggested change becomes the task and its verification instruction becomes a required acceptance criterion. Kithrail reuses the original task’s domain and resource requirements without another planning call. Follow-ups cannot generate another chain. A defect that affects correctness still blocks acceptance and goes back for correction.
+
+## While the team works
+
+- The default cap is three open requests **per source**, adjustable from one to eight. Direct requests use their own lane. The default priority favors critical problems, then human direction, then eligible improvements and optional follow-ups. Project focus and work weights influence allocation.
+- Reports are snapshots. Editing or closing an issue on GitHub leaves the existing request intact. Use **Revise** in Kithrail to change direction. Use **Dismiss request** to retire an unwanted import before integration. The team remembers the report and skips it on future scans. A direct revision brings it back. **Stop intake** stops new imports and preserves queued work.
+- The workforce and task board show recent activity from authorized peers. Connected peers announce planning, assistance, discovery, validation and review so another worker can move to a different task. Notices expire when a peer stops responding. They cannot grant access, spend another account's allowance or cast a vote. Disconnected peers can still do overlapping work.
+- An author working on one named file gets a bounded excerpt of the issue as reference material. If the new file fails a check, the next agent can edit the staged source with the findings in view. The report cannot change the approved file list.
+- If the workspace closes while a model is answering, Kithrail cancels the dependent call. A lost workspace counts toward the task's attempt limit. A dispatched call with uncertain usage keeps its allowance reserved until reconciliation. See [continuation and recovery](operations.md#continue-work-across-sessions).
+- Follow the task board, open the source report, inspect test evidence in Reviews and read the integration decision in Memory. A failed check sends the draft and findings back for correction. A new candidate needs fresh checks and votes.
+- Closing the dashboard leaves the daemon running. Pausing contributions on the publisher suspends intake. **Stop local** interrupts work here. For a project-wide pause, use the signed project controls. Access and scope changes can require a fresh intake preview on the publisher.
+
+## Let accepted changes advance the project
+
+In proposal mode, inspect the patch, commit it through your authorized workflow and verify the resulting commits in **Reviews**. Until then the proposal is awaiting integration. An imported issue consumes its slot until its work is accepted, dismissed or cancelled.
+
+For unattended merges, follow [Repository publication](operations.md#repository-publication). The signed project specification, publisher policy, repository protection and a valid repository-scoped GitHub App grant must all agree. Recheck intake after configuring publication. A matching public repository can receive a reference such as `Refs #42` in the pull request. Kithrail leaves issue closure and comments to the repository team.
+
+In **Projects → Repositories → Publication settings**, try **Inspect GitHub read-only** while the team is still proposing changes. You can confirm the account, branch and check providers before authorizing anything. Review the owner policy and the expiring local grant separately. Use **Withdraw local publication** to stop new writes on this computer.
+
+For the same local status in a terminal, run `kithraild publisher show "$PROJECT"`. The `route` field explains whether the current computer can publish and which step is missing. **Peer publisher** means the designated peer checks its own local access. **Publisher enrolled** confirms local authorization. The publisher still checks the remote branch and required checks before merging.
+
+The signed merge receipt advances the project's base for subsequent work. The original checkout and the running application stay on their existing revisions. Use the [upgrade procedure](operations.md#upgrade-an-existing-node) to deploy reviewed changes. A development agent cannot replace the daemon that authorizes its work.
+
+## Headless publisher
+
+Run the commands from a committed checkout with the daemon running. Replace each placeholder with a value from the previous reviewed response. The account owner grants access to specific models separately.
+
+```sh
+kithraild connect-project kithrail-development --checkout "kithrail=$PWD" --provider codex --provider claude --provider cursor
+kithraild connect-project kithrail-development --checkout "kithrail=$PWD" --provider codex --provider claude --provider cursor --expected "$CHECKOUT_PREVIEW"
+
+kithraild dependencies inspect "$PROJECT" kithrail/Cargo.lock
+kithraild dependencies prepare "$PROJECT" --id "$PACKAGE_PREVIEW" --quota-mib 96 kithrail/Cargo.lock
+kithraild baseline "$PROJECT"
+
+kithraild objective "$PROJECT" 'Improve fairness across busy projects. Add a scheduler regression test.'
+kithraild intake inspect "$PROJECT" --repository kithrail --follow-ups --limit 3
+kithraild intake enable "$PROJECT" --repository kithrail --follow-ups --limit 3 --approval "$SOURCE_PREVIEW"
+kithraild intake status "$PROJECT"
+kithraild intake check "$PROJECT"
+```
+
+For the larger scope, use `kithrail-runtime` when connecting and review its larger download allowance. Omit the provider flags to keep the project local. Use `--selection collaborators` or `--selection open` on both source commands for a broader issue policy. Omit `--repository kithrail` and keep `--follow-ups` to avoid any GitHub reads.
+
+```sh
+kithraild intake dismiss "$PROJECT" "$IMPORTED_OBJECTIVE" --revision 1
+kithraild intake disable "$PROJECT" --revision "$CURRENT_INTAKE_REVISION"
+```
+
+The dismissal uses the objective's numeric revision. Disabling uses the latest intake revision ID from `intake status`. Neither command changes the GitHub issue.

@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "name": "Game exports",
+  "vision": "Compare the pinned game's managed copies and manifest with their Studio sources. Inspect pending work and stop on differences. No asset conversion, editing, publication or gameplay.",
+  "allowed_providers": [
+    "local"
+  ],
+  "publish": false,
+  "min_disk_mib": 1536,
+  "guest_requirements": {
+    "cores": 2,
+    "memory_mib": 2048,
+    "transfer_mib": 32768,
+    "seconds": 2700
+  },
+  "git_metadata": [
+    "game.shared",
+    "game.godot"
+  ],
+  "repos": [
+    {
+      "name": "game.shared",
+      "remote": "local/game.shared",
+      "branch": "main",
+      "revision": "0000000000000000000000000000000000000000",
+      "inputs": [
+        "src",
+        "viewer/project.godot",
+        "viewer/rust/export",
+        "viewer/rust/studio/src/pack_task.rs",
+        "viewer/rust/studio/src/terrain_pack.rs"
+      ],
+      "writable": [],
+      "generated": []
+    },
+    {
+      "name": "game.godot",
+      "remote": "local/game.godot",
+      "branch": "main",
+      "revision": "0000000000000000000000000000000000000000",
+      "inputs": [
+        "project.godot",
+        "rust/shared",
+        "assets/shared",
+        "shared-export.json",
+        "Tools/verify_shared_export.sh"
+      ],
+      "excluded": [],
+      "writable": [],
+      "generated": []
+    }
+  ],
+  "protected_paths": [
+    "game.shared/viewer/rust/export",
+    "game.godot/Tools/verify_shared_export.sh",
+    "game.godot/shared-export.json"
+  ],
+  "toolchains": {
+    "rust": "1.99.1",
+    "git": "2.52.1",
+    "bash": "5.3.3",
+    "studio": "0000000000000000000000000000000000000000",
+    "jq": "1.7.1",
+    "sha256sum": "9.7",
+    "cp": "9.7"
+  },
+  "checks": [
+    {
+      "name": "receiver",
+      "repo": "game.godot",
+      "argv": [
+        "bash",
+        "Tools/verify_shared_export.sh"
+      ]
+    },
+    {
+      "name": "studio-plan",
+      "repo": "game.shared",
+      "argv": [
+        "bash",
+        "-ec",
+        "set -o pipefail\nexport CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=\"$TMPDIR/exports\"\ncargo run --release --locked --offline --quiet --manifest-path viewer/rust/export/Cargo.toml -- --viewer viewer plan_export '{\"shared_code\":true}' > \"$TMPDIR/export-plan.json\"\njq -r '\"Studio shared code plan · \\(.files | length) outputs · \\(.conflicts | length) conflicts\", (.files | to_entries[] | select(.value.status != \"unchanged\") | \"\\(.value.status)  \\(.key)\")' \"$TMPDIR/export-plan.json\"\njq -e '.ok == true and .selection.shared_code == true and .conflicts == [] and (.files | length > 0)' \"$TMPDIR/export-plan.json\" >/dev/null"
+      ]
+    },
+    {
+      "name": "studio-sources",
+      "repo": "game.shared",
+      "argv": [
+        "bash",
+        "-ec",
+        "export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=\"$TMPDIR/exports\"\nresult=0\ncargo run --release --locked --offline --quiet --manifest-path viewer/rust/export/Cargo.toml -- --viewer viewer validate_export > \"$TMPDIR/export-validation.json\" || result=$?\njq -r '(.files | to_entries[] | select(.value != \"exported\") | \"\\(.value)  \\(.key)\"), (.dependency_errors | to_entries[] | \"dependency  \\(.key)  \\(.value)\"), \"Studio validation · \\(.files | length) outputs · \\(.dependency_errors | length) collection errors\", (.files | to_entries | group_by(.value)[] | \"\\(length)  \\(.[0].value)\")' \"$TMPDIR/export-validation.json\"\ntest \"$result\" -eq 0\njq -e '.ok == true and .manifest_present == true and .dependency_errors == {} and (.files | length > 0 and all(.[]; . == \"exported\"))' \"$TMPDIR/export-validation.json\" >/dev/null"
+      ]
+    }
+  ]
+}

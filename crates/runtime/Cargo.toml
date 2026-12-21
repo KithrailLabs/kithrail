@@ -1,0 +1,36 @@
+[package]
+name = "kithrail-runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kithrail-core.workspace = true
+kithrail-avatar.workspace = true
+kithrail-identity.workspace = true
+kithrail-scheduler.workspace = true
+kithrail-inference.workspace = true
+kithrail-project.workspace = true
+kithrail-protocol.workspace = true
+kithrail-store.workspace = true
+kithrail-sync.workspace = true
+kithrail-isolation.workspace = true
+kithrail-publisher.workspace = true
+kithrail-providers.workspace = true
+anyhow.workspace = true
+reqwest.workspace = true
+semver = "1"
+parking_lot = "0.12"
+async-trait.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+base64.workspace = true
+blake3.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true

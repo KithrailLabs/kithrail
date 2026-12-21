@@ -1,0 +1,243 @@
+use super::*;
+
+fn included(project: &str, name: &str, roles: &[&str]) -> Binding {
+    Binding {
+        id: name.into(),
+        model: name.into(),
+        family: "test".into(),
+        endpoint: Endpoint::Codex {
+            executable: "/test-only".into(),
+            home: "/test-only".into(),
+        },
+        payment: Payment::Included {
+            account: "shared".into(),
+            overages_disabled: true,
+            expires: now() + 3600,
+        },
+        ..local(project, roles)
+    }
+}
+
+fn register(db: &Store, project: &str, assignment: &Assignment, b: &Binding) -> Result<()> {
+    let agent = prompts::agent(
+        &assignment.scoped(b),
+        &db.identity().id(),
+        Profile {
+            name: "Fixture Worker".into(),
+            presentation: "neutral".into(),
+            avatar: Avatar::default(),
+        },
+    )?;
+    db.append(project, Action::Profile { agent })?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn existing_local_workers_gain_ordinary_work_only_in_the_reviewed_scope() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let db = Store::open(home.path().join("node.db"), Identity::generate())?;
+    let mut spec = project();
+    spec.allowed_providers.insert("codex".into());
+    let a = db.create(spec.clone())?;
+    let b = db.create(project())?;
+    let mut worker = local(&a, &["classify"]);
+    worker.projects.insert(b.clone());
+    let cloud = included(&a, "example", &["assist"]);
+    let mut settings = Settings {
+        vm: Some(Config {
+            image: "/fixture".into(),
+            helper: "/fixture".into(),
+            scratch: "/fixture".into(),
+            limits: Limits::default(),
+            diagnostics: false,
+        }),
+        bindings: Map::from([
+            (worker.id.clone(), worker.clone()),
+            (cloud.id.clone(), cloud.clone()),
+        ]),
+        projects: Map::from([
+            (a.clone(), Assignment::new(spec)),
+            (b.clone(), Assignment::new(project())),
+        ]),
+        ..Default::default()
+    };
+    let v = db.view(&a)?;
+    let mut stale = v.clone();
+    stale.spec.vision.push_str(" changed");
+    assert!(settings.match_existing_local(&stale, true).is_err());
+    settings.contribution.enabled = true;
+    assert!(settings.match_existing_local(&v, true).is_err());
+    settings.contribution.enabled = false;
+    let other = settings.projects[&b].scoped(&worker).skills;
+    settings.match_existing_local(&v, true)?;
+    let assigned = &settings.bindings[&worker.id];
+    let access = settings.projects[&a].scoped(assigned);
+    for op in ["plan", "classify", "implement", "draft", "assist", "review"] {
+        assert!(access.skills.contains(op));
+    }
+    for op in ["publish", "discover", "visual", "validate"] {
+        assert!(!access.skills.contains(op));
+    }
+    assert_eq!(settings.projects[&b].scoped(assigned).skills, other);
+    assert_eq!(digest(&settings.bindings[&cloud.id]), digest(&cloud));
+    assert!(!settings.contribution.enabled && !settings.projects[&a].discover);
+    settings.match_existing_local(&v, false)?;
+    assert!(
+        !settings.projects[&a]
+            .scoped(&settings.bindings[&worker.id])
+            .skills
+            .contains("review")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn setup_counts_only_distinct_registered_and_authorized_roles_per_project() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let db = Store::open(home.path().join("node.db"), Identity::generate())?;
+    let rt = Runtime::new(db.clone(), home.path().into(), None)?;
+    let mut spec = project();
+    spec.allowed_providers.insert("codex".into());
+    let a = db.create(spec.clone())?;
+    let b = db.create(project())?;
+    let mut writer = local(&a, &["draft", "review", "classify", "plan"]);
+    writer.projects.insert(b.clone());
+    let second = included(&a, "reader", &["review", "visual"]);
+    let third = included(&a, "editor", &["review", "assist"]);
+    let setup = Assignment::new(spec).with_validation();
+    let mut other = Assignment::new(project());
+    other
+        .grants
+        .insert(writer.id.clone(), ["classify".into()].into());
+    let routes = [writer.clone(), second.clone(), third.clone()];
+    let settings = Settings {
+        projects: Map::from([(a.clone(), setup.clone()), (b.clone(), other.clone())]),
+        bindings: routes.iter().map(|r| (r.id.clone(), r.clone())).collect(),
+        ..Default::default()
+    };
+    db.configure_allowance(
+        "shared",
+        kithrail_store::Allowance {
+            capacity: 100,
+            ..Default::default()
+        },
+    )?;
+    rt.configure(settings)?;
+    let report = |project: &str| -> Result<Value> {
+        let data = rt.dashboard(Some(&a))?;
+        let row = data["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == project)
+            .unwrap();
+        Ok(row["coverage"].clone())
+    };
+    assert_eq!(report(&a)?["pending"], 3);
+    register(&db, &a, &setup, &writer)?;
+    register(&db, &b, &other, &writer)?;
+    let one = report(&a)?;
+    assert_eq!(one["general"]["authors"], 1);
+    assert_eq!(one["general"]["planners"], 1);
+    assert_eq!(one["general"]["independent"], 0);
+    assert_eq!(one["general"]["covered"], false);
+    register(&db, &a, &setup, &second)?;
+    assert_eq!(report(&a)?["general"]["independent"], 1);
+    register(&db, &a, &setup, &third)?;
+    let ready = report(&a)?;
+    assert_eq!(ready["validation"], true);
+    assert_eq!(ready["general"]["independent"], 2);
+    assert_eq!(ready["general"]["covered"], true);
+    assert_eq!(ready["general"]["visual"], 1);
+    assert_eq!(ready["general"]["assistants"], 1);
+    let restricted = report(&b)?;
+    assert_eq!(restricted["general"]["agents"], 1);
+    assert_eq!(restricted["general"]["authors"], 0);
+    assert_eq!(restricted["general"]["reviewers"], 0);
+    assert_eq!(restricted["validation"], false);
+    rt.state
+        .lock()
+        .retry
+        .insert("provider/reader".into(), now() + 60);
+    let delay = report(&a)?;
+    assert_eq!(delay["delayed"], 1);
+    assert_eq!(delay["general"]["covered"], false);
+    rt.state.lock().retry.clear();
+    let mut settings = rt.settings();
+    settings
+        .projects
+        .get_mut(&a)
+        .unwrap()
+        .grants
+        .insert(third.id.clone(), ["assist".into()].into());
+    rt.configure(settings)?;
+    let stale = report(&a)?;
+    assert_eq!(stale["pending"], 1);
+    assert_eq!(stale["general"]["independent"], 1);
+    assert_eq!(stale["general"]["covered"], false);
+    register(&db, &a, &rt.settings().projects[&a], &third)?;
+    let updated = report(&a)?;
+    assert_eq!(updated["pending"], 0);
+    assert_eq!(updated["general"]["independent"], 1);
+    assert_eq!(updated["general"]["assistants"], 1);
+    // Generic configuration cannot replace the machine's separate license grant.
+    rt.set_licenses(
+        None,
+        rt.settings().license_revision(),
+        ModelLicenses([ModelLicense::Mit].into()),
+    )
+    .await?;
+    assert_eq!(report(&a)?["restricted"], 1);
+    assert_eq!(report(&a)?["general"]["planners"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn checking_the_reserved_allowance_never_spends_or_releases_it() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let db = Store::open(home.path().join("node.db"), Identity::generate())?;
+    let rt = Runtime::new(db.clone(), home.path().into(), None)?;
+    let mut spec = project();
+    spec.allowed_providers.insert("codex".into());
+    let p = db.create(spec.clone())?;
+    let setup = Assignment::new(spec);
+    let worker = included(&p, "planner", &["plan"]);
+    register(&db, &p, &setup, &worker)?;
+    rt.configure(Settings {
+        projects: Map::from([(p.clone(), setup)]),
+        bindings: Map::from([(worker.id.clone(), worker)]),
+        ..Default::default()
+    })?;
+    let policy = db.configure_allowance(
+        "shared",
+        kithrail_store::Allowance {
+            capacity: 100,
+            spent: 80,
+            ..Default::default()
+        },
+    )?;
+    for _ in 0..2 {
+        let data = rt.dashboard(Some(&p))?;
+        assert_eq!(data["bindings"][0]["budget"], false);
+        assert_eq!(data["bindings"][0]["directed_budget"], true);
+        let coverage = &data["projects"][0]["coverage"];
+        assert_eq!(coverage["general"]["planners"], 0);
+        assert_eq!(coverage["directed"]["planners"], 1);
+    }
+    assert_eq!(db.allowance("shared")?, policy);
+    let blocked = db.reserve(
+        "shared",
+        id(),
+        kithrail_store::Exposure {
+            units: 15,
+            micros: 0,
+        },
+        true,
+    )?;
+    let data = rt.dashboard(Some(&p))?;
+    assert_eq!(data["bindings"][0]["directed_budget"], false);
+    assert_eq!(data["projects"][0]["coverage"]["unfunded"], 1);
+    assert_eq!(data["projects"][0]["coverage"]["directed"]["agents"], 0);
+    assert_eq!(db.allowance("shared")?, blocked);
+    Ok(())
+}

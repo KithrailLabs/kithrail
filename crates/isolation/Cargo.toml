@@ -1,0 +1,36 @@
+[package]
+name = "kithrail-isolation"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kithrail-core.workspace = true
+kithrail-protocol.workspace = true
+kithrail-supervision.workspace = true
+kithrail-project.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+blake3.workspace = true
+hex.workspace = true
+libc.workspace = true
+rand.workspace = true
+png = "0.18"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os="macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-virtualization = "0.3"
+block2 = "0.6"
+dispatch2 = "0.3"
+
+[dev-dependencies]
+toml.workspace = true

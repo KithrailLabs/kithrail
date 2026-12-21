@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "desktop/src-tauri"]
+default-members = ["crates/kithraild", "crates/guest"]
+exclude = ["workers/inference"]
+
+[workspace.package]
+version = "0.1.13"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+kithrail-core = { path = "crates/core" }
+kithrail-avatar = { path = "crates/avatar" }
+kithrail-identity = { path = "crates/identity" }
+kithrail-scheduler = { path = "crates/scheduler" }
+kithrail-project = { path = "crates/project" }
+kithrail-store = { path = "crates/store" }
+kithrail-sync = { path = "crates/sync" }
+kithrail-inference = { path = "crates/inference" }
+kithrail-providers = { path = "crates/providers" }
+kithrail-claude-code = { path = "crates/claude-code" }
+kithrail-isolation = { path = "crates/isolation" }
+kithrail-supervision = { path = "crates/supervision" }
+kithrail-protocol = { path = "crates/protocol" }
+kithrail-runtime = { path = "crates/runtime" }
+kithrail-publisher = { path = "crates/publisher" }
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+blake3 = "1"
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+futures-lite = "2"
+futures-util = "0.3"
+hex = "0.4"
+hpke = { version = "0.11", default-features = false, features = ["std","x25519"] }
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
+iroh-gossip = { version = "0.103", default-features = false, features = ["net"] }
+iroh-blobs = { version = "0.105", default-features = false, features = ["fs-store"] }
+keyring = { version = "3.6", features = ["apple-native"] }
+libc = "0.2"
+rustix = { version = "1.1", features = ["fs"] }
+rand = "0.8"
+rand_distr = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls","json","stream"] }
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher","backup"] }
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+sha2 = "0.11.3"
+sysinfo = "0.40"
+tempfile = "3"
+toml = {version = "1", default-features = false, features = ["parse", "serde", "std"]}
+thiserror = "2"
+tokio = {version = "1", features = ["full"]}
+tokio-util = {version = "0.7",features=["rt"]}
+tracing = "0.1"
+tracing-subscriber = {version = "0.3", features = ["env-filter"]}
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
+
+[profile.release]
+strip = "debuginfo"
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.sha1]
+opt-level = 3

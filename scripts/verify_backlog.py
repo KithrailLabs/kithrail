@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Exercise a stream of objectives on an isolated offline, single-slot installation.
+
+Use the full package with the local models already installed. No checkout,
+login, model download, clock override or extra execution grant is needed.
+"""
+import argparse
+import json
+import re
+import tempfile
+import time
+from pathlib import Path
+
+from fleet_soak import require
+from soak import Node
+from team_series import counters
+from verify_install import add_activity_option, verify_limits
+
+WRITER = "qwen3-0.6b-q8"
+READERS = ("qwen2.5-coder-1.5b-q4", "qwen3-1.7b-q8", "qwen3-4b-q4")
+ROUTES = (
+    ("Sunrise", "Alder", "Birch"), ("Moonrise", "Birch", "Cedar"),
+    ("Starlight", "Cedar", "Willow"), ("Daybreak", "Willow", "Ash"),
+    ("Aurora", "Ash", "Linden"), ("Comet", "Linden", "Pine"),
+    ("Solstice", "Pine", "Elm"),
+)
+
+
+def submit(node, project, route, priority="directed"):
+    train, origin, destination = route
+    title = (f"Write a short station notice for the {train} express train from "
+             f"{origin} station to {destination} station. Use only the supplied facts.")
+    return node.rpc("objective", project=project, title=title, priority=priority)["objective"]
+
+
+def create(node, name, reviewers, while_active):
+    spec = dict(version=1, name=name, vision="Write accurate passenger notices for a railway.",
+                allowed_providers=["local"], publish=False)
+    project = node.rpc("create", spec=spec)["project"]
+    node.rpc("pause", project=project, paused=True)
+    current = node.rpc("status", project=project)
+    team = [dict(model=WRITER, skills=["draft", "classify"], gpu=False)]
+    if reviewers:
+        team.extend(dict(model=model, skills=["review"], gpu=False) for model in READERS)
+    require({i["model"] for i in team} <= set(current["installed"]),
+            "Use a full offline installation with the four local models already present")
+    node.rpc("setup_team", project=project, team=team, roots={}, validation=True,
+             approved_spec=current["spec_hash"], while_active=while_active)
+    return project
+
+
+def check_notice(route, text, candidate):
+    train, origin, destination = (s.lower() for s in route)
+    words = re.findall(r"\w+", text.lower())
+    require(train in words and origin in words and destination in words
+            and words.index(origin) < words.index(destination), "Missing train or incorrect direction")
+    others = {name.lower() for route in ROUTES for name in route} - {train, origin, destination}
+    require(not others.intersection(words) and not any(c.isnumeric() for c in text)
+            and "write a short" not in text.lower() and "supplied facts" not in text.lower(),
+            "Mixed route, invented figures or echoed assignment")
+    votes = candidate["reviews"]
+    require(candidate["published"] and candidate["authors"] and 2 <= len(votes) <= 3,
+            "Unapproved or unattributed notice")
+    for reviewer, vote in votes.items():
+        comment, quote, source = vote["evidence"].rpartition("\n\n“")
+        require(reviewer == vote["reviewer"] and reviewer not in candidate["authors"]
+                and not vote["blocking"]
+                and vote["weight"] == candidate["weights"].get(reviewer, 1000)
+                and comment.strip() and quote and source == text.strip() + "”",
+                "Review failed independence, weight or citation checks")
+    approved = [v for v in votes.values() if v["approve"]]
+    require(len(approved) >= 2 and 3 * sum(v["weight"] for v in approved)
+            >= 2 * sum(v["weight"] for v in votes.values()), "Insufficient approvals")
+    return len(approved)
+
+
+def verify_documents(node, status, routes):
+    view = status["view"]
+    project = view["project"]
+    tasks = list(view["tasks"].values())
+    require(len(tasks) == len(routes) and {t["objective"] for t in tasks} == set(routes),
+            "Missing or duplicate task")
+    approvals = 0
+    for task in tasks:
+        candidate = view["candidates"][task["accepted"]]
+        require(candidate["id"] == task["accepted"] and candidate["task"] == task["id"]
+                and candidate["spec"] == status["spec_hash"] and not candidate["reopened"]
+                and not candidate.get("invalidated_by") and len(candidate["checks"]) == 1,
+                "Document belongs to a different task or lacks a scope check")
+        check = candidate["checks"][0]
+        scope = node.rpc("evidence", project=project, object=check["proof"])
+        require(check["check"] == "scope" and check["passed"] and scope == dict(
+            check="scope", accepted=True, spec=status["spec_hash"],
+            artifact=candidate["artifact"], task=task["id"]), "Invalid check evidence")
+        text = node.rpc("evidence", project=project, object=candidate["artifact"])["summary"]
+        approvals += check_notice(routes[task["objective"]], text, candidate)
+    return approvals
+
+
+def run(node, args):
+    started = time.monotonic()
+    limits = node.rpc("status")["contribution"]
+    require(limits["slots"] == 1, "Expected a new one-slot node")
+    solo = create(node, "First draft", False, args.while_active)
+    active = create(node, "Regional notices", True, args.while_active)
+    held = create(node, "Paused services", True, args.while_active)
+    projects = (solo, active, held)
+    submit(node, solo, ("Dawn", "Pear", "Orchard"), "critical")
+    submit(node, held, ("Meteor", "Grove", "Spruce"), "critical")
+    submit(node, held, ("Dusk", "Bay", "Lake"))
+    routes = {submit(node, active, r): r for r in ROUTES[:5]}
+    node.rpc("pause", project=solo, paused=False)
+    node.rpc("pause", project=active, paused=False)
+    last = None
+    errors = set()
+    while time.monotonic() - started < args.timeout:
+        blocked, work, paused = snapshots = [node.rpc("status", project=p) for p in projects]
+        for p, state in zip(projects, snapshots, strict=True):
+            view = state["view"]
+            verify_limits(limits, state["contribution"], args.while_active)
+            require(view["project"] == p and not view["spec"]["repos"] and not view["spec"]["publish"]
+                    and not state["accounts"] and all(b["provider"] == "local" for b in state["bindings"]),
+                    "An unexpected project, repository or billing account was involved")
+            for item in state["activity"]:
+                if item["error"] and item["message"] not in errors:
+                    errors.add(item["message"])
+                    print("Recovery", item["message"][:240], flush=True)
+            for task in view["tasks"].values():
+                if task["question"]:
+                    raise RuntimeError(f'{task["work"]["title"]} — {task["question"]}')
+        require(paused["view"]["paused"] and not paused["view"]["tasks"]
+                and len(paused["view"]["objectives"]) == 2 and not paused["model_usage"],
+                "A paused project ran")
+        require(not any(c["reviews"] for c in blocked["view"]["candidates"].values()),
+                "Review authority crossed project boundaries")
+        waiting = list(blocked["states"].values()) == ["review"]
+        done = list(work["states"].values()).count("completed")
+        progress = (waiting, done, work["blocked"], [j["label"] for j in work["jobs"]])
+        if progress != last:
+            print(round(time.monotonic() - started, 1), progress, flush=True)
+            last = progress
+        if len(routes) == 5 and work["view"]["attempts"] and any(
+                j["project"] == active and j["label"] == "Implementing" for j in work["jobs"]):
+            for route in ROUTES[5:]:
+                routes[submit(node, active, route)] = route
+            print("Submitted two more objectives during implementation", flush=True)
+        if done == len(routes) and not work["jobs"] and waiting:
+            require(len(routes) == len(ROUTES), "Did not observe a live writer")
+            break
+        time.sleep(0.7)
+    else:
+        raise RuntimeError(f"Timed out before all eligible objectives completed. Last state {last}")
+    before = verify_documents(node, work, routes)
+    node.stop(crash=True)
+    node.start()
+    for p, previous in zip(projects, snapshots, strict=True):
+        restored = node.rpc("status", project=p)
+        require(restored["view"] == previous["view"] and restored["states"] == previous["states"],
+                "Restart changed a project or lost a result")
+        if p == active:
+            require(verify_documents(node, restored, routes) == before, "Review receipts changed")
+    node.rpc("stop_local")
+    print(json.dumps(dict(result="passed", elapsed=round(time.monotonic() - started, 2),
+                          completed=done, awaiting_review=1, paused=2, approvals=before,
+                          active=counters(work), pending=counters(blocked))), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True, help="Full packaged kithraild")
+    parser.add_argument("--timeout", type=int, default=5400, help="Maximum trial duration in seconds")
+    add_activity_option(parser)
+    args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("Choose a positive deadline")
+    with tempfile.TemporaryDirectory(prefix="kr-backlog-") as folder:
+        node = Node(Path(folder).resolve(), args.binary.resolve(strict=True), "test", offline=True)
+        try:
+            run(node, args)
+        finally:
+            node.stop()
+
+
+if __name__ == "__main__":
+    main()

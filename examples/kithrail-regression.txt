@@ -1,0 +1,15 @@
+Create crates/providers/tests/thread_budget.rs. Complete the odd_thread_budget unit test. Add exactly three assert_eq! statements after budget.interrupt(5, now). First assert that budget.current(5, now) equals 3 immediately. Next assert that budget.current(5, now + Duration::from_secs(299)) equals 3. Finally assert that budget.current(5, now + Duration::from_secs(300)) equals 5. Only edit this test. Start from this template.
+```rust
+#[path = "../src/threads.rs"]
+mod threads;
+
+use std::time::{Duration, Instant};
+use threads::ThreadBudget;
+
+#[test]
+fn odd_thread_budget() {
+    let mut budget = ThreadBudget::default();
+    let now = Instant::now();
+    budget.interrupt(5, now);
+}
+```

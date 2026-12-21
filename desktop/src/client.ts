@@ -1,0 +1,420 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+
+type MapOf<T> = Record<string, T>;
+export type TokenTotals = {
+  calls:number; input:number; output:number; unreported:number; since:number; updated:number;
+};
+export type SubscriptionLimits = {
+  authenticated:boolean; included:boolean; credit_fallback?:boolean; primary:number|null; secondary:number|null;
+  resets_at:number|null; secondary_resets_at:number|null;
+  primary_minutes:number|null; secondary_minutes:number|null;
+};
+export type AccountUsage = {
+  tokens:TokenTotals;
+  subscription:{at:number;status:SubscriptionLimits}|null;
+  fresh:boolean; routine:boolean; directed:boolean;
+};
+export type Page = 'Organization' | 'Projects' | 'Workforce' | 'Task board' | 'Communications'
+  | 'Reviews' | 'Intelligence' | 'Resources' | 'Memory' | 'Control center';
+export type Dialog = 'trials' | 'providers' | 'allocation' | 'licenses' | 'ollama' | 'guide' | 'relocate' | 'revisions' | 'cargo' | 'create' | 'join' | 'invite' | 'setup' | 'objective' | 'steer' | 'plan'
+  | 'task' | 'agent' | 'note' | 'search' | 'attention' | 'review' | 'evidence' | 'settings'
+  | 'identity' | 'edit' | 'pair' | 'revoke' | 'provider' | 'detach' | 'share' | 'ticket' | 'portrait' | 'memory' | 'permit' | 'pause' | 'account' | 'announce';
+export type Role = 'owner' | 'maintainer' | 'contributor' | 'executor';
+export interface Device {id:string; encryption:string; endpoint:string}
+export interface Grant {device:Device;role:Role;expires:number;trusted:boolean}
+export interface WorkerRoles {
+  agents:number;planners:number;authors:number;reviewers:number;independent:number;
+  visual:number;assistants:number;discovery:number;covered:boolean
+}
+export interface TeamCoverage {
+  enrolled:boolean;validation:boolean;visual_checks:boolean;
+  pending:number;restricted:number;delayed:number;unfunded:number;
+  general:WorkerRoles;directed:WorkerRoles
+}
+export interface Project {
+  id:string;name:string;pending:number;tasks:number;done:number;paused:boolean;role:Role;coverage?:TeamCoverage
+}
+export interface Checkout {
+  name:string;remote:string;branch:string;revision:string;entries:string[];omitted:boolean
+}
+export type LocalTemplate='kithrail_checks'|'kithrail_regression'|'kithrail_scheduling'|'kithrail_development'|'kithrail_runtime'|'game_exports'|'game_pilot';
+export interface CheckoutRequest {preset:LocalTemplate;roots:MapOf<string>;name:string;allowed_model_licenses:string[];hosted_providers:string[]}
+export interface CheckoutPreview {
+  spec:Spec;expected:string;files:number;bytes:number;
+  inputs:{name:string;files:number;writable:number;bytes:number}[]
+}
+export interface ReviewedCheckouts {input:CheckoutRequest;expected:string}
+export interface AccessPage {
+  expected:string;files:number;bytes:number;writable:number;writable_bytes:number;
+  matches:number;offset:number;entries:{path:string;bytes:number;writable:boolean;protected:boolean}[];
+}
+export interface Repository {
+  name:string; remote:string;branch:string;revision:string;inputs:string[];excluded:string[];
+  writable:string[];generated:string[]
+}
+export interface Spec {
+  version:number;name:string;vision:string;publish:boolean;allowed_providers:string[];allowed_model_licenses?:string[];
+  repos:Repository[];toolchains:MapOf<string>;dependencies:string[];checks:{name:string;repo:string;argv:string[];visual:boolean;expected_stdout?:string;capture_after_stdout?:string}[];
+  skills:string[];tools:string[];architecture:string;min_disk_mib:number;protected_paths:string[];git_metadata?:string[]
+  guest_requirements?:Partial<Pick<GuestLimits,'cores'|'memory_mib'|'transfer_mib'|'pids'|'seconds'>>
+}
+export interface Avatar {
+  version:number;face:number;hair:number;eyes:number;expression:number;outfit:number;
+  accessory:number;skin:number;hair_color:number;eye_color:number;accent:number
+}
+export interface Profile {name:string;presentation:string;avatar:Avatar}
+// Mirror the Rust name check for immediate feedback. Saved profiles are
+// always validated by the node, including edits made outside the dashboard.
+export function fullName(value:string):boolean {
+  if(new TextEncoder().encode(value).length>72 || value.trim()!==value) return false;
+  const words=value.split(' ');
+  return words.length>=2 && words.every(part=>{
+    if(!/^[\p{L}\u0300-\u036f'’·-]+$/u.test(part)) return false;
+    const letters=part.match(/\p{L}/gu)??[];
+    return letters.length>=2 || (letters.length===1 && /[\u3400-\u9fff\uac00-\ud7a3\u{20000}-\u{323af}]/u.test(letters[0]));
+  });
+}
+export interface Agent {
+  node:string;model:string;family:string;provider:string;profile:Profile;capabilities:string[];context:number
+}
+export const workLabels = {
+  critical:'Critical fixes', directed:'Human requests', dependency:'Blockers', improvement:'Improvements', evolution:'New features'
+} as const;
+export type WorkKind=keyof typeof workLabels;
+export type WorkMix=Record<WorkKind,number>&{first:'critical'|'directed'|'mixed'};
+export type ProjectMode={mode:'dynamic'} | {mode:'weighted';shares:MapOf<number>} | {mode:'full';project:string};
+export type FocusPolicy={projects:ProjectMode;mix:WorkMix};
+export interface FocusReport {
+  policy:FocusPolicy; expected:string; defaults:WorkMix; projects:MapOf<string>;skipped:MapOf<string>;
+  queues:MapOf<{active:number;share:number;queues:Partial<Record<WorkKind,{waiting:number;active:number;share:number}>>}>;
+  last:{project:string;kind:WorkKind;at:number;step:string;active:number;waiting:number;project_share:number;queue_share:number}|null;
+}
+export function inFocus(policy:ProjectMode,project:string) {
+  return policy.mode==='dynamic'||(policy.mode==='full'?policy.project===project:(policy.shares[project]??0)>0);
+}
+export function focusLabel(policy:ProjectMode) {
+  return policy.mode==='full'?'Full focus':policy.mode==='weighted'?'Weighted':'Dynamic';
+}
+export type GoalComparison='at_most'|'at_least';
+export type GoalPolicy={persistent:boolean;target?:{check:string;comparison:GoalComparison;value:string;recipe:string}};
+export type GoalStatus={
+  phase:string;problem:string|null;completed:number;tasks:number;continuations:number;
+  candidate:string|null;observations:{check:string;passed:boolean;proof:string;reviewer:string|null;available:boolean}[]
+};
+export function resumeLabel(d:Snapshot,id:string) {
+  const saved=d.resumptions?.[id];
+  if(!saved || !['suspended','rejected','ready'].includes(d.states[id]) ||
+    !d.bids.some(b=>b.task===id)) return undefined;
+  return saved.correction?'Ready to correct':'Ready to resume';
+}
+export type IssueSelection = 'labelled'|'collaborators'|'open';
+export type WorkOrigin = {kind:'github';issue:{remote:string;repository_id:string;number:number;issue_id:string}}|
+  {kind:'review';candidate:string;reviewer:string};
+export interface IntakeSettings {
+  issues:{remote:string;repository_id:string;selection:IssueSelection}|null;
+  limit:number;follow_ups:boolean;
+}
+export interface IntakeStatus {
+  dismissible?:string[];
+  active:boolean;publisher:boolean;hold:string|null;revision:string|null;settings:IntakeSettings|null;
+  issues:number;follow_ups:number;
+  cursor:null|{last:number;next:number;page:number;scanned:number;admitted:number;problem:string|null};
+}
+export interface IntakePreview {
+  project:string;spec:string;approval:string;scope:IntakeSettings;
+  scanned?:number;eligible?:{number:number;title:string}[];more?:boolean;
+}
+export interface Objective {id:string;title:string;priority:string;revision:number;created:number;planned:boolean}
+export interface Task {
+  id:string;objective:string;revision:number;priority:string;created:number;round:number;accepted:string|null;
+  question:string|null;cancelled:boolean;work:{key:string;title:string;domain:string;criteria:string[];depends:string[];
+    risk:string;needs:{difficulty:number;tokens:number;seconds:number;context:number;tools:string[]}}
+}
+export interface Attempt {
+  id:string;task:string;agent:string;score:number;until:number;round:number;started:boolean;
+  checkpoint:string|null;suspended:boolean;failure:string|null;result:string|null;
+  usage:{input:number;output:number;millis:number}
+}
+export type ExternalCommit = {repo:string;base:string;commit:string;tree:string};
+export interface Candidate {
+  spec:string;epoch:number;
+  adopted:ExternalCommit[];
+  id:string;attempt:string;task:string;round:number;rebased_from?:string;artifact:string;changes:string[];authors:string[];risk:string;created:number;
+  checks:{check:string;passed:boolean;proof:string}[];validator:string|null;permit:boolean;published:boolean;reopened:boolean;invalidated_by?:string;
+  visual?:{author:string;proofs:string[];approve:boolean;evidence:string};
+  reviews:MapOf<{reviewer:string;family:string;visual?:boolean;weight:number;approve:boolean;blocking:boolean;evidence:string;suggestion?:{grant:string;title:string;verification:string};reruns?:{check:string;proof:string;passed:boolean}[]}>;
+  staged:MapOf<{repo:string;pr:number;merge:string|null;head:string}>
+}
+export type Channel = 'organization' | 'project' | {task:string} | {assistance:string} | {review:string} | {direct:string};
+export interface Audience {expected:string;projects:{id:string;name:string;members:string[]}[]}
+export interface Message {id:string;announcement?:boolean;time:number;author:string;channel:Channel;agent:string|null;text:string;reply_to?:string;target?:string;handoff?:string;round?:number}
+export type DecisionLimit = {status:'historical';reason:string}|{status:'provisional'};
+export interface Note {title:string;text:string;evidence:string[];alternatives:string[];links:string[]}
+export interface Hit {id:string;title:string;text:string;decision:boolean}
+export interface HistoryPage<T> {items:T[];more:boolean}
+export interface GuestGap {kind:'limit'|'architecture'|'toolchain';detail:string}
+export interface GuestLimits {
+  cores:number; memory_mib:number; disk_mib:number; seconds:number; pids:number;
+  transfer_mib:number; min_free_mib:number; download_mib:number
+}
+export type HostLimits=Pick<GuestLimits,'cores'|'memory_mib'|'disk_mib'|'pids'|'seconds'>;
+export interface ResourceLimits {
+  guest:GuestLimits; max_generations:number; max_tokens:number; max_sync_mib:number; max_cache_mib:number
+}
+export const agentProviders = ['codex','claude','cursor','local'] as const;
+export interface Contribution {
+  enabled:boolean;idle_seconds:number;allow_battery:boolean;headless:boolean;max_cpu_percent:number;
+  max_gpu_percent:number;max_celsius:number;min_free_mib:number;slots:number;utc_hours:number[];
+  provider_slots?:MapOf<number>
+}
+export interface View {
+  project:string;spec:Spec;paused:boolean;project_paused:boolean;organization_paused:boolean;epoch:number;snapshot:{manifest:string;bytes:number}|null;
+  goals?:MapOf<GoalPolicy>;continuations?:string[];
+  origins?:MapOf<WorkOrigin>;
+  dismissed?:string[];
+  objectives:MapOf<Objective>;tasks:MapOf<Task>;attempts:MapOf<Attempt>;candidates:MapOf<Candidate>;
+  agents:MapOf<Agent>;knowledge:MapOf<Note>;note_order?:string[];messages:Message[];conflicts:MapOf<string>
+}
+export interface CargoLayer{id:string;locks:string[];count:number;bytes:number;created:number}
+export interface RegistryPlan{
+  choices:string[];installed:CargoLayer|null;id?:string;cached?:number;
+  plan?:{locks:MapOf<string>;packages:{name:string;version:string;checksum:string}[]}
+}
+export interface LicensePolicy {
+  supported:string[];defaults:string[];node:string[];project:string[]|null;effective:string[];
+  node_revision:string;expected:string;explicit:boolean;blocked:Record<string,string>;node_blocked:Record<string,string>;
+}
+export interface LocalModel {
+  name:string; family:string; file:string; license:string; ram_mib:number; bytes:number;
+  skills:string[]; sha256:string; context:number; source:string;
+}
+export function licenseProblem(policy:LicensePolicy|undefined,m?:LocalModel,nodeOnly=false){
+  if(!m||!policy)return '';
+  if(!policy.node.includes(m.license))return 'This computer does not allow '+m.license+' weights. Check Model licenses in Resources.';
+  if(!nodeOnly&&policy.project&&!policy.project.includes(m.license))return 'This project does not allow '+m.license+' weights. Choose a permitted license or review Project model licenses.';
+  return '';
+}
+export interface OllamaEntry {
+  reference:string; expected:string|null; reason:string|null; installed:boolean;
+  candidate:{model:LocalModel; architecture:string; built_in:boolean; manifest_sha256:string; license_sha256:string[]}|null;
+}
+export interface PublisherScope {
+  app_id:number;installation_id:number;expires:number;project:string;node:string;
+  repositories:MapOf<{repository_id:number;remote:string;branch:string;visibility:'private'|'internal'|'public';checks:MapOf<number>}>;
+}
+export type PublisherAction = {operation:'mode'|'policy';enabled:boolean}
+  | {operation:'key';app_id:number;installation_id:number}
+  | {operation:'inspect';app_id:number;installation_id:number;hours:number}
+  | {operation:'enable';approval:string};
+export type PublisherInspection = {
+  verified:true;eligible:boolean;approval:string|null;scope:PublisherScope;
+  revisions:MapOf<string>;remote_revisions:MapOf<string>
+};
+export function reviewPublication(project:string,state:string,action:PublisherAction) {
+  return invoke<PublisherInspection|{created:true}|{changed:true}|{installed:true}|null>(
+    'review_publication',{change:{project,state,action}});
+}
+export interface Rating {score:number;observations:number;calls:number}
+export type Fit=Record<'classify'|'plan'|'implement'|'review'|'assist'|'discover'|'geometry',Rating>;
+export function strengths(fit:Fit|undefined,documents:boolean){
+  const labels:Record<keyof Fit,string>={classify:'Classification',plan:'Planning',implement:documents?'Writing':'Implementation',review:'Review',assist:'Assistance',discover:'Discovery',geometry:'3D geometry'};
+  if(!fit)return [];
+  return (Object.keys(labels) as (keyof Fit)[])
+    .filter(key=>fit[key]?.observations>0 && fit[key].score>5000)
+    .map(key=>({key,label:labels[key],...fit[key]}))
+    .sort((a,b)=>b.score-a.score||b.observations-a.observations);
+}
+export const trialSkill={
+  implement:'Implementation',plan:'Planning',classify:'Task classification',
+  assist:'Assistance',review:'Change review',geometry:'3D geometry'
+};
+export type SkillTrial=keyof typeof trialSkill;
+export interface LocalTeam {
+  picks:{model:string;strength:SkillTrial;cached:boolean;bytes:number;ram_mib:number;history:number;reason:string}[];
+  download_bytes:number;peers:number;reviewers:number;peer_strengths:SkillTrial[];memory_mib:number;problem:string|null;
+}
+export interface TrialPolicy {
+  publishers:string[];budget_mib:number;max_file_mib:number;keep:number;auto_connect:boolean;
+  explore:boolean;try_reports:boolean;share_reports:boolean;
+}
+export interface TrialScore {correct:number;unsafe_approval:boolean;millis:number;peak_mib:number}
+export interface TrialTerms {
+  file:string;sha256:string;bytes:number;
+  chain:{repository:string;revision:string;file:string;license:string;sha256:string;text:string;bases:string[]}[];
+}
+export interface Trials {
+  policy:TrialPolicy|null;expected:string;blocked:string|null;problem:string|null;stale:boolean;
+  reports:{node:string;project:string;at:number;suite:string;skill:SkillTrial;score:TrialScore;incumbent:number;
+    pin:{repository:string;revision:string;file:string;bytes:number;sha256:string;license:string;manifest_sha256:string}}[];
+  history:{
+    kept:string[];skipped:string[];message:string;next_scan:number;next_explore:number;reserved_bytes:number;tested:number;
+    recent:{at:number;skill:SkillTrial;source:string;file:string;sha256:string;
+      licenses:[string,string,string][];incumbent:number;score:TrialScore|null;retained:boolean}[];
+  };
+}
+export interface Snapshot {
+  local_team?:LocalTeam|null;
+  model_trials?:Trials|null;
+  fit?:MapOf<Fit>;
+  compact:boolean;focus:string|null;passed_checks:MapOf<number>;
+  cargo?:CargoLayer|null;package_bytes?:number;
+  installation?:{kind:'models'|'cargo'|'guest'|'snapshot'|'ollama'|'model_test'|'trial';id:string;project:string;model:string;phase:'preparing'|'downloading'|'verifying'|'finalizing'|'copying'|'testing';index:number;count:number;received:number;total:number}|null;
+  relocation?:{id:string;from:string;to:string;models:string[]}|null;
+  upgrade_backup?:{name:string;bytes:number;created:number;previous_schema:number}|null;
+  release?:string;upgrade?:{running:string;installed:string;older:boolean};
+  personal_providers?:string[];
+  version:number;revision:number;time:number;earlier_messages:boolean;earlier_notes:boolean;decision_count:number;decision_digest:string|null;decision_limits?:MapOf<DecisionLimit>;restored_at:number|null;device:Device;network:boolean;custom_network?:boolean;loopback_only?:boolean;
+  health:{os:string;arch:string;cores:number;cpu_pct:number;total_mib:number;free_mib:number;memory_pressure?:boolean;memory_retry_secs?:number;
+    linux_memory?:{host_total_mib:number;host_free_mib:number;limit_mib:number|null;remaining_mib:number|null;some_bp:number|null;full_bp:number|null;unavailable:boolean};
+    idle_secs:number|null;on_ac:boolean|null;hot:boolean;temperature:number|null;gpu:string[];gpu_pct:number|null};
+  peers:MapOf<{endpoint:string;online:boolean;last_sync:number}>;
+  links:MapOf<{endpoint:string;project:string;online:boolean;last_sync:number;pulling_since?:number|null;last_pull_ms?:number|null;reconnects?:number;error:string|null;received:number;deferred:number;deferred_bytes:number;largest_deferred?:number}>;
+  publication:null|{
+    route:{mode:'proposal'|'reconcile'|'policy'|'scope'|'grant'|'paused'|'delegated'|'enrolled';label:string;detail:string};
+    publisher:string;state:string;designated_here:boolean;policy_enabled:boolean;project_enabled:boolean;dispatch_enabled:boolean;
+    project:string;owner:string;node:string;local_valid:boolean;paused:boolean;enrolled:boolean;
+    branches:{name:string;remote:string;branch:string;revision:string}[];
+    local:null|PublisherScope;
+    outstanding:null|{id:string;merged:number;staged:number;repositories:number;stale:boolean}
+  };
+  projects:Project[];view:View|null;spec_hash:string|null;policy:{owner:string;publisher:string;grants:MapOf<Grant>;allow_publish:boolean}|null;
+  intake?:IntakeStatus|null;
+  goal_status?:MapOf<GoalStatus>;
+  resumptions?:MapOf<{attempt:string;used:number;limit:number;correction:boolean;next_step:string|null}>;
+  active_attempts:MapOf<string>;preferred_candidates:MapOf<string>;
+  states:MapOf<string>;gates:MapOf<string>;experience:MapOf<{personal:MapOf<number>;version:MapOf<number>;family:MapOf<number>}>;
+  pending_evidence?:MapOf<string[]>;
+  suggested_objective?:string|null;
+  validation_queue?:MapOf<{reason:string;needs_another_device:boolean;remote:number;remote_online:number}>;
+  review_queue:MapOf<{remaining:number;eligible:number;remote:number;remote_online:number;need_family:boolean;split:boolean;
+    local:{agent:string;reason:string;retry_at:number|null}[]}>;
+  metrics:MapOf<number>;waiting:MapOf<string[]>;bids:{task:string;agent:string;score:number;probability:number;exploring:boolean;continuing?:boolean;estimated_tokens:number;estimated_seconds:number;first_pass:number;review_effort:number;funding:{route:'local'|'included'|'metered';scarcity:number}}[];
+  model_usage:{agent:string;model:string;provider:string;activity:string;calls:number;failures:number;interruptions:number;
+    input:number;output:number;unreported:number;millis:number;peak_mib:number;updated:number}[];
+  peer_work?:{node:string;agent:string|null;label:string;objective:string|null;task:string|null}[];
+  jobs:{key:string;project:string;task:string|null;agent:string|null;started:number;label:string;provider?:string|null;
+    reserved?:{memory_mib:number;disk_mib:number}|null;
+    operation?:{kind:string;review?:boolean;objective?:string;candidate?:string;attempt?:string};
+    progress?:{phase?:string|null;step?:string|null;transfer?:{limit:number;used:number;source_files:number;source_bytes:number;last_transfer:number|null}|null;turns:number;response_bytes:number;usage:{tools:number;input:number;output:number;millis:number;peak_mib:number}}|null}[];
+  history:{time:number;id:string;author:string;epoch:number;sequence:number;summary:string}[];
+  activity:{time:number;project:string;message:string;error:boolean}[];
+  account_usage?:MapOf<AccountUsage>;
+  accounts:MapOf<{capacity:number;spent:number;reserve_percent:number;emergency_percent:number;outstanding:MapOf<Exposure>;batch?:MeteredBatch;
+    cap_micros:number;billed_micros:number;reset:number|null;estimated:boolean}>;
+  bindings:{id:string;agent:string;registered?:boolean;personal_blocked?:boolean;provider:string;model:string;review_benchmark?:ReviewBenchmark|null;retry_at?:number|null;retry_threads?:number|null;load_ms?:number|null;gpu:boolean;benchmark:{at:number;load_ms:number;peak_mib:number;millis:number;generated:number;passed:string[];failed:string[]}|null;disabled:boolean;budget:boolean;directed_budget?:boolean;skills:string[];projects:string[];account:string|null}[];
+  local_backend:'cpu'|'metal'|'cuda';contribution:Contribution;resource_limits:ResourceLimits;limits_hash:string;assigned:boolean;enrolled:boolean;shared_sources?:boolean;replicated_input:boolean;example:boolean;validation:boolean;blocked:string|null;automatic_guest_blocked?:string|null;disk_bytes:number;cache_mib:number;artifact_bytes:number;cache_disk_allowance?:number;sync_mib:number;missing:string[];
+  catalog:LocalModel[];
+  project_focus?:FocusReport;
+  model_licenses:LicensePolicy;
+  ollama?:Record<string,string>;
+  installed:string[];recommendations:{name:string;file:string;license:string;ram_mib:number}[];
+  guest_tools:MapOf<string>;guest_gaps?:GuestGap[];guest_issue?:string|null;host_limits?:HostLimits|null;
+  baseline_key?:string|null;
+  baseline:{spec:string;epoch:number;phase?:string|null;transfer?:{used:number;limit:number}|null;sources?:{layered:boolean;requested:number;files:number;transferred:number;bytes:number}|null;passed:boolean;started:number;finished:number;failure:string|null;checks:{name:string;status:number;millis:number;passed:boolean;output:string;problem:string|null;transfer_bytes?:number|null}[]}|null;
+  vm:{limits:GuestLimits;free_mib:number|null;compatible:boolean}|null
+}
+
+export interface InstallationReport {
+  host_limits?:HostLimits|null;
+  provider_files?:{codex_cli:boolean;claude_messages:boolean;cursor_adapter:boolean;node:boolean};
+  version:string;platform:string;arch:string;verify:boolean;hypervisor:string;host_present:boolean;
+  linux_worker?:{sha256:string;bytes:number}|null;
+  vm_helper:boolean;image_present:boolean;image_error:string|null;guest_tools:MapOf<string>;
+  disk_free_mib:number|null;disk_required_mib:number;model_backend:string;model_worker:boolean;
+  sandbox:boolean;models:{name:string;state:'invalid'|'present'|'missing'|'verified';bytes:number}[]
+}
+export interface GuestTest {
+  arch:string; memory_mib:number; disk_mib:number; boot_millis:[number,number]; elapsed_millis:number;
+}
+
+export interface ReleaseCheck {
+  installed:string;latest:string|null;state:'available'|'current'|'ahead'|'unpublished';page:string
+}
+type Intent = 'model_trials' | 'set_model_trials' | 'trial_terms' | 'inspect_intake' | 'enable_intake' | 'check_intake' | 'disable_intake' | 'intake_status' | 'dismiss_intake' | 'doctor' | 'check_release' | 'relocate' | 'check_guest' | 'local_template' | 'preview_checkouts' | 'connect_checkouts' | 'game_template' | 'kithrail_template' | 'create_example' | 'create_team_example' | 'inspect_repository' | 'inspect_revisions' | 'update_revisions' | 'preview_repository' | 'import_repository' | 'status' | 'portrait' | 'create' | 'update_project' | 'objective' | 'steer' | 'plan' | 'audience' | 'announce' | 'message' | 'mention' | 'respond'
+  | 'note' | 'answer' | 'reopen' | 'cancel' | 'permit' | 'pause' | 'stop_local' | 'contribute' | 'account' | 'billing_history' | 'withdraw' | 'thread' | 'decisions' | 'decision' | 'search'
+  | 'withdraw_publisher' | 'symbols' | 'evidence' | 'visual_assessment' | 'patch' | 'invite' | 'join' | 'revoke' | 'ticket' | 'pair' | 'profile' | 'refresh' | 'setup_environment' | 'setup_local' | 'setup_team' | 'project_focus' | 'set_project_focus' | 'model_licenses' | 'set_model_licenses' | 'inspect_ollama' | 'ollama_terms' | 'import_ollama' | 'test_ollama' | 'inspect_cargo' | 'prepare_cargo' | 'remove_cargo' | 'cancel_install' | 'detach' | 'baseline' | 'benchmark_model' | 'adoption' | 'preview_share' | 'share' | 'provider_models' | 'codex_login' | 'codex_logout' | 'cancel_login' | 'setup_provider';
+
+export function request<T = unknown>(op:Intent, args:Record<string,unknown> = {}):Promise<T> {
+  return invoke<T>('control', {request:{...args,op}});
+}
+export type Exposure={micros:number;units:number};
+export type MeteredBatch={completed:number;limit:{calls:number;ceiling_micros:number}};
+export function addProviderKey(service:'claude'|'cursor',account:string) {
+  return invoke<boolean>('add_provider_key',{service,account});
+}
+export type ClaudeCodeStatus =
+  | {state:'connected';plan:'pro'|'max'|'ultra'|'team'|'enterprise';expires_at:number|null}
+  | {state:'signed_out'|'missing'|'expired'|'unverified'|'storage_warning'};
+export type ClaudeCodeAction = 'status'|'login'|'logout';
+export function claudeCodeAuth(action:ClaudeCodeAction) {
+  return invoke<ClaudeCodeStatus>('claude_code_auth',{action});
+}
+export function cancelClaudeCodeLogin() {
+  return invoke<void>('cancel_claude_code_login');
+}
+export function ready(version:number){return invoke('dashboard_ready',{version});}
+export function connect() { return invoke('connect_node'); }
+export function restartPausedNode(device:string,expected:string,online:boolean) {
+  return invoke<void>('restart_paused_node',{device,expected,online});
+}
+export function subscribe(cb:()=>void) { return listen('organization-changed',cb); }
+export const short = (s?:string|null) => s ? s.slice(0,8) : '—';
+type ReviewVerdict = 'approve' | 'reject' | 'incomplete' | 'invalid';
+export interface ReviewBenchmark {
+  at:number; correct:number; false_approvals:number; unsafe_cases:number;
+  generated:number; millis:number; output_limit:number;
+  observations:{case:string;edit:string;expected:ReviewVerdict;actual:ReviewVerdict;explanation:string}[];
+}
+export const label = (s:string) => s.replace(/_/g,' ').replace(/^./, c => c.toUpperCase());
+export const ratio = (v:number,max:number) => max > 0 ? Math.min(100,Math.round(v*100/max)) : 0;
+export const rate = (v:number,max:number) => max > 0 ? ratio(v,max)+'%' : '—';
+export const number = (v:number) => Intl.NumberFormat().format(v);
+export function size(bytes:number) {
+  if (bytes < 1024) return bytes+' B';
+  const n=Math.min(4,Math.floor(Math.log(bytes)/Math.log(1024)));
+  return (bytes/(1024**n)).toFixed(n===1?0:1)+' '+['B','KiB','MiB','GiB','TiB'][n];
+}
+export function idleDuration(seconds:number) {
+  const mins=Math.floor(seconds/60), secs=seconds%60;
+  if(!mins)return secs===1?'1 second':secs+' seconds';
+  if(!secs)return mins===1?'1 minute':mins+' minutes';
+  return mins+'m '+secs+'s';
+}
+export function elapsed(at:number, now:number) {
+  const seconds=Math.max(0,now-at);
+  if (at===0) return 'Never synced';
+  if (seconds<10) return 'Just now';
+  if (seconds<60) return seconds+'s ago';
+  if (seconds<3600) return Math.floor(seconds/60)+'m ago';
+  if (seconds<86400) return Math.floor(seconds/3600)+'h ago';
+  return new Date(at*1000).toLocaleDateString(undefined,{month:'short',day:'numeric'});
+}
+export const catalog = {
+  face:['Soft','Round','Angular'], hair:['Sweep','Buns','Bob','Layered','Ponytail','Braids'],
+  eyes:['Wide','Focused','Bright','Relaxed'],expression:['Smile','Determined','Delighted','Quiet'],
+  outfit:['Jacket','Sailor','Hoodie','Uniform'],accessory:['None','Headset','Glasses','Star','Pins','Earrings'],
+  skin:['Ivory','Peach','Honey','Tan','Chestnut','Ebony'],
+  hair_color:['Midnight','Silver','Auburn','Blue','Lilac','Rose','Honey','Teal','Umber','Jade'],
+  eye_color:['Cyan','Violet','Amber','Pink','Teal','Blue','Red','Lime'],
+  accent:['Cyan','Violet','Amber','Pink','Teal','Blue','Red','Lime']
+};
+export const samples:Avatar[] = [
+  {version:1,face:2,hair:3,eyes:1,expression:1,outfit:2,accessory:2,skin:3,hair_color:0,eye_color:4,accent:4},
+  {version:1,face:0,hair:4,eyes:2,expression:0,outfit:0,accessory:1,skin:1,hair_color:1,eye_color:1,accent:1},
+  {version:1,face:1,hair:1,eyes:0,expression:2,outfit:1,accessory:3,skin:2,hair_color:5,eye_color:2,accent:2}
+];
+export const clone = <T>(x:T):T => JSON.parse(JSON.stringify(x));
+
+export type NativeExport =
+  | {kind:'patch';project:string;candidate:string;repo:string}
+  | {kind:'artifact';project:string;object:string}
+  | {kind:'document'|'example';project:string;candidate:string}
+  | {kind:'backup'|'recovery'|'linux_worker'};
+export const saveRecord = (record:NativeExport) =>
+  invoke<{name:string;bytes?:number}|null>('save_record',{record});
+export const chooseOllama = () => invoke<string|null>('choose_ollama_directory');
+export const chooseRepository = () => invoke<string|null>('choose_repository');
+
+export interface BackupCheck { device:string;name:string;projects:number;bytes:number }
+export const verifyBackup=()=>invoke<BackupCheck|null>('verify_backup');

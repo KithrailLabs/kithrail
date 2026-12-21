@@ -1,0 +1,26 @@
+[package]
+name = "kithrail-identity"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kithrail-core.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+blake3.workspace = true
+chacha20poly1305.workspace = true
+ed25519-dalek.workspace = true
+hpke.workspace = true
+hex.workspace = true
+keyring.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, features = ["sync-secret-service", "crypto-rust", "vendored"] }

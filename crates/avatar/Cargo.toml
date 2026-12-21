@@ -1,0 +1,10 @@
+[package]
+name = "kithrail-avatar"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+kithrail-core.workspace = true
+anyhow.workspace = true
+resvg = { version="0.51", default-features=false }

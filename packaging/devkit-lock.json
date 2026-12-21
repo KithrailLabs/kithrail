@@ -1,0 +1,834 @@
+{
+  "aarch64": {
+    "rust": {
+      "rustc": {
+        "url": "https://static.rust-lang.org/dist/2026-10-15/rustc-1.99.1-aarch64-unknown-linux-musl.tar.xz",
+        "sha256": "4c80eab52764172618197bd23000c739fdf561ae9415caa2a5ef62ab5c785175"
+      },
+      "cargo": {
+        "url": "https://static.rust-lang.org/dist/2026-10-15/cargo-1.99.1-aarch64-unknown-linux-musl.tar.xz",
+        "sha256": "50f323ec9e1e60c41d42ef4dd988cc87d0a79f7b4ea10fd364df177212b89106"
+      },
+      "rust-std": {
+        "url": "https://static.rust-lang.org/dist/2026-10-15/rust-std-1.99.1-aarch64-unknown-linux-musl.tar.xz",
+        "sha256": "2f3eb0d0610e2b7f6b2121d106e2490ac648decfa0c09b30873bdfc60de6c1ab"
+      }
+    },
+    "alpine": [
+      {
+        "name": "bash",
+        "version": "5.3.3-r1",
+        "license": "GPL-3.0-or-later",
+        "source": "bash",
+        "aports": "62f5c1ced949bdcec9759c442ff0f8e452d22ddb",
+        "sha256": "5557dc5d3dbf3bb3e64f7aad4cfe535a6bffe4c2c13b81d527ef25dd6c438652",
+        "bytes": 542149
+      },
+      {
+        "name": "brotli-libs",
+        "version": "1.2.1-r0",
+        "license": "MIT",
+        "source": "brotli",
+        "aports": "613a63bfdea80e8e7ab904805c95e19beedbcde3",
+        "sha256": "bec9ee522095e9fd01113d8732119847944e3152f228034246a33e2ab82e4195",
+        "bytes": 424994
+      },
+      {
+        "name": "c-ares",
+        "version": "1.34.9-r0",
+        "license": "MIT",
+        "source": "c-ares",
+        "aports": "3ad686d491ca23a0182a59883595ca078960b958",
+        "sha256": "2af302c4a232fff2abeb56ec9f16edabdb06f0e5f8d040d6e466e91f1c473d00",
+        "bytes": 110972
+      },
+      {
+        "name": "diffutils",
+        "version": "3.12-r0",
+        "license": "GPL-3.0-or-later",
+        "source": "diffutils",
+        "aports": "9ec020208a8c26f5321dd82eb48a184ea9809ab4",
+        "sha256": "fb85ab338ed82602da82944e64a1c0771bc3077e1f62e250bfe46a8f57a3b861",
+        "bytes": 138034
+      },
+      {
+        "name": "gdbm",
+        "version": "1.26-r0",
+        "license": "GPL-3.0-or-later",
+        "source": "gdbm",
+        "aports": "1ea03990396db618edfcc8a9a0bc6b72662bac8f",
+        "sha256": "d8981e56b4c16722424ef642313bb710e42cc7181f204e14856a1f21887adf17",
+        "bytes": 33829
+      },
+      {
+        "name": "git",
+        "version": "2.52.1-r0",
+        "license": "GPL-2.0-only",
+        "source": "git",
+        "aports": "2f20de3527863b1b84f620fefe687921498e7240",
+        "sha256": "b7f80755f78ab9b52f62e5bd3c9d75986e13fced5917ce5348eb9ecb2cad2ab2",
+        "bytes": 3486388
+      },
+      {
+        "name": "libbz2",
+        "version": "1.0.8-r6",
+        "license": "bzip2-1.0.6",
+        "source": "bzip2",
+        "aports": "33283848034c9885d984c8e8697c645c57324938",
+        "sha256": "ccd478f4d5346a25911d4ee977690e2695e0ca3acf3e6b1a8c1300b2f4311e2f",
+        "bytes": 34257
+      },
+      {
+        "name": "libcrypto3",
+        "version": "3.5.10-r0",
+        "license": "Apache-2.0",
+        "source": "openssl",
+        "aports": "ca300c84a591f8d66fcc58f99b6d72beb42b04c7",
+        "sha256": "233e91c5384879545d29a74188591e6e8022936715703ca5bbb39035ef821650",
+        "bytes": 2288416
+      },
+      {
+        "name": "libcurl",
+        "version": "8.23.0-r0",
+        "license": "curl",
+        "source": "curl",
+        "aports": "856d76205ed1b7f875d32fd7b72eb93912f32acd",
+        "sha256": "a7cf7d0813d3a96f2cb65fbf873e8a8661866a843f2b7769b629024d9e5809bc",
+        "bytes": 365710
+      },
+      {
+        "name": "libexpat",
+        "version": "2.11.0-r0",
+        "license": "MIT",
+        "source": "expat",
+        "aports": "e6cf53fbaa7a1a570c9e87289c437a98d76b0f98",
+        "sha256": "9fedb90b0b9c206b0263fe3faa53860d02f2089d2edf5511406e281344d6780d",
+        "bytes": 65809
+      },
+      {
+        "name": "libffi",
+        "version": "3.8.3-r0",
+        "license": "MIT",
+        "source": "libffi",
+        "aports": "e2b2fbfbf7ce6fdcc21a18ae979e0a2317e8882d",
+        "sha256": "989abaa6f097726b6165949a7ee40828bb55d01bf4a701f72bcc7c0d2a356a53",
+        "bytes": 20722
+      },
+      {
+        "name": "libgcc",
+        "version": "15.2.0-r2",
+        "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+        "source": "gcc",
+        "aports": "7fa6e7fd3465c5ff89cc33a56d20bf4d59105aaf",
+        "sha256": "eaaafda78fde1c904e1741680ddea91649f051e29a343152c8a4327605704b0f",
+        "bytes": 66324
+      },
+      {
+        "name": "libidn2",
+        "version": "2.3.8-r0",
+        "license": "GPL-2.0-or-later OR LGPL-3.0-or-later",
+        "source": "libidn2",
+        "aports": "8240e09aa2fdd8f9979b2016be082273965aff0c",
+        "sha256": "71db3591a2cb251aae463b966f9731c9ecae3bff4dccea552e0033002b92fd75",
+        "bytes": 105435
+      },
+      {
+        "name": "libncursesw",
+        "version": "6.5_p20251123-r0",
+        "license": "X11",
+        "source": "ncurses",
+        "aports": "f7479f62dcb52ace52d99650c80de275010ec3ac",
+        "sha256": "7fe332c8af8b97579e89df56466f83f4abda5040a18e1842c07d684320bbef4b",
+        "bytes": 161252
+      },
+      {
+        "name": "libpanelw",
+        "version": "6.5_p20251123-r0",
+        "license": "X11",
+        "source": "ncurses",
+        "aports": "f7479f62dcb52ace52d99650c80de275010ec3ac",
+        "sha256": "d2d6c6eaf1ef0894ae777adb36e063c9fe1f08eba8d318163073557d901cdcd3",
+        "bytes": 5897
+      },
+      {
+        "name": "libpsl",
+        "version": "0.21.5-r3",
+        "license": "MIT",
+        "source": "libpsl",
+        "aports": "6bd45b53fb316dc01bda59f5feaf1e127eb64f22",
+        "sha256": "3078398181f0955da453826965a9e184494e4d9dfd22391e28d72f7561a0ca2b",
+        "bytes": 55303
+      },
+      {
+        "name": "libssl3",
+        "version": "3.5.10-r0",
+        "license": "Apache-2.0",
+        "source": "openssl",
+        "aports": "ca300c84a591f8d66fcc58f99b6d72beb42b04c7",
+        "sha256": "ff7acc47c314b825b88f64b9dcbb79fa59d679bca04a27bb311412adb9b0863b",
+        "bytes": 374381
+      },
+      {
+        "name": "libstdc++",
+        "version": "15.2.0-r2",
+        "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+        "source": "gcc",
+        "aports": "7fa6e7fd3465c5ff89cc33a56d20bf4d59105aaf",
+        "sha256": "10d72e25f6fcc0f3d9fdd801c9bdaed81d6e836aa2b65b63f25d2d97f860a7d1",
+        "bytes": 908978
+      },
+      {
+        "name": "libunistring",
+        "version": "1.4.1-r0",
+        "license": "GPL-2.0-or-later OR LGPL-3.0-or-later",
+        "source": "libunistring",
+        "aports": "cd5407e1341869af38d836fe83f9dbc98799f43a",
+        "sha256": "03f26b1c897ad74af51b475d5f6cebad50efe90e4d42a0c38ffcb37859077481",
+        "bytes": 746084
+      },
+      {
+        "name": "make",
+        "version": "4.4.1-r3",
+        "license": "GPL-3.0-or-later",
+        "source": "make",
+        "aports": "34436f6ee70c182003234bd5c8065ab9754ace80",
+        "sha256": "e15217cadc367b7fc52871e3cc82fe7193bc82f75087db0598aa2e5e941f734c",
+        "bytes": 117570
+      },
+      {
+        "name": "mpdecimal",
+        "version": "4.0.1-r0",
+        "license": "BSD-2-Clause",
+        "source": "mpdecimal",
+        "aports": "c0519b85456e9b838e3142e1d233aab0b433b476",
+        "sha256": "65f85194314576a50e0d3755ed42726c0ce37c846d2f22f558ea81a5ceb8278f",
+        "bytes": 81037
+      },
+      {
+        "name": "ncurses-terminfo-base",
+        "version": "6.5_p20251123-r0",
+        "license": "X11",
+        "source": "ncurses",
+        "aports": "f7479f62dcb52ace52d99650c80de275010ec3ac",
+        "sha256": "6952a6b39abaf7bbc498cb085f0f59bf23619b53b3f7328b08fe50c0198a2bd4",
+        "bytes": 21839
+      },
+      {
+        "name": "nghttp2-libs",
+        "version": "1.69.0-r0",
+        "license": "MIT",
+        "source": "nghttp2",
+        "aports": "40d265063c14143f5ef8a35c216b9e6392d120a7",
+        "sha256": "2e17aa1d7d4a37b2d029210d239b8b2e4ac40748d9a8c8912a6b607011034fd1",
+        "bytes": 63628
+      },
+      {
+        "name": "patch",
+        "version": "2.8-r0",
+        "license": "GPL-3.0-or-later",
+        "source": "patch",
+        "aports": "094514d20ffc2b3cd1b7eca3fc27744b87df57dd",
+        "sha256": "ed4ec83a16470de9087e295f53d3b2e1a666a684cc117ea017adb969ba044c4b",
+        "bytes": 70908
+      },
+      {
+        "name": "pcre2",
+        "version": "10.49-r0",
+        "license": "BSD-3-Clause",
+        "source": "pcre2",
+        "aports": "d3daff575f2cf4da02cba798b41436b60d843444",
+        "sha256": "a0af38fe98cb22c358aca1e1e504141c6673efef7635c539a914b83fb5c13b58",
+        "bytes": 320292
+      },
+      {
+        "name": "pkgconf",
+        "version": "2.5.1-r0",
+        "license": "ISC",
+        "source": "pkgconf",
+        "aports": "c6f80aa8e59c70d19e2d556c526f151656058536",
+        "sha256": "68a8cbd9901184caf0c4cf86c54ae199eae6110c313457ad34adb8ce1d929816",
+        "bytes": 56275
+      },
+      {
+        "name": "python3",
+        "version": "3.12.16-r0",
+        "license": "PSF-2.0",
+        "source": "python3",
+        "aports": "2ed0b6528f61b45078aecaed0140299ec38c97ef",
+        "sha256": "a4ea335bd189fca31e002e63cb2b9a11679b302934d4c326aa0433948fb65af9",
+        "bytes": 8080069
+      },
+      {
+        "name": "readline",
+        "version": "8.3.1-r0",
+        "license": "GPL-3.0-or-later",
+        "source": "readline",
+        "aports": "1d76ecdcac4abea004f7946038405cdb8b214522",
+        "sha256": "70d288a6c3d8daf19b10fb220120d2ebd6f154011c96ca5bc84923b658cb21f7",
+        "bytes": 129698
+      },
+      {
+        "name": "sqlite-libs",
+        "version": "3.53.4-r0",
+        "license": "blessing",
+        "source": "sqlite",
+        "aports": "b45fc81206707171f23602615ce5619166014323",
+        "sha256": "badbc86e4586a716f98a1da9087a694a276a002e3c9f73d4a8efd14f3a9881e2",
+        "bytes": 852534
+      },
+      {
+        "name": "xz-libs",
+        "version": "5.8.5-r0",
+        "license": "GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later",
+        "source": "xz",
+        "aports": "1137b8a4ee2b8779a338cffc8c2ce69460a1d547",
+        "sha256": "4a14c05e188a22dc9c0c38159109504db1d5bf25155b81741832b411d9d1cfde",
+        "bytes": 122001
+      },
+      {
+        "name": "zlib",
+        "version": "1.4-r0",
+        "license": "Zlib",
+        "source": "zlib",
+        "aports": "0436c6d655a04cbfd7987202a970f5aa7870a901",
+        "sha256": "c9bc3c75104ffba5785277b38eb83bf90ea83539e3bb26c617864fb78dcb4462",
+        "bytes": 55052
+      },
+      {
+        "name": "zstd-libs",
+        "version": "1.6.0-r1",
+        "license": "BSD-3-Clause OR GPL-2.0-or-later",
+        "source": "zstd",
+        "aports": "7977bff716a0f7cf852fc81277b36d6e6e8d47b3",
+        "sha256": "621c9247644e398fd3d32bba10fbf68c18f05b7941f1d055c4d48311fbfa9673",
+        "bytes": 333445
+      }
+    ],
+    "native": [
+      {
+        "name": "binutils",
+        "version": "2.45.1-r0",
+        "license": "GPL-2.0-or-later AND LGPL-2.1-or-later AND BSD-3-Clause",
+        "source": "binutils",
+        "aports": "accf42ac98479ed9df869377cb86c70da2011e72",
+        "sha256": "8fe163aa9736136f9d78de191cb336e20bed741871511c5e83da1429d6a7e53a",
+        "bytes": 3321755
+      },
+      {
+        "name": "gcc",
+        "version": "15.2.0-r2",
+        "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+        "source": "gcc",
+        "aports": "7fa6e7fd3465c5ff89cc33a56d20bf4d59105aaf",
+        "sha256": "a06f4242b1e12a2449c1525a0e750c1503774de9e79db34f554b31241783ce48",
+        "bytes": 54697112
+      },
+      {
+        "name": "gmp",
+        "version": "6.3.0-r4",
+        "license": "LGPL-3.0-or-later OR GPL-2.0-or-later",
+        "source": "gmp",
+        "aports": "8bfc27fafbf6c27761b150c571c3075a5a3db0de",
+        "sha256": "dc1b69ae15ad58a9f933b750fd4463defc32f7467f1ce9b57d80f893a6635377",
+        "bytes": 221013
+      },
+      {
+        "name": "isl26",
+        "version": "0.26-r1",
+        "license": "MIT",
+        "source": "isl26",
+        "aports": "84a227baf001b6e0208e3352b294e4d7a40e93de",
+        "sha256": "bc3cb35a9d09ebb6401163ff605a9159679a64d91128f3ab96392e73b27af919",
+        "bytes": 870481
+      },
+      {
+        "name": "jansson",
+        "version": "2.14.1-r0",
+        "license": "MIT",
+        "source": "jansson",
+        "aports": "9161ac3604718ebb3c85b5795f0a084d45362571",
+        "sha256": "3f2782a46b59b8ecfb8a15750026be0097b414c9e788074020a6c698e3b74b90",
+        "bytes": 49695
+      },
+      {
+        "name": "libatomic",
+        "version": "15.2.0-r2",
+        "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+        "source": "gcc",
+        "aports": "7fa6e7fd3465c5ff89cc33a56d20bf4d59105aaf",
+        "sha256": "1a44d408b77d92f1b3f002e1045399fad81c1d58409b895eeaba0bb5c3fe4402",
+        "bytes": 10366
+      },
+      {
+        "name": "libgomp",
+        "version": "15.2.0-r2",
+        "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+        "source": "gcc",
+        "aports": "7fa6e7fd3465c5ff89cc33a56d20bf4d59105aaf",
+        "sha256": "d2989f9476a67085442d916c1e55ebe213e269f3221225b3285585f3e47a33af",
+        "bytes": 146525
+      },
+      {
+        "name": "mpc1",
+        "version": "1.3.1-r1",
+        "license": "LGPL-3.0-or-later",
+        "source": "mpc1",
+        "aports": "84a227baf001b6e0208e3352b294e4d7a40e93de",
+        "sha256": "753858c93308a54fd2c578e67ce5f3947e4b7946052b1e66a892cd5ee7efd4a4",
+        "bytes": 53693
+      },
+      {
+        "name": "mpfr4",
+        "version": "4.2.2-r0",
+        "license": "LGPL-3.0-or-later",
+        "source": "mpfr4",
+        "aports": "011955c827a3e7545ea82225e1f20c6a06617c7a",
+        "sha256": "da8b196bad532b4a82ea62f0b1609fc4bbdadb8ac9fed7c7792a84be8084a04f",
+        "bytes": 294779
+      },
+      {
+        "name": "musl-dev",
+        "version": "1.2.5-r24",
+        "license": "MIT",
+        "source": "musl",
+        "aports": "fd05fc094264bce4fb76efc6c7f61ba4abfcb609",
+        "sha256": "8e3a2e5b78069ebd1307cb092972de2f95deb0b21b866a788d1ac7d6972db43e",
+        "bytes": 2529387
+      },
+      {
+        "name": "openssl-dev",
+        "version": "3.5.10-r0",
+        "license": "Apache-2.0",
+        "source": "openssl",
+        "aports": "ca300c84a591f8d66fcc58f99b6d72beb42b04c7",
+        "sha256": "cca45bccdb92c4c4d183ab18d2b4eb4413eaac4d22d41a9869c3b97cde53a493",
+        "bytes": 366026
+      },
+      {
+        "name": "openssl-libs-static",
+        "version": "3.5.10-r0",
+        "license": "Apache-2.0",
+        "source": "openssl",
+        "aports": "ca300c84a591f8d66fcc58f99b6d72beb42b04c7",
+        "sha256": "4c32e582d8f82c2ff63a9391bbe5a4110f9b904a2ea46bc67b4dd233c476d62b",
+        "bytes": 14018030
+      }
+    ]
+  },
+  "x86_64": {
+    "rust": {
+      "rustc": {
+        "url": "https://static.rust-lang.org/dist/2026-10-15/rustc-1.99.1-x86_64-unknown-linux-musl.tar.xz",
+        "sha256": "034e2cfea9551483c8cedbf89e52d045b89dcf860ab73aae618c89b1a87b0f18"
+      },
+      "cargo": {
+        "url": "https://static.rust-lang.org/dist/2026-10-15/cargo-1.99.1-x86_64-unknown-linux-musl.tar.xz",
+        "sha256": "f70f6f9b251a2d9cbb0f5792c612fde478e06cfa76abb639aceaada2c6453b1f"
+      },
+      "rust-std": {
+        "url": "https://static.rust-lang.org/dist/2026-10-15/rust-std-1.99.1-x86_64-unknown-linux-musl.tar.xz",
+        "sha256": "1dd241eaeb19ff3b5180461c77bdee93d6cafc669eda9de834e7c06b0ec3ca95"
+      }
+    },
+    "alpine": [
+      {
+        "name": "bash",
+        "version": "5.3.3-r1",
+        "license": "GPL-3.0-or-later",
+        "source": "bash",
+        "aports": "62f5c1ced949bdcec9759c442ff0f8e452d22ddb",
+        "sha256": "c52a2b6997567830d573160c2c0cad665473320f08862133aaf4c1e96864fc48",
+        "bytes": 480971
+      },
+      {
+        "name": "brotli-libs",
+        "version": "1.2.1-r0",
+        "license": "MIT",
+        "source": "brotli",
+        "aports": "613a63bfdea80e8e7ab904805c95e19beedbcde3",
+        "sha256": "cf3dc08928958bb42fe71c07a179ca33adb9e2c341daa29d88777061956d84f5",
+        "bytes": 429434
+      },
+      {
+        "name": "c-ares",
+        "version": "1.34.9-r0",
+        "license": "MIT",
+        "source": "c-ares",
+        "aports": "3ad686d491ca23a0182a59883595ca078960b958",
+        "sha256": "90a5da68630b32cddbd5e5fd68f0f244f065f812f97fded3252800dbe6c6c85c",
+        "bytes": 113079
+      },
+      {
+        "name": "diffutils",
+        "version": "3.12-r0",
+        "license": "GPL-3.0-or-later",
+        "source": "diffutils",
+        "aports": "9ec020208a8c26f5321dd82eb48a184ea9809ab4",
+        "sha256": "6a11d60bdc7e0c0d61893c9e85158104ddec12169b6a6714267de97b297557cd",
+        "bytes": 135363
+      },
+      {
+        "name": "gdbm",
+        "version": "1.26-r0",
+        "license": "GPL-3.0-or-later",
+        "source": "gdbm",
+        "aports": "1ea03990396db618edfcc8a9a0bc6b72662bac8f",
+        "sha256": "1a99c3ca2fbd96030a93325d50d04390e353f12584999276bdd3abcc6ab997da",
+        "bytes": 31906
+      },
+      {
+        "name": "git",
+        "version": "2.52.1-r0",
+        "license": "GPL-2.0-only",
+        "source": "git",
+        "aports": "2f20de3527863b1b84f620fefe687921498e7240",
+        "sha256": "5eb6c37240298b674c5ba5fa36ee7b05e196df9a29740bfb59c5d6bcc9128dbd",
+        "bytes": 3448022
+      },
+      {
+        "name": "libbz2",
+        "version": "1.0.8-r6",
+        "license": "bzip2-1.0.6",
+        "source": "bzip2",
+        "aports": "33283848034c9885d984c8e8697c645c57324938",
+        "sha256": "9995840a76ac97ec006259391b7a81b73b73c5cf2f462bf12bb2250afbf665b9",
+        "bytes": 35471
+      },
+      {
+        "name": "libcrypto3",
+        "version": "3.5.10-r0",
+        "license": "Apache-2.0",
+        "source": "openssl",
+        "aports": "ca300c84a591f8d66fcc58f99b6d72beb42b04c7",
+        "sha256": "e36330f81a5177dcb9d77d14ea8a19563269a45d5bf7e8f8b6f4d54d4a51f86f",
+        "bytes": 1981270
+      },
+      {
+        "name": "libcurl",
+        "version": "8.23.0-r0",
+        "license": "curl",
+        "source": "curl",
+        "aports": "856d76205ed1b7f875d32fd7b72eb93912f32acd",
+        "sha256": "d35e08ce3bafbcaf1a68512ac31483bd93e795ad5e8d8bfd76ada3106d81b569",
+        "bytes": 364575
+      },
+      {
+        "name": "libexpat",
+        "version": "2.11.0-r0",
+        "license": "MIT",
+        "source": "expat",
+        "aports": "e6cf53fbaa7a1a570c9e87289c437a98d76b0f98",
+        "sha256": "53dd39ba2dff70c2252ea81ee727289341ea28735e8e2d4f3664f9e5e5c21763",
+        "bytes": 65229
+      },
+      {
+        "name": "libffi",
+        "version": "3.8.3-r0",
+        "license": "MIT",
+        "source": "libffi",
+        "aports": "e2b2fbfbf7ce6fdcc21a18ae979e0a2317e8882d",
+        "sha256": "c988223d8d3c998f9e2e802f589dc4ee88f1f3288c4681780bfd4ae9175fe1c1",
+        "bytes": 22836
+      },
+      {
+        "name": "libgcc",
+        "version": "15.2.0-r2",
+        "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+        "source": "gcc",
+        "aports": "7fa6e7fd3465c5ff89cc33a56d20bf4d59105aaf",
+        "sha256": "4279d14cbf43311312d3a7d43619f4c15ede2e46d5608ba421ed157ded57c700",
+        "bytes": 80358
+      },
+      {
+        "name": "libidn2",
+        "version": "2.3.8-r0",
+        "license": "GPL-2.0-or-later OR LGPL-3.0-or-later",
+        "source": "libidn2",
+        "aports": "8240e09aa2fdd8f9979b2016be082273965aff0c",
+        "sha256": "526275e11e449b99e5264e0ba32625fa12a78c426de61378f8b5cc0af5fc7014",
+        "bytes": 104625
+      },
+      {
+        "name": "libncursesw",
+        "version": "6.5_p20251123-r0",
+        "license": "X11",
+        "source": "ncurses",
+        "aports": "f7479f62dcb52ace52d99650c80de275010ec3ac",
+        "sha256": "233f20a6d64d87afbc4b03ad3e7508f5d56af747508c395ba7a6c5f1033b15f0",
+        "bytes": 158748
+      },
+      {
+        "name": "libpanelw",
+        "version": "6.5_p20251123-r0",
+        "license": "X11",
+        "source": "ncurses",
+        "aports": "f7479f62dcb52ace52d99650c80de275010ec3ac",
+        "sha256": "43b7346857c51ef2426fc4953177d4fa0ef4703d412215744fcd4bc96e6facfd",
+        "bytes": 5556
+      },
+      {
+        "name": "libpsl",
+        "version": "0.21.5-r3",
+        "license": "MIT",
+        "source": "libpsl",
+        "aports": "6bd45b53fb316dc01bda59f5feaf1e127eb64f22",
+        "sha256": "86ada309d460ea8768b340cbf83c7234a1564f8fea9c370fb19f028a2a165891",
+        "bytes": 54695
+      },
+      {
+        "name": "libssl3",
+        "version": "3.5.10-r0",
+        "license": "Apache-2.0",
+        "source": "openssl",
+        "aports": "ca300c84a591f8d66fcc58f99b6d72beb42b04c7",
+        "sha256": "789b9a61675f4c0318818a892b3d5764837d3e9d72683cd86b92d392385c4fa3",
+        "bytes": 383417
+      },
+      {
+        "name": "libstdc++",
+        "version": "15.2.0-r2",
+        "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+        "source": "gcc",
+        "aports": "7fa6e7fd3465c5ff89cc33a56d20bf4d59105aaf",
+        "sha256": "d4be2967a06d78b499f5e136323f4ebe51ad367b381933b3369539499c4f5752",
+        "bytes": 961296
+      },
+      {
+        "name": "libunistring",
+        "version": "1.4.1-r0",
+        "license": "GPL-2.0-or-later OR LGPL-3.0-or-later",
+        "source": "libunistring",
+        "aports": "cd5407e1341869af38d836fe83f9dbc98799f43a",
+        "sha256": "eca5eb66c8ac64cca7160fb766b15e885f75d18c15d0919d0adee987a53b9473",
+        "bytes": 743482
+      },
+      {
+        "name": "make",
+        "version": "4.4.1-r3",
+        "license": "GPL-3.0-or-later",
+        "source": "make",
+        "aports": "34436f6ee70c182003234bd5c8065ab9754ace80",
+        "sha256": "db47019dc9ebbfec1c0224efb8c30b3e26f22728b6f433b492af57da622787d5",
+        "bytes": 116298
+      },
+      {
+        "name": "mpdecimal",
+        "version": "4.0.1-r0",
+        "license": "BSD-2-Clause",
+        "source": "mpdecimal",
+        "aports": "c0519b85456e9b838e3142e1d233aab0b433b476",
+        "sha256": "51554fc6064cc7e595c9f331e6ea4ca87b62aad0d08b9bb9b441655a994a92e1",
+        "bytes": 78811
+      },
+      {
+        "name": "ncurses-terminfo-base",
+        "version": "6.5_p20251123-r0",
+        "license": "X11",
+        "source": "ncurses",
+        "aports": "f7479f62dcb52ace52d99650c80de275010ec3ac",
+        "sha256": "9392f4d87fd9446c7c35dd1a29abe8e3566174e03bd75c848028e46829403f1f",
+        "bytes": 21855
+      },
+      {
+        "name": "nghttp2-libs",
+        "version": "1.69.0-r0",
+        "license": "MIT",
+        "source": "nghttp2",
+        "aports": "40d265063c14143f5ef8a35c216b9e6392d120a7",
+        "sha256": "e52a5325b8720449ed4f123a33202794361b6b164c127abdb4b3c057467e7a41",
+        "bytes": 63226
+      },
+      {
+        "name": "patch",
+        "version": "2.8-r0",
+        "license": "GPL-3.0-or-later",
+        "source": "patch",
+        "aports": "094514d20ffc2b3cd1b7eca3fc27744b87df57dd",
+        "sha256": "e7104a7dd5c4a8a0e4a1df2ff8ff0fd9a1587d8de791dffc18d8dae1c0e7ec3f",
+        "bytes": 69769
+      },
+      {
+        "name": "pcre2",
+        "version": "10.49-r0",
+        "license": "BSD-3-Clause",
+        "source": "pcre2",
+        "aports": "d3daff575f2cf4da02cba798b41436b60d843444",
+        "sha256": "d8057917531ed5eead1d4ccc8dd3ef630e4d90c0587e9b9feafe56c4f954265f",
+        "bytes": 323103
+      },
+      {
+        "name": "pkgconf",
+        "version": "2.5.1-r0",
+        "license": "ISC",
+        "source": "pkgconf",
+        "aports": "c6f80aa8e59c70d19e2d556c526f151656058536",
+        "sha256": "01244a680c1db46539f7e6160ba56476a18f53aefb86cc18354c8d283b6dda71",
+        "bytes": 53899
+      },
+      {
+        "name": "python3",
+        "version": "3.12.16-r0",
+        "license": "PSF-2.0",
+        "source": "python3",
+        "aports": "2ed0b6528f61b45078aecaed0140299ec38c97ef",
+        "sha256": "0f107d0a2179138115b2c41537f381f642c1181d1f004d9e90898adcfb475d57",
+        "bytes": 8111683
+      },
+      {
+        "name": "readline",
+        "version": "8.3.1-r0",
+        "license": "GPL-3.0-or-later",
+        "source": "readline",
+        "aports": "1d76ecdcac4abea004f7946038405cdb8b214522",
+        "sha256": "6d29b98eafff4aebaed4e61fca8329fbf7b26489a29fefc1d4462610d687303b",
+        "bytes": 127218
+      },
+      {
+        "name": "sqlite-libs",
+        "version": "3.53.4-r0",
+        "license": "blessing",
+        "source": "sqlite",
+        "aports": "b45fc81206707171f23602615ce5619166014323",
+        "sha256": "414be12c879052f4614a42a10fc12af67a88ba49e8e1e33f78cd9ddbbdb13fee",
+        "bytes": 877766
+      },
+      {
+        "name": "xz-libs",
+        "version": "5.8.5-r0",
+        "license": "GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later",
+        "source": "xz",
+        "aports": "1137b8a4ee2b8779a338cffc8c2ce69460a1d547",
+        "sha256": "c3787b5f5704a95f5915731013eaf295683b3d0673d15e6252f6c1470d17431a",
+        "bytes": 120381
+      },
+      {
+        "name": "zlib",
+        "version": "1.4-r0",
+        "license": "Zlib",
+        "source": "zlib",
+        "aports": "0436c6d655a04cbfd7987202a970f5aa7870a901",
+        "sha256": "22ff5ae6b704ac1786d6565dcb3f5dde489e44a5038297a565382b76f656ee08",
+        "bytes": 56762
+      },
+      {
+        "name": "zstd-libs",
+        "version": "1.6.0-r1",
+        "license": "BSD-3-Clause OR GPL-2.0-or-later",
+        "source": "zstd",
+        "aports": "7977bff716a0f7cf852fc81277b36d6e6e8d47b3",
+        "sha256": "6b4ba996d4d41a361bd7d1fd2cd0fedd2436d3cec5fc944d7b489ad7f5621960",
+        "bytes": 346649
+      }
+    ],
+    "native": [
+      {
+        "name": "binutils",
+        "version": "2.45.1-r0",
+        "license": "GPL-2.0-or-later AND LGPL-2.1-or-later AND BSD-3-Clause",
+        "source": "binutils",
+        "aports": "accf42ac98479ed9df869377cb86c70da2011e72",
+        "sha256": "aa14316996719d126cd1c3edee159a7f477c788ed0c1e6228ddb4df9cdc391dc",
+        "bytes": 3229588
+      },
+      {
+        "name": "gcc",
+        "version": "15.2.0-r2",
+        "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+        "source": "gcc",
+        "aports": "7fa6e7fd3465c5ff89cc33a56d20bf4d59105aaf",
+        "sha256": "039886b6ad6e36a040a18db0ffa898f8ad1d0fc69eadd49d3c77270eafdc5e7e",
+        "bytes": 62741450
+      },
+      {
+        "name": "gmp",
+        "version": "6.3.0-r4",
+        "license": "LGPL-3.0-or-later OR GPL-2.0-or-later",
+        "source": "gmp",
+        "aports": "8bfc27fafbf6c27761b150c571c3075a5a3db0de",
+        "sha256": "5aa4a73a11126f2bc757ef1fee1eddb70105bd38f2659ae93aae1fafa02a0359",
+        "bytes": 220080
+      },
+      {
+        "name": "isl26",
+        "version": "0.26-r1",
+        "license": "MIT",
+        "source": "isl26",
+        "aports": "84a227baf001b6e0208e3352b294e4d7a40e93de",
+        "sha256": "ad583e51f55f16d83db85f0a8279ddfd15b3909f7158afff25d93c72b018a2a1",
+        "bytes": 915994
+      },
+      {
+        "name": "jansson",
+        "version": "2.14.1-r0",
+        "license": "MIT",
+        "source": "jansson",
+        "aports": "9161ac3604718ebb3c85b5795f0a084d45362571",
+        "sha256": "6dc100ea8b420ed1adabe13553325620afd9fbcae9b62de5b63c9bae0b7c2e91",
+        "bytes": 48775
+      },
+      {
+        "name": "libatomic",
+        "version": "15.2.0-r2",
+        "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+        "source": "gcc",
+        "aports": "7fa6e7fd3465c5ff89cc33a56d20bf4d59105aaf",
+        "sha256": "81fe3f7d9935ba883bc84f4622b2738a4e9a646d0ae7c1f944fd4b799bc768f2",
+        "bytes": 10240
+      },
+      {
+        "name": "libgomp",
+        "version": "15.2.0-r2",
+        "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+        "source": "gcc",
+        "aports": "7fa6e7fd3465c5ff89cc33a56d20bf4d59105aaf",
+        "sha256": "7eda0581da0d10365e9ebd62f9b4e3a973cd2b791d6a174d2f7a1150c2753d64",
+        "bytes": 153736
+      },
+      {
+        "name": "mpc1",
+        "version": "1.3.1-r1",
+        "license": "LGPL-3.0-or-later",
+        "source": "mpc1",
+        "aports": "84a227baf001b6e0208e3352b294e4d7a40e93de",
+        "sha256": "114dcb18a4e5c7739fdab19414e156295c2783d56cdd226bcee4b5afc6a88c76",
+        "bytes": 48552
+      },
+      {
+        "name": "mpfr4",
+        "version": "4.2.2-r0",
+        "license": "LGPL-3.0-or-later",
+        "source": "mpfr4",
+        "aports": "011955c827a3e7545ea82225e1f20c6a06617c7a",
+        "sha256": "4361c9084ae95e3987cee87fed35bbaca10c75907eb1900365707196d250bdc8",
+        "bytes": 313349
+      },
+      {
+        "name": "musl-dev",
+        "version": "1.2.5-r24",
+        "license": "MIT",
+        "source": "musl",
+        "aports": "fd05fc094264bce4fb76efc6c7f61ba4abfcb609",
+        "sha256": "9a45a27051991319c020abd2e4f300f01b85febd745634d9e71cdbf133363448",
+        "bytes": 3418558
+      },
+      {
+        "name": "openssl-dev",
+        "version": "3.5.10-r0",
+        "license": "Apache-2.0",
+        "source": "openssl",
+        "aports": "ca300c84a591f8d66fcc58f99b6d72beb42b04c7",
+        "sha256": "ad2e54646ab989797d787f2fc768fc41d1dddb6c54127b55be0085fae5d4971d",
+        "bytes": 366037
+      },
+      {
+        "name": "openssl-libs-static",
+        "version": "3.5.10-r0",
+        "license": "Apache-2.0",
+        "source": "openssl",
+        "aports": "ca300c84a591f8d66fcc58f99b6d72beb42b04c7",
+        "sha256": "0058d3593c1ac1dbe3461f401ec21db5be3d4090e7357c852f4f56153bbdfafc",
+        "bytes": 14286693
+      }
+    ]
+  }
+}

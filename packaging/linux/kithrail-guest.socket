@@ -1,0 +1,10 @@
+[Unit]
+Description=Kithrail guest launcher socket
+[Socket]
+ListenStream=/run/kithrail-guest.sock
+Accept=yes
+SocketGroup=kithrail
+SocketMode=0660
+MaxConnections=8
+[Install]
+WantedBy=sockets.target

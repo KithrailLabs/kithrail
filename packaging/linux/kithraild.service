@@ -1,0 +1,15 @@
+[Unit]
+Description=Kithrail personal node
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/opt/kithrail/bin/kithraild serve
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+LimitCORE=0
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,12 @@
+{
+  "name": "kithrail-cursor-adapter",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test tests/turn.mjs && node dist/main.js --probe"
+  },
+  "dependencies": {"@cursor/sdk":"1.6.0"},
+  "devDependencies": {"typescript":"7.0.2","@types/node":"26.6.12"}
+}

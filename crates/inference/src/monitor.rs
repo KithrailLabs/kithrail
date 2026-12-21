@@ -1,0 +1,679 @@
+//! Collect conservative scheduling signals. Unknown power or inactivity cannot
+//! authorize background inference, including on a laptop with no active GUI.
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    process::Command,
+    time::{Duration, Instant},
+};
+use sysinfo::{Components, Gpus, System};
+
+#[cfg(any(test, target_os = "linux"))]
+mod linux;
+
+/// Numeric readings only. Cgroup paths may contain account or service names.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LinuxMemory {
+    pub host_total_mib: u64,
+    pub host_free_mib: u64,
+    pub limit_mib: Option<u64>,
+    pub remaining_mib: Option<u64>,
+    /// Hundredths of one percent over the last ten seconds.
+    pub some_bp: Option<u16>,
+    pub full_bp: Option<u16>,
+    pub unavailable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Health {
+    pub os: String,
+    pub arch: String,
+    pub cores: u16,
+    pub cpu_pct: u8,
+    pub total_mib: u64,
+    pub free_mib: u64,
+    #[serde(default)]
+    pub memory_pressure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_memory: Option<LinuxMemory>,
+    #[serde(default)]
+    pub memory_retry_secs: u16,
+    #[serde(skip)]
+    pub last_memory_warning: Option<(Instant, u16)>,
+    pub idle_secs: Option<u64>,
+    pub on_ac: Option<bool>,
+    pub hot: bool,
+    pub temperature: Option<i16>,
+    pub gpu: Vec<String>,
+    pub gpu_pct: Option<u8>,
+    #[serde(skip)]
+    pub cpu_pressure: Option<Instant>,
+    #[serde(skip)]
+    pub gpu_pressure: Option<Instant>,
+}
+impl Health {
+    /// Stop on the first threshold crossing. Resume only after a continuous
+    /// quiet interval so short dips cannot repeatedly reload a large model.
+    /// Use monotonic samples, never another device's wall clock.
+    pub fn track_pressure(&mut self, previous: &Self, rules: &Contribution, at: Instant) {
+        // A model load can consume enough memory to trigger the warning
+        // itself. Do not interpret its immediate unload as a safe retry.
+        // Increase the delay only when the prior cooldown actually elapsed.
+        self.memory_retry_secs = 0;
+        self.last_memory_warning = None;
+        if rules.enabled {
+            let recent = previous
+                .last_memory_warning
+                .filter(|(when, _)| at.saturating_duration_since(*when) < Duration::from_secs(600));
+            self.last_memory_warning = if self.total_mib == 0 && self.free_mib == 0 {
+                // A missing sensor sample is neither a recovery nor a
+                // fresh warning. Preserve the previous backoff. Time
+                // without readings does not complete a quiet interval.
+                recent.map(|(when, delay)| {
+                    if previous.memory_retry_secs > 0 {
+                        (at, delay)
+                    } else {
+                        (when, delay)
+                    }
+                })
+            } else if self.memory_pressure || self.free_mib < u64::from(rules.min_free_mib) {
+                let delay = recent.map_or(15, |(when, seconds)| {
+                    if at.saturating_duration_since(when).as_secs() >= u64::from(seconds) {
+                        seconds.saturating_mul(2).min(300)
+                    } else {
+                        seconds
+                    }
+                });
+                Some((at, delay))
+            } else {
+                recent
+            };
+            if let Some((when, seconds)) = self.last_memory_warning {
+                self.memory_retry_secs = u64::from(seconds)
+                    .saturating_sub(at.saturating_duration_since(when).as_secs())
+                    as u16;
+            }
+        }
+        let last = |old: Option<Instant>, load: Option<u8>, limit: u8| {
+            if !rules.enabled || limit >= 100 {
+                return None;
+            }
+            if load.is_some_and(|n| n >= limit) {
+                return Some(at);
+            }
+            old.filter(|t| at.saturating_duration_since(*t) < Duration::from_secs(15))
+        };
+        self.cpu_pressure = last(
+            previous.cpu_pressure,
+            Some(self.cpu_pct),
+            rules.max_cpu_percent,
+        );
+        self.gpu_pressure = last(previous.gpu_pressure, self.gpu_pct, rules.max_gpu_percent);
+    }
+}
+
+/// Node-wide ceilings across projects and billing accounts. A slot belongs
+/// to one active agent for its whole job, including tool and VM work.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderSlots {
+    pub codex: u8,
+    pub claude: u8,
+    pub cursor: u8,
+    pub local: u8,
+}
+impl Default for ProviderSlots {
+    fn default() -> Self {
+        Self {
+            codex: 1,
+            claude: 1,
+            cursor: 1,
+            local: 1,
+        }
+    }
+}
+impl ProviderSlots {
+    pub fn limit(&self, provider: &str) -> u8 {
+        match provider {
+            "codex" => self.codex,
+            "claude" => self.claude,
+            "cursor" => self.cursor,
+            "local" => self.local,
+            _ => 0,
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(
+            [self.codex, self.claude, self.cursor, self.local]
+                .iter()
+                .all(|limit| (1..=16).contains(limit)),
+            "each provider must allow between 1 and 16 active agents"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Contribution {
+    pub enabled: bool,
+    pub idle_seconds: u32,
+    pub allow_battery: bool,
+    pub headless: bool,
+    pub max_cpu_percent: u8,
+    pub max_gpu_percent: u8,
+    pub max_celsius: u8,
+    pub min_free_mib: u32,
+    pub slots: u8,
+    pub provider_slots: ProviderSlots,
+    pub utc_hours: Vec<u8>,
+}
+impl Default for Contribution {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_seconds: 600,
+            allow_battery: false,
+            headless: false,
+            max_cpu_percent: 85,
+            max_gpu_percent: 85,
+            max_celsius: 85,
+            min_free_mib: 1024,
+            slots: 1,
+            provider_slots: ProviderSlots::default(),
+            utc_hours: (0..24).collect(),
+        }
+    }
+}
+impl Contribution {
+    pub fn check(&self) -> Result<()> {
+        self.provider_slots.check()?;
+        ensure!(
+            (1..=16).contains(&self.slots)
+                && self.max_cpu_percent <= 100
+                && self.max_gpu_percent <= 100
+                && self.max_celsius <= 100
+                && self.utc_hours.iter().all(|h| *h < 24),
+            "invalid node contribution limit"
+        );
+        if self.headless {
+            ensure!(
+                cfg!(target_os = "linux"),
+                "headless override requires Linux"
+            );
+        }
+        Ok(())
+    }
+    fn waiting_for_idle(&self, h: &Health) -> bool {
+        !self.headless
+            && self.idle_seconds > 0
+            && h.idle_secs.is_none_or(|n| n < self.idle_seconds as u64)
+    }
+    /// An automatically scheduled VM still uses the host's CPU and memory
+    /// when no model is attached or the provider runs on another computer.
+    /// Its idle gate is independent of local accelerator utilization.
+    pub fn automatic_guest_blocked(
+        &self,
+        h: &Health,
+        at: u64,
+        local: bool,
+    ) -> Option<&'static str> {
+        self.blocked(h, at, local)
+            .or_else(|| self.waiting_for_idle(h).then_some("Waiting for inactivity"))
+    }
+    pub fn blocked(&self, h: &Health, at: u64, local: bool) -> Option<&'static str> {
+        if !self.enabled {
+            return Some("Contributions paused");
+        }
+        if h.total_mib == 0 && h.free_mib == 0 {
+            return Some("Waiting for a fresh system reading");
+        }
+        if !self.utc_hours.contains(&((at / 3600 % 24) as u8)) {
+            return Some("Outside contribution hours");
+        }
+        if !self.allow_battery && h.on_ac != Some(true) {
+            return Some("AC power required");
+        }
+        if h.hot || h.temperature.is_some_and(|t| t >= self.max_celsius as i16) {
+            return Some("Thermal pressure");
+        }
+        if h.memory_pressure || h.free_mib < u64::from(self.min_free_mib) {
+            return Some("Memory pressure");
+        }
+        if h.memory_retry_secs != 0 {
+            return Some("Waiting for memory to settle");
+        }
+        if local && self.waiting_for_idle(h) {
+            return Some("Waiting for inactivity");
+        }
+        if h.cpu_pct >= self.max_cpu_percent && self.max_cpu_percent < 100 {
+            return Some("CPU limit");
+        }
+        if local
+            && self.max_gpu_percent < 100
+            && h.gpu_pct.is_some_and(|p| p >= self.max_gpu_percent)
+        {
+            return Some("GPU limit");
+        }
+        if self.max_cpu_percent < 100 && h.cpu_pressure.is_some() {
+            return Some("Waiting for CPU load to settle");
+        }
+        if local && self.max_gpu_percent < 100 && h.gpu_pressure.is_some() {
+            return Some("Waiting for GPU load to settle");
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn inactivity() -> Option<u64> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event: u32) -> f64;
+    }
+    // Combined session, any event type. No event contents are captured.
+    let secs = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) };
+    (secs.is_finite() && (0.0..315360000.).contains(&secs)).then_some(secs as u64)
+}
+#[cfg(target_os = "macos")]
+fn power() -> Option<bool> {
+    let out = Command::new("/usr/bin/pmset")
+        .env_clear()
+        .args(["-g", "batt"])
+        .output()
+        .ok()?;
+    let status = std::str::from_utf8(&out.stdout).ok()?.lines().next()?;
+    if status.contains("AC Power") {
+        Some(true)
+    } else if status.contains("Battery Power") {
+        Some(false)
+    } else {
+        None
+    }
+}
+#[cfg(target_os = "macos")]
+fn hot() -> bool {
+    use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
+    NSProcessInfo::processInfo().thermalState().0 >= NSProcessInfoThermalState::Serious.0
+}
+#[cfg(target_os = "linux")]
+pub fn inactivity() -> Option<u64> {
+    let session = std::env::var("XDG_SESSION_ID").ok()?;
+    if !kithrail_core::valid_name(&session) || session.starts_with('-') {
+        return None;
+    }
+    let output = Command::new("/usr/bin/loginctl")
+        .env_clear()
+        .args([
+            "show-session",
+            &session,
+            "-p",
+            "IdleHint",
+            "-p",
+            "IdleSinceHintMonotonic",
+        ])
+        .output()
+        .ok()?;
+    let raw = std::str::from_utf8(&output.stdout).ok()?;
+    if !raw.lines().any(|s| s == "IdleHint=yes") {
+        return Some(0);
+    }
+    let since = raw
+        .lines()
+        .find_map(|s| s.strip_prefix("IdleSinceHintMonotonic="))?
+        .parse::<u64>()
+        .ok()?;
+    if since == 0 {
+        return None;
+    }
+    let mut ts = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+    // SAFETY: clock_gettime writes a timespec on success.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    Some((unsafe { ts.assume_init() }.tv_sec as u64).saturating_sub(since / 1_000_000))
+}
+#[cfg(target_os = "linux")]
+fn power() -> Option<bool> {
+    let mut battery = false;
+    let mut mains = false;
+    for entry in std::fs::read_dir("/sys/class/power_supply").ok()?.flatten() {
+        let p = entry.path();
+        match std::fs::read_to_string(p.join("type")).ok()?.trim() {
+            "Battery" => battery = true,
+            "Mains" | "USB" | "USB_C" | "USB_PD" => {
+                mains = true;
+                if std::fs::read_to_string(p.join("online")).ok()?.trim() == "1" {
+                    return Some(true);
+                }
+            }
+            _ => {}
+        }
+    }
+    if battery || mains {
+        Some(false)
+    } else {
+        Some(true)
+    }
+}
+#[cfg(target_os = "linux")]
+fn hot() -> bool {
+    false
+}
+
+// XNU exports a dispatch pressure bit, with 1 meaning normal. Treat
+// warning, urgent and critical as reasons to stop dispatch. A missing
+// sensor never enables an explicitly mapped model.
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_pressure() -> Option<bool> {
+    let mut level = 0u32;
+    let mut len = std::mem::size_of_val(&level);
+    // SAFETY: this is a read-only sysctl. The output is one u32 and the
+    // kernel receives its exact capacity in bytes.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            std::ptr::addr_of_mut!(level).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && len == std::mem::size_of_val(&level) && level != 0).then_some(level != 1)
+}
+
+pub struct Monitor {
+    system: System,
+    components: Option<Components>,
+    gpus: Option<Gpus>,
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_model_fits(required_mib: u32) -> Result<bool> {
+    let mut host = System::new()?;
+    host.refresh_memory();
+    let mut memory = Health {
+        total_mib: host.total_memory() / 1048576,
+        free_mib: host.available_memory() / 1048576,
+        ..Default::default()
+    };
+    linux::constrain(&mut memory);
+    Ok(!memory.memory_pressure && memory.free_mib >= u64::from(required_mib))
+}
+
+impl Monitor {
+    pub fn new() -> Result<Self> {
+        let mut system = System::new()?;
+        system.refresh_cpu_all();
+        Ok(Self {
+            system,
+            components: Components::new_with_refreshed_list().ok(),
+            gpus: Gpus::new_with_refreshed_list().ok(),
+        })
+    }
+    pub fn sample(&mut self) -> Health {
+        self.system.refresh_memory();
+        self.system.refresh_cpu_all();
+        let mut h = Health {
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            cores: self.system.cpus().len().min(u16::MAX as usize) as u16,
+            cpu_pct: self.system.global_cpu_usage() as u8,
+            total_mib: self.system.total_memory() / 1048576,
+            free_mib: self.system.available_memory() / 1048576,
+            on_ac: power(),
+            hot: hot(),
+            idle_secs: inactivity(),
+            ..Default::default()
+        };
+        #[cfg(target_os = "macos")]
+        {
+            h.memory_pressure = mac_pressure().unwrap_or(false);
+        }
+        #[cfg(target_os = "linux")]
+        linux::constrain(&mut h);
+        if let Some(cs) = &mut self.components {
+            cs.refresh(false);
+            h.temperature = cs
+                .iter()
+                .filter_map(|c| c.temperature())
+                .filter(|t| t.is_finite() && *t > 0.)
+                .map(|t| t as i16)
+                .max();
+        }
+        if let Some(gs) = &mut self.gpus {
+            gs.refresh(false);
+            for g in &*gs {
+                h.gpu
+                    .push(g.model().or_else(|| g.vendor()).unwrap_or("GPU").into());
+                h.gpu_pct = h.gpu_pct.max(g.usage().map(|x| x as u8));
+            }
+        }
+        h
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn provider_ceilings_default_independently_and_reject_invalid_limits() -> Result<()> {
+        let previous: Contribution = serde_json::from_str(r#"{"slots":8}"#)?;
+        assert_eq!(previous.provider_slots, ProviderSlots::default());
+        let mut edited: Contribution =
+            serde_json::from_str(r#"{"slots":3,"provider_slots":{"codex":2,"local":16}}"#)?;
+        edited.check()?;
+        assert_eq!(edited.provider_slots.limit("codex"), 2);
+        assert_eq!(edited.provider_slots.limit("local"), 16);
+        assert_eq!(edited.provider_slots.limit("claude"), 1);
+        assert_eq!(edited.provider_slots.limit("cursor"), 1);
+        assert_eq!(edited.provider_slots.limit("other"), 0);
+        assert_eq!(
+            serde_json::from_value::<Contribution>(serde_json::to_value(&edited)?)?,
+            edited
+        );
+        assert!(serde_json::from_str::<Contribution>(r#"{"provider_slots":{"other":1}}"#).is_err());
+        for bad in [0, 17, 255] {
+            edited.provider_slots.cursor = bad;
+            assert!(edited.check().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn brief_recoveries_do_not_reload_workers() {
+        let c = Contribution {
+            enabled: true,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut prior = Health::default();
+        let mut sample = |n, cpu, gpu| {
+            let mut h = Health {
+                on_ac: Some(true),
+                free_mib: 4096,
+                idle_secs: Some(600),
+                cpu_pct: cpu,
+                gpu_pct: Some(gpu),
+                ..Default::default()
+            };
+            h.track_pressure(&prior, &c, start + Duration::from_secs(n));
+            prior = h.clone();
+            h
+        };
+        assert!(c.blocked(&sample(0, 10, 10), 0, true).is_none());
+        assert_eq!(c.blocked(&sample(1, 85, 10), 0, true), Some("CPU limit"));
+        assert_eq!(
+            c.blocked(&sample(4, 30, 10), 0, true),
+            Some("Waiting for CPU load to settle")
+        );
+        assert_eq!(c.blocked(&sample(9, 90, 10), 0, true), Some("CPU limit"));
+        assert!(c.blocked(&sample(23, 30, 10), 0, true).is_some());
+        assert!(c.blocked(&sample(24, 30, 10), 0, true).is_none());
+        assert_eq!(c.blocked(&sample(25, 30, 90), 0, true), Some("GPU limit"));
+        let recovering = sample(26, 30, 25);
+        assert_eq!(
+            c.blocked(&recovering, 0, true),
+            Some("Waiting for GPU load to settle")
+        );
+        assert!(c.blocked(&recovering, 0, false).is_none());
+        assert!(c.blocked(&sample(40, 30, 25), 0, true).is_none());
+    }
+    #[test]
+    fn memory_warning_waits_for_recovery_then_reduces_reload_frequency() {
+        let c = Contribution {
+            enabled: true,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut prior = Health::default();
+        let mut sample = |secs, memory_pressure, free_mib| {
+            let mut h = Health {
+                memory_pressure,
+                free_mib,
+                on_ac: Some(true),
+                idle_secs: Some(601),
+                ..Default::default()
+            };
+            h.track_pressure(&prior, &c, start + Duration::from_secs(secs));
+            prior = h.clone();
+            h
+        };
+        assert_eq!(sample(0, false, 4096).memory_retry_secs, 0);
+        assert_eq!(sample(1, true, 4096).memory_retry_secs, 15);
+        assert_eq!(sample(8, true, 4096).memory_retry_secs, 15);
+        let clearing = sample(22, false, 4096);
+        assert_eq!(clearing.memory_retry_secs, 1);
+        for local in [false, true] {
+            assert_eq!(
+                c.blocked(&clearing, 0, local),
+                Some("Waiting for memory to settle")
+            );
+        }
+        assert!(c.blocked(&sample(23, false, 4096), 0, true).is_none());
+        assert_eq!(sample(25, false, 900).memory_retry_secs, 30);
+        let mut now = 56;
+        for delay in [60, 120, 240, 300, 300] {
+            assert_eq!(sample(now, true, 4096).memory_retry_secs, delay);
+            now += u64::from(delay) + 1;
+        }
+        assert!(c.blocked(&sample(now, false, 4096), 0, false).is_none());
+        assert_eq!(sample(now + 601, true, 4096).memory_retry_secs, 15);
+    }
+    #[test]
+    fn missed_sensor_samples_cannot_clear_memory_backoff() {
+        let rules = Contribution {
+            enabled: true,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut previous = Health::default();
+        let mut sample = |secs, reading: Option<bool>| {
+            let mut h = reading.map_or_else(Health::default, |memory_pressure| Health {
+                memory_pressure,
+                free_mib: 8192,
+                ..Default::default()
+            });
+            h.track_pressure(&previous, &rules, start + Duration::from_secs(secs));
+            previous = h.clone();
+            h
+        };
+        assert_eq!(sample(0, None).memory_retry_secs, 0);
+        assert_eq!(sample(1, Some(true)).memory_retry_secs, 15);
+        assert_eq!(sample(15, Some(false)).memory_retry_secs, 1);
+        let missing = sample(16, None);
+        assert_eq!(
+            rules.blocked(&missing, 0, true),
+            Some("Waiting for a fresh system reading")
+        );
+        assert_eq!(sample(17, Some(false)).memory_retry_secs, 14);
+        assert_eq!(sample(31, Some(false)).memory_retry_secs, 0);
+        assert_eq!(sample(32, None).memory_retry_secs, 0);
+        assert_eq!(sample(33, Some(true)).memory_retry_secs, 30);
+        assert_eq!(sample(34, None).memory_retry_secs, 30);
+        assert_eq!(sample(35, None).memory_retry_secs, 30);
+        assert_eq!(sample(36, Some(false)).memory_retry_secs, 29);
+    }
+
+    #[test]
+    fn operating_system_memory_pressure_stops_every_route() {
+        let rules = Contribution {
+            enabled: true,
+            min_free_mib: 0,
+            ..Default::default()
+        };
+        let mut h = Health {
+            on_ac: Some(true),
+            free_mib: 16384,
+            idle_secs: Some(650),
+            memory_pressure: true,
+            ..Default::default()
+        };
+        assert_eq!(rules.blocked(&h, 0, true), Some("Memory pressure"));
+        assert_eq!(rules.blocked(&h, 0, false), Some("Memory pressure"));
+        h.memory_pressure = false;
+        assert!(rules.blocked(&h, 0, true).is_none());
+    }
+    #[test]
+    fn automatic_checks_use_the_idle_limit_even_without_a_model() {
+        let mut c = Contribution {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut h = Health {
+            on_ac: Some(true),
+            free_mib: 8192,
+            gpu_pct: Some(95),
+            ..Default::default()
+        };
+        for idle in [None, Some(0), Some(599)] {
+            h.idle_secs = idle;
+            assert_eq!(
+                c.automatic_guest_blocked(&h, 0, false),
+                Some("Waiting for inactivity")
+            );
+            assert_eq!(c.blocked(&h, 0, false), None);
+        }
+        h.idle_secs = Some(600);
+        assert_eq!(c.automatic_guest_blocked(&h, 0, false), None);
+        assert_eq!(c.automatic_guest_blocked(&h, 0, true), Some("GPU limit"));
+        h.idle_secs = None;
+        c.headless = true;
+        assert_eq!(c.automatic_guest_blocked(&h, 0, false), None);
+        c.headless = false;
+        c.idle_seconds = 0;
+        assert_eq!(c.automatic_guest_blocked(&h, 0, false), None);
+        h.on_ac = Some(false);
+        assert_eq!(
+            c.automatic_guest_blocked(&h, 0, false),
+            Some("AC power required")
+        );
+    }
+
+    #[test]
+    fn inactivity_power_and_pressure() {
+        let c = Contribution {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut h = Health {
+            on_ac: Some(true),
+            free_mib: 4096,
+            idle_secs: Some(600),
+            ..Default::default()
+        };
+        assert_eq!(c.blocked(&h, 0, true), None);
+        h.idle_secs = Some(0);
+        assert!(c.blocked(&h, 0, true).is_some());
+        assert!(c.blocked(&h, 0, false).is_none());
+        h.on_ac = None;
+        assert!(c.blocked(&h, 0, false).is_some());
+        h.on_ac = Some(false);
+        assert!(c.blocked(&h, 0, false).is_some());
+        h.on_ac = Some(true);
+        h.hot = true;
+        assert!(c.blocked(&h, 0, false).is_some());
+        h.hot = false;
+        h.temperature = Some(86);
+        assert!(c.blocked(&h, 0, false).is_some());
+    }
+}

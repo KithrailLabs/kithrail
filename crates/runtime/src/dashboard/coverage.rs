@@ -1,0 +1,144 @@
+//! A local inventory for setup, before an objective has a concrete task.
+//! Keep transient scheduling, validation and publication separate. Another
+//! peer's signed agent description cannot tell us its budget or availability.
+use super::*;
+use kithrail_providers::Binding;
+
+#[derive(Clone, Copy)]
+pub(super) struct Allowance {
+    pub general: bool,
+    pub directed: bool,
+}
+
+impl Allowance {
+    pub(super) fn inspect(db: &Store, b: &Binding) -> Self {
+        // exposure() tries the reservation against a copy of the ledger.
+        let general = exposure(db, b, false).is_ok();
+        Self {
+            general,
+            directed: general || exposure(db, b, true).is_ok(),
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+pub struct Roles {
+    agents: usize,
+    planners: usize,
+    authors: usize,
+    reviewers: usize,
+    independent: usize,
+    visual: usize,
+    assistants: usize,
+    discovery: usize,
+    covered: bool,
+    #[serde(skip)]
+    overlapping: bool,
+}
+
+impl Roles {
+    fn add(&mut self, agent: &Agent, trusted: bool, discover: bool) {
+        let has = |role: &str| agent.capabilities.contains(role);
+        // Count general authors only. Domain specialists can still handle
+        // matching tasks. Document drafting gets "implement" via scoped().
+        let author = has("implement");
+        let reviewer = trusted && has("review");
+        self.agents += 1;
+        self.planners += usize::from(has("plan") || has("classify"));
+        self.authors += usize::from(author);
+        self.reviewers += usize::from(reviewer);
+        self.visual += usize::from(reviewer && agent.visual_review());
+        self.assistants += usize::from(has("assist"));
+        self.discovery += usize::from(discover && has("discover"));
+        // Show the minimum after any single general author takes the work.
+        // Co-authorship, high risk, split votes and visual evidence can
+        // require additional people and are checked per actual candidate.
+        self.overlapping |= author && reviewer;
+        self.independent = self.reviewers - usize::from(self.overlapping);
+        self.covered = self.planners > 0 && self.authors > 0 && self.independent >= 2;
+    }
+}
+
+#[derive(Default, Serialize)]
+pub struct Coverage {
+    enrolled: bool,
+    validation: bool,
+    visual_checks: bool,
+    pending: usize,
+    restricted: usize,
+    delayed: usize,
+    unfunded: usize,
+    pub general: Roles,
+    pub directed: Roles,
+}
+
+pub(super) struct Inventory<'a> {
+    pub node: &'a str,
+    pub settings: &'a Settings,
+    pub adapters: &'a BTreeSet<Id>,
+    pub allowances: &'a Map<Allowance>,
+    pub retry: &'a Map<u64>,
+    pub at: u64,
+}
+
+impl Inventory<'_> {
+    pub fn inspect(&self, v: &View, grant: &Grant, policy: &Policy) -> Coverage {
+        let mut report = Coverage {
+            visual_checks: v.spec.checks.iter().any(|c| c.visual),
+            ..Default::default()
+        };
+        let Some(assignment) = self
+            .settings
+            .projects
+            .get(&v.project)
+            .filter(|a| grant.can_execute() && a.covers(v))
+        else {
+            return report;
+        };
+        report.enrolled = true;
+        report.validation = assignment.validation && grant.trusted;
+        let mut counted = BTreeSet::new();
+        for b in self
+            .settings
+            .bindings
+            .values()
+            .filter(|b| !b.disabled && b.projects.contains(&v.project))
+        {
+            if !workflow::permitted(self.settings, v, b)
+                || !providers::personal_allowed(&b.endpoint, policy, self.node)
+            {
+                report.restricted += 1;
+                continue;
+            }
+            let id = identity(self.node, b);
+            let budget = self.allowances[&b.id];
+            if !self.adapters.contains(&b.id) || !budget.directed {
+                report.unfunded += 1;
+                continue;
+            }
+            if self
+                .retry
+                .get(&format!("provider/{}", b.id))
+                .is_some_and(|until| *until > self.at)
+            {
+                report.delayed += 1;
+                continue;
+            }
+            let Some(agent) = workflow::registered(v, assignment, b, &id) else {
+                report.pending += 1;
+                continue;
+            };
+            if counted.insert(id) {
+                report
+                    .directed
+                    .add(agent, grant.trusted, assignment.discover);
+                if budget.general {
+                    report
+                        .general
+                        .add(agent, grant.trusted, assignment.discover);
+                }
+            }
+        }
+        report
+    }
+}

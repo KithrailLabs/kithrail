@@ -1,0 +1,38 @@
+[package]
+name = "kithrail-desktop"
+version.workspace = true
+edition.workspace = true
+publish = false
+build = "build.rs"
+
+[build-dependencies]
+tauri-build = "2.8"
+
+[dependencies]
+rfd = "0.18"
+tauri = { version = "2.13", features = ["tray-icon"] }
+semver = "1"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+kithrail-protocol.workspace = true
+kithrail-claude-code.workspace = true
+zeroize.workspace = true
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAlert", "NSButton", "NSControl", "NSResponder", "NSSecureTextField", "NSTextField", "NSView", "NSWindow"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+libloading = "0.8"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dev-dependencies]
+tempfile.workspace = true

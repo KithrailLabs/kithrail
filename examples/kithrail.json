@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "name": "Kithrail",
+  "vision": "Keep guest diagnostics, graphical evidence and the model worker’s CPU limits reliable. Start by checking the pinned implementation without editing it.",
+  "allowed_providers": [
+    "local"
+  ],
+  "publish": false,
+  "repos": [
+    {
+      "name": "kithrail",
+      "remote": "KithrailLabs/kithrail",
+      "branch": "main",
+      "revision": "0000000000000000000000000000000000000000",
+      "inputs": [
+        "crates/guest/src/capture.rs",
+        "crates/guest/src/surface.rs",
+        "crates/providers/src/threads.rs"
+      ],
+      "writable": []
+    }
+  ],
+  "protected_paths": [
+    "kithrail/crates/guest/src/capture.rs",
+    "kithrail/crates/guest/src/surface.rs",
+    "kithrail/crates/providers/src/threads.rs"
+  ],
+  "toolchains": {
+    "rust": "1.99.1"
+  },
+  "checks": [
+    {
+      "name": "kithrail",
+      "repo": "kithrail",
+      "argv": [
+        "/bin/sh",
+        "-ec",
+        "set --\nif [ -x /opt/tools/bin/rust-lld ]; then set -- -Clinker=rust-lld -Lnative=/usr/lib; fi\nprintf '%s\\n' '#[path=\"crates/guest/src/capture.rs\"] mod capture;' '#[path=\"crates/guest/src/surface.rs\"] mod surface;' '#[path=\"crates/providers/src/threads.rs\"] mod threads;' > self.rs\nrustc \"$@\" --edition=2024 --test self.rs -o suite\n./suite"
+      ]
+    }
+  ]
+}

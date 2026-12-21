@@ -2,7 +2,7 @@
 //! authorize background inference, including on a laptop with no active GUI.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 use std::process::Command;
 use std::time::{Duration, Instant};
 use sysinfo::{Components, Gpus, System};
@@ -242,8 +242,12 @@ impl Contribution {
         if !self.utc_hours.contains(&((at / 3600 % 24) as u8)) {
             return Some("Outside contribution hours");
         }
-        if !self.allow_battery && h.on_ac != Some(true) {
-            return Some("AC power required");
+        if !self.allow_battery {
+            match h.on_ac {
+                None => return Some("Waiting for a power reading"),
+                Some(false) => return Some("AC power required"),
+                Some(true) => {}
+            }
         }
         if h.hot || h.temperature.is_some_and(|t| t >= self.max_celsius as i16) {
             return Some("Thermal pressure");
@@ -279,7 +283,7 @@ impl Contribution {
 /// A session service may be starting or unavailable. A blocked system command
 /// must not take the whole hardware monitor down with it. Keep this well under
 /// the mandatory 700 ms deadline for a complete resource sample.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn sensor_output(program: &str, args: &[&str]) -> Option<String> {
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use std::{io::Read, process::Stdio};
@@ -337,13 +341,24 @@ pub fn inactivity() -> Option<u64> {
 }
 #[cfg(target_os = "macos")]
 fn power() -> Option<bool> {
-    let out = sensor_output("/usr/bin/pmset", &["-g", "batt"])?;
-    let status = out.lines().next()?;
-    if status.contains("AC Power") {
+    use objc2_io_kit::{IOPSCopyPowerSourcesInfo, IOPSGetProvidingPowerSourceType};
+    // A fresh IOKit snapshot avoids starting a process on every sample.
+    // Never reuse an AC reading from before a change of power source.
+    let snapshot = IOPSCopyPowerSourcesInfo()?;
+    // SAFETY: The non-null snapshot was returned by IOPSCopyPowerSourcesInfo
+    // and is retained for the duration of the call.
+    let value = unsafe { IOPSGetProvidingPowerSourceType(Some(&snapshot)) }?;
+    mac_power_source(&value.to_string())
+}
+#[cfg(target_os = "macos")]
+fn mac_power_source(source: &str) -> Option<bool> {
+    use objc2_io_kit::{kIOPMACPowerKey, kIOPMBatteryPowerKey};
+    if source.as_bytes() == kIOPMACPowerKey.to_bytes() {
         Some(true)
-    } else if status.contains("Battery Power") {
+    } else if source.as_bytes() == kIOPMBatteryPowerKey.to_bytes() {
         Some(false)
     } else {
+        // UPS and unrecognized sources cannot establish AC availability.
         None
     }
 }
@@ -524,6 +539,46 @@ mod tests {
             sensor_output("/bin/echo", &["available"]).as_deref(),
             Some("available\n")
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn only_an_exact_native_ac_reading_allows_ac_only_work() {
+        assert_eq!(mac_power_source("AC Power"), Some(true));
+        assert_eq!(mac_power_source("Battery Power"), Some(false));
+        for name in ["", "UPS Power", "No AC Power", "AC Power (unknown)"] {
+            assert_eq!(mac_power_source(name), None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "compare local power readings on a Mac with a stable power source"]
+    fn compare_mac_power_samples() -> Result<()> {
+        let mut native = Vec::new();
+        let mut command = Vec::new();
+        for _ in 0..31 {
+            let at = Instant::now();
+            let reading = power();
+            native.push(at.elapsed());
+            let at = Instant::now();
+            let output = sensor_output("/usr/bin/pmset", &["-g", "batt"])
+                .ok_or_else(|| anyhow::anyhow!("system power report unavailable"))?;
+            command.push(at.elapsed());
+            let first = output.lines().next().unwrap_or_default();
+            let expected = match first {
+                "Now drawing from 'AC Power'" => Some(true),
+                "Now drawing from 'Battery Power'" => Some(false),
+                "Now drawing from 'UPS Power'" => None,
+                _ => anyhow::bail!("unknown system power report"),
+            };
+            assert_eq!(reading, expected);
+        }
+        for (name, mut samples) in [("IOKit", native), ("pmset", command)] {
+            samples.sort();
+            eprintln!("{name} median {:?}, maximum {:?}", samples[15], samples[30]);
+        }
+        Ok(())
     }
 
     #[test]
@@ -802,9 +857,9 @@ mod tests {
         assert!(c.blocked(&h, 0, true).is_some());
         assert!(c.blocked(&h, 0, false).is_none());
         h.on_ac = None;
-        assert!(c.blocked(&h, 0, false).is_some());
+        assert_eq!(c.blocked(&h, 0, false), Some("Waiting for a power reading"));
         h.on_ac = Some(false);
-        assert!(c.blocked(&h, 0, false).is_some());
+        assert_eq!(c.blocked(&h, 0, false), Some("AC power required"));
         h.on_ac = Some(true);
         h.hot = true;
         assert!(c.blocked(&h, 0, false).is_some());

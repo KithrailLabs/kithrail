@@ -3433,6 +3433,7 @@ dependencies = [
  "kithrail-windows",
  "libc",
  "objc2-foundation",
+ "objc2-io-kit",
  "reqwest 0.12.28",
  "rustix",
  "serde",

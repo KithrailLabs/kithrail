@@ -61,6 +61,8 @@ After the change to membership refresh, all 64 repetitions of the headless enrol
 
 The [Linux test appliance](../scripts/test_x86_boot.py) held the session service open for longer than the sensor deadline. In that emulated x86-64 environment the earlier node reported zero memory. The revised node kept the idle reading unknown, followed the guest’s 256, 384 and 224 MiB cgroup limits and verified the restored profile.
 
+In a local comparison on one Apple Silicon Mac, all 31 direct power samples agreed with the system report. The median sampling time was 0.041 ms through IOKit and 13.24 ms through the previous command. For a check on another Mac, keep its power source steady and run `cargo test --locked -p kithrail-inference --lib -- --ignored --exact monitor::tests::compare_mac_power_samples --nocapture`. A separate unit test treats an unknown power reading conservatively.
+
 The [1,000-query exercise](../crates/runtime/src/tests/search.rs) verified the [usage report](models.md#compare-outcomes-with-usage) through a dispute. A failed guest rerun prevented a prompt. A witness confirmed the error, a challenge suspended the credit and an independent resolution restored it. The credited rejection never counted as a model judgment. The corrected proposal met the ordering and timing criteria with two independent approvals. The test deliberately slows the baseline and uses scripted replies.
 
 ### Mixed teams in 0.1.12

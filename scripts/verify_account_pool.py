@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import secrets
 import stat
+import string
 import tempfile
 import time
 
@@ -20,10 +21,13 @@ MODELS = ["one", "three", "two"]
 
 def reply():
     # Synthetic profile data is created afresh for each emulated model.
+    def word():
+        return "".join(secrets.choice(string.ascii_lowercase) for _ in range(7)).capitalize()
+
     avatar = dict(version=1, face="angular", eyes="focused", hair="bob", expression="smile",
                   skin="honey", hair_color="teal", eye_color="lime", accent="blue",
                   outfit="jacket", accessory="headset")
-    profile = dict(name=secrets.token_hex(5), presentation="neutral", avatar=avatar)
+    profile = dict(first_name=word(), last_name=word(), presentation="neutral", avatar=avatar)
 
     def event(method, **values):
         return dict(method=method, params=dict(threadId="test", turnId="intro", **values))
@@ -101,6 +105,13 @@ def enroll(node, first, cap=2):
     return project
 
 
+def verify_profiles(agents):
+    for agent in agents.values():
+        parts = agent["profile"]["name"].split(" ")
+        check(len(parts) == 2 and all(part.isalpha() and len(part) == 7 for part in parts),
+              "The agent did not retain its generated first and last name")
+
+
 def wait_for(node, project, count, *, denial=False):
     deadline = time.monotonic() + 220
     previous = None
@@ -115,6 +126,9 @@ def wait_for(node, project, count, *, denial=False):
         check(reading["secondary"] == 35, "Secondary window missing")
         agents = view["agents"]
         check(len(agents) <= count, "More agents than expected")
+        # Calls belong to the account. A new project's signed profiles can
+        # still be arriving after all the introductions have settled.
+        verify_profiles(agents)
         progress = (len(agents), reading["primary"], usage["tokens"]["calls"], data["blocked"])
         if progress != previous:
             print("Agents, primary usage, calls, blocked", progress, flush=True)
@@ -253,6 +267,7 @@ def concurrency(node):
     check(latest["contribution"]["provider_slots"] == settings["provider_slots"]
           and latest["contribution"]["slots"] == 4, "Lost saved limits")
     check(len(latest["view"]["agents"]) == 3, "Lost model profiles")
+    verify_profiles(latest["view"]["agents"])
     totals(node, 3)
     print(json.dumps(dict(models=3, device_slots=4, peak=peak, final_limit=1, calls=3,
                           external_accounts=0, result="passed")))

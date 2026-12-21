@@ -53,6 +53,12 @@ while IFS= read -r request; do
                 *'"outputSchema"'*'"presentation"'*) ;;
                 *) fail ;;
             esac
+            for field in first_name last_name avatar; do
+                case "$request" in
+                    *'"outputSchema"'*"\"$field\""*) ;;
+                    *) fail ;;
+                esac
+            done
             touch "intro-$model"
             if [ -f /.test-provider-slots ]; then
                 # Only the first two turns may overlap. The host lowers

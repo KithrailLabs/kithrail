@@ -269,12 +269,12 @@
       },
       {
         "name": "sqlite-libs",
-        "version": "3.53.4-r0",
+        "version": "3.54.1-r1",
         "license": "blessing",
         "source": "sqlite",
-        "aports": "b45fc81206707171f23602615ce5619166014323",
-        "sha256": "badbc86e4586a716f98a1da9087a694a276a002e3c9f73d4a8efd14f3a9881e2",
-        "bytes": 852534
+        "aports": "a7b9b0412698961710701fb3f123c93364e66c57",
+        "sha256": "217638b6da77881b75870a2358d49d0ec1f328989e8577416861a8309b84c06f",
+        "bytes": 866474
       },
       {
         "name": "xz-libs",
@@ -685,12 +685,12 @@
       },
       {
         "name": "sqlite-libs",
-        "version": "3.53.4-r0",
+        "version": "3.54.1-r1",
         "license": "blessing",
         "source": "sqlite",
-        "aports": "b45fc81206707171f23602615ce5619166014323",
-        "sha256": "414be12c879052f4614a42a10fc12af67a88ba49e8e1e33f78cd9ddbbdb13fee",
-        "bytes": 877766
+        "aports": "a7b9b0412698961710701fb3f123c93364e66c57",
+        "sha256": "803006cf2eb4bd494858afa517a04aeffa5a15073b77dfae4d7880a27350ecc9",
+        "bytes": 891639
       },
       {
         "name": "xz-libs",

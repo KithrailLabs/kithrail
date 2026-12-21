@@ -3,11 +3,28 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from devkit import LOCK, compiler_driver, compiler_file
+from devkit import LOCK, compiler_driver, compiler_file, prepare
 
 
 class GuestCompiler(unittest.TestCase):
+    def test_script_tools_use_only_the_pinned_base_packages(self):
+        for arch, data in json.loads(LOCK.read_bytes()).items():
+            with (tempfile.TemporaryDirectory() as folder, patch("devkit.get") as fetch,
+                  patch("devkit.alpine"), patch("devkit.rust") as rust):
+                root = Path(folder)
+                args = SimpleNamespace(arch=arch, game=False, display=False, cache=root,
+                                       offline=True, root=root)
+                tools = prepare(args, scripts_only=True)
+                self.assertEqual(set(tools), {"git", "make", "bash", "python3"})
+                self.assertEqual(json.loads((root/"share/devkit.json").read_bytes()),
+                                 {"alpine": data["alpine"]})
+                self.assertEqual([call.args[2:] for call in fetch.call_args_list],
+                                 [(p["sha256"], p["bytes"], True) for p in data["alpine"]])
+                rust.assert_not_called()
+
     def test_toolchain_closure_is_pinned_for_each_architecture(self):
         display = json.loads(LOCK.with_name("display-lock.json").read_bytes())
         for arch, data in json.loads(LOCK.read_bytes()).items():

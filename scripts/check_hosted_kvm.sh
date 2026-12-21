@@ -23,16 +23,24 @@ target=x86_64-unknown-linux-gnu
 guest=x86_64-unknown-linux-musl
 
 # Assemble unprivileged. Use only the pinned Alpine image and musl guest.
-sudo -n apt-get install -y --no-install-recommends libarchive-tools 7zip zstd
+sudo -n apt-get install -y --no-install-recommends libarchive-tools 7zip zstd e2fsprogs
 rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "$guest"
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     cargo build --locked --target "$guest" -p kithrail-guest
 python3 -B scripts/build_guest.py --arch x86_64 --binary "target/$guest/debug/kithrail-guest" \
-    --output "$work/image" --cache "$work/alpine"
-cargo test --locked --target "$target" --workspace --test appliance --no-run --message-format=json > "$work/build.json"
-tests=$(jq -esr '[.[] | select(.reason=="compiler-artifact" and .target.name=="appliance" and .executable) |
-    .executable] | unique | if length==1 then .[0] else error("expected one appliance test") end' "$work/build.json")
-[[ -x $tests ]]
+    --output "$work/base" --cache "$work/alpine"
+python3 -B scripts/devkit.py --arch x86_64 --scripts-only --cache "$work/toolcache" \
+    --root "$work/tools" --lock "$work/scripts.json"
+python3 -B scripts/build_tools.py build --root "$work/tools" --image "$work/base" \
+    --output "$work/image" --max-mib 192 --lock "$work/scripts.json"
+cargo test --locked --target "$target" --workspace --test appliance --lib --no-run --message-format=json > "$work/build.json"
+test_binary() {
+    jq -esr --arg name "$1" '[.[] | select(.reason=="compiler-artifact" and .target.name==$name and .executable) |
+        .executable] | unique | if length==1 then .[0] else error("missing or ambiguous test binary") end' "$work/build.json"
+}
+tests=$(test_binary appliance)
+runtime=$(test_binary kithrail_runtime)
+[[ -x $tests && -x $runtime ]]
 
 # Verify the release before reading it. The root installer independently
 # verifies the two individual programs and all guest image files.
@@ -54,7 +62,7 @@ kit=$(sudo -n mktemp -d /root/kithrail.XXXXXXXX)
 sudo -n install -d -m 0755 "$kit/image"
 sudo -n install -m 0644 packaging/linux/install-host.py packaging/linux/kithrail-guest{.socket,@.service} "$kit/"
 sudo -n install -m 0755 "target/$target/debug/kithrail-vm" "$work/firecracker" "$work/jailer" "$kit/"
-sudo -n install -m 0444 "$work/image/"{kernel,image.json,initramfs.gz} "$kit/image/"
+sudo -n install -m 0444 "$work/image/"{kernel,image.json,initramfs.gz,tools.ext4} "$kit/image/"
 sudo -n groupadd --system kithrail
 sudo -n /usr/bin/python3 -I -B "$kit/install-host.py" install \
     --firecracker "$kit/firecracker" --firecracker-sha256 "$firecracker" \
@@ -75,11 +83,12 @@ trap 'finish' EXIT
 # The runner image, installed services and staging tree are discarded with
 # the VM. The guest should never see the host-only environment marker.
 check_guest() {
-    local started remaining
+    local binary=$1 started remaining
+    shift
     sudo -n /usr/bin/setpriv --reuid="$(id -u)" --regid=kithrail --clear-groups --no-new-privs \
         /usr/bin/env -i PATH=/usr/bin:/bin HOME="$work" TMPDIR="$work" HOME_ACCESS_TOKEN=host-only-marker \
         KITHRAIL_VM=/usr/local/libexec/kithrail/kithrail-vm KITHRAIL_IMAGE=/var/lib/kithrail/image \
-        "$tests" --ignored --exact "$@" --test-threads=1 --nocapture | tee "$work/results"
+        "$binary" --ignored --exact "$@" --test-threads=1 --nocapture | tee "$work/results"
     grep -Fq "test result: ok. $# passed; 0 failed" "$work/results"
 
     # Check between clients. Starting a replacement before this check could
@@ -95,9 +104,12 @@ check_guest() {
     echo "Checked for a free jail slot and empty workspace in $(( $(date +%s%3N) - started )) ms."
 }
 
-check_guest actual_private_guest actual_installation_diagnostic
-check_guest interruption::cancel_running_check
-check_guest interruption::lost_controller
+check_guest "$tests" actual_private_guest actual_installation_diagnostic
+check_guest "$tests" interruption::cancel_running_check
+check_guest "$tests" interruption::lost_controller
 # A final launch in the same slot verifies it can be reused after interruption.
-check_guest actual_private_guest
-echo "**KVM passed** with private edits, cancellation, controller loss and a clean restart." >> "$GITHUB_STEP_SUMMARY"
+check_guest "$tests" actual_private_guest
+# Deterministic provider replies, actual encrypted loopback sync and protected
+# guest checks. No account or publication credentials enter these fixtures.
+check_guest "$runtime" tests::executable_reviewer_challenge tests::search::search_rejection_credit_handoff_and_recovery
+echo "**KVM passed** with private edits, interruption, recovery and a verified five-peer correction." >> "$GITHUB_STEP_SUMMARY"

@@ -150,7 +150,7 @@ def rust(root, component, path, target):
                 extract(root,tar,item,name)
 
 
-def prepare(args):
+def prepare(args, *, scripts_only=False):
     data=json.loads(LOCK.read_text())[args.arch]
     target=args.arch+"-unknown-linux-musl"
     entries={}
@@ -158,7 +158,7 @@ def prepare(args):
     # The x86 game layer already supplies Debian's GNU C compiler with
     # glibc headers. Never put a second ABI on that guest's search path.
     native = data.pop("native")
-    musl = not (args.game and args.arch == "x86_64")
+    musl = not scripts_only and not (args.game and args.arch == "x86_64")
     if musl:
         for pkg in native:
             require(pkg["name"] not in packages,"Duplicate compiler dependency")
@@ -178,6 +178,13 @@ def prepare(args):
         alpine(args.root,pkg,source,args.arch)
         if pkg["name"] in ["git","bash","make","python3"]:
             entries[pkg["name"]]=pkg["version"].split("-r")[0]
+    if scripts_only:
+        # The verifier can run Python and shell checks without downloading
+        # or advertising a compiler, registry, display or project layer.
+        del data["rust"]
+        (args.root/"share").mkdir(exist_ok=True)
+        (args.root/"share/devkit.json").write_text(json.dumps(data,indent=2)+"\n")
+        return entries
     if musl:
         compiler_driver(args.root,args.arch)
         entries["cc"]=packages["gcc"]["version"].split("-r")[0]
@@ -262,16 +269,20 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch",choices=["aarch64","x86_64"],required=True)
     parser.add_argument("--offline",action="store_true")
+    parser.add_argument("--scripts-only", action="store_true",
+                        help="Only the small pinned Python, shell, Git and Make layer")
     layer_options(parser)
     parser.add_argument("--cache",type=Path,required=True)
     parser.add_argument("--root",type=Path,required=True,help="New tool directory")
     parser.add_argument("--lock",type=Path,required=True,help="New inventory path outside the tool directory")
     args=parser.parse_args()
     resolve_layer_options(parser,args,args.arch)
+    if args.scripts_only and (args.cargo_layer or args.display):
+        parser.error("--scripts-only excludes registries, compilers and graphics")
     require(not os.path.lexists(args.root) and not os.path.lexists(args.lock) and not args.lock.resolve().is_relative_to(args.root.resolve()),"New distinct destinations required")
     args.root.mkdir()
     args.root=args.root.resolve()
-    tools=prepare(args)
+    tools=prepare(args, scripts_only=args.scripts_only)
     registry=args.pilot or args.studio_registry
     if registry:tools["studio"]=attach_pilot(args.root,registry,args.pilot_sha256)
     if args.cargo_layer:

@@ -60,11 +60,12 @@ impl Model {
         // Hash with a separate descriptor on every launch. Do not pre-fill
         // the Mac's file cache with a multi-GiB second copy just as the
         // inference process allocates its own tensors.
-        let stream = tokio::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .await?;
+        let mut options = tokio::fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        options.custom_flags(kithrail_windows::NO_FOLLOW);
+        let stream = options.read(true).open(path).await?;
         let metadata = stream.metadata().await?;
         ensure!(
             metadata.is_file() && self.bytes >= 4 && metadata.len() == self.bytes,

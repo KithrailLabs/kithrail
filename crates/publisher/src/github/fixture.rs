@@ -164,6 +164,7 @@ async fn github_checks_identity_branch_and_receipts_over_http() -> Result<()> {
         risk: Risk::Routine,
         created: now(),
         checks: vec![Finding {
+            failure: None,
             check: "sign".into(),
             proof: "8".repeat(64),
             passed: true,

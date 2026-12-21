@@ -1,5 +1,8 @@
 <script lang="ts">
   import Recovery from './Recovery.svelte';
+  import Volunteer from './Volunteer.svelte';
+  import Replication from './Replication.svelte';
+  import ReviewGroups from './ReviewGroups.svelte';
   import AccountUsage from './AccountUsage.svelte';
   import ReviewMeasurement from './ReviewMeasurement.svelte';
   import { Laptop, CircleStop, Pause, Play, UserRoundPlus, KeyRound, Network, Cpu, Activity, HardDrive,
@@ -339,8 +342,8 @@
   <div class="split">
     <div class="stack">
       <section class="panel">
-        <div class="panel-title"><h2>Local contributions</h2><Badge value={limits.enabled?'enabled':'paused'}/></div>
-        <p>{d.blocked||d.guest_issue||'Accepting eligible work.'} Closing the dashboard leaves permitted background jobs running.</p>
+        <div class="panel-title"><h2>Local contributions</h2><Badge value={d.volunteer?.active?'volunteering':limits.enabled?'enabled':'paused'}/></div>
+        <p>{d.volunteer?.active?'Only the temporary offer below is enabled.':d.blocked||d.guest_issue||'Accepting eligible work.'} Closing the dashboard leaves permitted background jobs running.</p>
         <dl><dt>Active jobs · device</dt><dd>{d.jobs.length} / {limits.slots}</dd>
           {#if limits.provider_slots}
             {#each agentProviders as provider}
@@ -359,9 +362,10 @@
           {#if d.project_focus}<button onclick={()=>ws.open('allocation')}><Gauge size={15}/>Project focus</button>{/if}
           <button onclick={()=>ws.open('licenses')}><ShieldCheck size={15}/>Model licenses</button>
           <button class="danger" onclick={()=>ws.stop()}><CircleStop size={15}/>Stop local work</button>
-          {#if !limits.enabled}<button onclick={()=>ws.open('settings')}><Play size={15}/>Review and enable</button>{/if}
+          {#if !limits.enabled&&!d.volunteer?.active}<button onclick={()=>ws.open('settings')}><Play size={15}/>Review and enable</button>{/if}
         </div>
       </section>
+      {#key ws.project}<Volunteer {ws}/>{/key}
       {#if view&&policy}
         <section class="panel">
           <div class="panel-title"><h2>Project permissions</h2>{#if ws.owner}<button onclick={()=>ws.open('invite')}><UserRoundPlus size={15}/>Invite</button>{/if}</div>
@@ -373,13 +377,14 @@
             </div>
           {/each}
           <div class="foot"><ShieldCheck size={16}/>Policy epoch {view.epoch} · {policy.allow_publish?'Publisher authorized':'Publication disabled'}</div>
+          {#key ws.project+':'+view.epoch}<ReviewGroups {ws}/>{/key}
         </section>
       {/if}
     </div>
     <div class="stack">
       <section class="panel">
         <h2>Steering</h2>
-        <p>Pause requests reach connected peers immediately. Offline peers receive them when they synchronize.</p>
+        <p>Each peer applies the pause on sync. Until it receives the request it may continue working.</p>
         {#if view && ws.manage}
           {@const held=view.organization_paused?view.project_paused:view.paused}
           {#if view.organization_paused}<p>The owner has paused the whole organization. Your project setting will apply when it resumes.</p>{/if}
@@ -392,6 +397,7 @@
         {/if}
         {#if view}<button class="wide" onclick={()=>ws.act('refresh',{project:ws.project},'Cleared temporary retry delays')}><RefreshCw size={15}/>Retry deferred work</button>{/if}
       </section>
+      {#if view && d.confirmations}<Replication {ws}/>{/if}
       <section class="panel"><h2>Attention queue</h2><p>{ws.questions.length} questions · {ws.permits.length} authorization requests</p>
         <button class="text-btn" onclick={()=>ws.open('attention')}>Open queue<ArrowRight size={15}/></button>
       </section>

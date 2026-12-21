@@ -64,6 +64,15 @@ enum Intent {
     VisualAssessment,
     Pause,
     StopLocal,
+    PreviewCompute,
+    OfferCompute,
+    EndOffer,
+    VerifyHoldings,
+    ChangeTrial,
+    Outcome,
+    ChallengeFinding,
+    ResolveFinding,
+    ReviewGroups,
     Contribute,
     Account,
     BillingHistory,
@@ -153,14 +162,48 @@ fn cancel_claude_code_login(auth: tauri::State<'_, kithrail_claude_code::Auth>) 
     auth.cancel();
 }
 
-fn node_command(offline: bool) -> anyhow::Result<Command> {
-    let executable = std::env::current_exe()?.with_file_name("kithraild");
+/// Use the installed sibling for every privileged command. Windows requires
+/// its system directory and a per-user profile, even without a console.
+fn client_command() -> anyhow::Result<Command> {
+    let executable = std::env::current_exe()?
+        .with_file_name(format!("kithraild{}", std::env::consts::EXE_SUFFIX));
     anyhow::ensure!(
         executable.is_file() && !executable.is_symlink(),
         "install kithraild alongside Kithrail"
     );
-    let mut cmd = Command::new(executable);
-    cmd.arg("serve").current_dir("/").env_clear();
+    let mut cmd = Command::new(&executable);
+    cmd.env_clear();
+    #[cfg(unix)]
+    cmd.current_dir("/");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.current_dir(
+            executable
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("Missing program directory"))?,
+        )
+        .creation_flags(kithrail_windows::NO_WINDOW);
+        for key in [
+            "SystemRoot",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "USERPROFILE",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+    }
+    Ok(cmd)
+}
+
+fn node_command(offline: bool) -> anyhow::Result<Command> {
+    let mut cmd = client_command()?;
+    cmd.arg("serve");
     if offline {
         cmd.arg("--offline");
     }
@@ -181,8 +224,11 @@ fn node_command(offline: bool) -> anyhow::Result<Command> {
             cmd.env(key, v);
         }
     }
-    use std::os::unix::process::CommandExt;
-    cmd.process_group(0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

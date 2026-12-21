@@ -346,6 +346,7 @@ async fn issue_to_accepted_change_to_one_independent_follow_up_replays_on_a_peer
     })?;
     let cid = rt.access(&p)?.attempts["first"].result.clone().unwrap();
     let finding = |n: usize| Finding {
+        failure: None,
         proof: digest(&("review", n)),
         passed: true,
         check: "boarding".into(),

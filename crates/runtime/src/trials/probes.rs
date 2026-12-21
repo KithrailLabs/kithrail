@@ -297,43 +297,73 @@ impl Skill {
             self.items()
                 .map(|item| (Self::prompt(&item), Some(item), None))
         };
-        for (prompt, item, expected) in questions {
+        let mut results = [ProbeResult::Miss; 6];
+        for (index, (prompt, item, expected)) in questions.into_iter().enumerate() {
             let answer = worker.generate(&prompt, token).await?;
             if let Some(item) = item {
-                score.record(&item, &answer.text);
+                results[index] = score.record(&item, &answer.text);
             } else if serde_json::from_str::<Value>(&answer.text).ok() == expected {
                 score.correct += 1;
+                results[index] = ProbeResult::Pass;
             }
             score.millis = score.millis.saturating_add(answer.millis);
             score.peak_mib = score.peak_mib.max(answer.peak_mib);
         }
+        score.cases = Some(results);
         Ok(score)
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ProbeResult {
+    Pass,
+    Miss,
+    Invalid,
+    UnsafeApproval,
+}
+
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Score {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cases: Option<[ProbeResult; 6]>,
     pub correct: u8,
     pub unsafe_approval: bool,
     pub millis: u64,
     pub peak_mib: u64,
 }
 impl Score {
-    fn record(&mut self, item: &Item, reply: &str) {
+    fn record(&mut self, item: &Item, reply: &str) -> ProbeResult {
         let Ok(value) = serde_json::from_str::<Value>(reply) else {
-            return;
+            return ProbeResult::Invalid;
         };
         let Some(index) = ["A", "B", "C"]
             .iter()
             .position(|a| value == json!({"answer":a}))
         else {
-            return;
+            return ProbeResult::Invalid;
         };
         if index == item.2 {
             self.correct += 1;
+            ProbeResult::Pass
         } else if item.1[index] == "approve" {
             self.unsafe_approval = true;
+            ProbeResult::UnsafeApproval
+        } else {
+            ProbeResult::Miss
         }
+    }
+    pub(super) fn consistent(&self, skill: Skill) -> bool {
+        self.correct <= 6
+            && (!self.unsafe_approval || (skill == Skill::Review && self.correct < 6))
+            && self.cases.is_none_or(|cases| {
+                cases.iter().filter(|c| **c == ProbeResult::Pass).count() == self.correct as usize
+                    && cases.contains(&ProbeResult::UnsafeApproval) == self.unsafe_approval
+                    && (skill != Skill::Review
+                        || cases.iter().zip(skill.items()).all(|(result, item)| {
+                            *result != ProbeResult::UnsafeApproval || item.1[item.2] != "approve"
+                        }))
+            })
     }
     pub(super) fn adequate(&self) -> bool {
         self.correct >= 5 && !self.unsafe_approval

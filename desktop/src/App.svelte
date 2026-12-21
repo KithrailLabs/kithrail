@@ -14,7 +14,7 @@
   import Project from './Project.svelte';
   import Work from './Work.svelte';
   import Conversations from './Conversations.svelte';
-  import Machine from './Machine.svelte';
+  const machine = () => import('./Machine.svelte');
   import Installation from './Installation.svelte';
   import Modal from './Modal.svelte';
   import NodeUpgrade from './NodeUpgrade.svelte';
@@ -58,8 +58,8 @@
         {/each}
       </nav>
       <button class="this-node" title="View local resources" onclick={()=>ws.navigate('Resources')}>
-        <span class="device-icon"><Laptop size={19}/><i class:paused={!data.contribution.enabled}></i></span>
-        <span><b>This computer</b><small>{data.contribution.enabled?(data.jobs.length?data.jobs.length+' active':'Standby'):'Work paused'}</small></span>
+        <span class="device-icon"><Laptop size={19}/><i class:paused={!data.contribution.enabled&&!data.volunteer?.active}></i></span>
+        <span><b>This computer</b><small>{data.volunteer?.active?(data.jobs.length?'Volunteering':'Idle offer open'):data.contribution.enabled?(data.jobs.length?data.jobs.length+' active':'Standby'):'Work paused'}</small></span>
         <ChevronRight size={15}/>
       </button>
     </aside>
@@ -139,7 +139,15 @@
           {:else if ws.page==='Projects'}<Project {ws}/>
           {:else if ['Workforce','Task board','Reviews'].includes(ws.page)}<Work {ws}/>
           {:else if ws.page==='Communications'||ws.page==='Memory'}<Conversations {ws}/>
-          {:else}<Machine {ws}/>{/if}
+          {:else}
+            {#await machine()}
+              <div class="row muted"><LoaderCircle class="spinner" size={16}/>Loading controls…</div>
+            {:then module}
+              <module.default {ws}/>
+            {:catch reason}
+              <div class="hint amber" role="alert">{String(reason)}</div>
+            {/await}
+          {/if}
         </div>
       </main>
     </section>

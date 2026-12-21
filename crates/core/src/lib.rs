@@ -1,8 +1,14 @@
 //! Portable organization records and deterministic state transitions.
 //! No network, model or host privileges live in this crate.
+mod attestation;
 mod contributions;
+pub use attestation::*;
 pub use contributions::*;
 mod domain;
+mod findings;
+pub use findings::*;
+mod trials;
+pub use trials::*;
 mod goals;
 pub use goals::*;
 mod intake;

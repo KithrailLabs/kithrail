@@ -19,6 +19,8 @@ pub enum ContributionKind {
     Blocked,
     VisualAccepted,
     VisualRejected,
+    FoundRegression,
+    ReproducedRegression,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -173,8 +175,17 @@ impl View {
                 digest(visual),
             );
         }
+        let evidence = if let Some(run) = self.reproductions.get(candidate) {
+            for record in run.findings.iter().filter(|f| f.credited()) {
+                let proof = digest(&(&run.event, record));
+                add(FoundRegression, &record.finder, proof.clone());
+                add(ReproducedRegression, &run.device, proof);
+            }
+            digest(&("contribution/evidence/v1", &proposal, c, run))
+        } else {
+            digest(&("contribution/evidence/v1", &proposal, c))
+        };
         parts.sort();
-        let evidence = digest(&("contribution/evidence/v1", &proposal, c));
         let statement = ContributionStatement {
             version: 1,
             issuer: issuer.to_owned(),

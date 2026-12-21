@@ -5,10 +5,7 @@ use anyhow::{Context, Result, ensure};
 use kithrail_protocol::{home, rpc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    io::Write,
-    process::{Command, Stdio},
-};
+use std::{io::Write, process::Stdio};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Deserialize)]
@@ -74,15 +71,8 @@ fn save(account: &str, alias: &str, key: Zeroizing<String>) -> Result<()> {
 }
 
 pub(super) fn write_new_key(alias: &str, key: Zeroizing<String>) -> Result<()> {
-    let exe = std::env::current_exe()?.with_file_name("kithraild");
-    ensure!(
-        exe.is_file() && !exe.is_symlink(),
-        "Missing the installed Kithrail client"
-    );
-    let mut command = Command::new(exe);
+    let mut command = super::client_command()?;
     command
-        .current_dir("/")
-        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -263,4 +253,69 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn ask(
+    window: &tauri::WebviewWindow,
+    title: &str,
+    detail: &str,
+) -> Result<Option<Zeroizing<String>>> {
+    use windows_sys::Win32::{Foundation::ERROR_CANCELLED, Security::Credentials::*};
+    let text = format!(
+        "{detail}\nUse the password field for the API key. Do not enter a Windows password."
+    );
+    ensure!(
+        !title.contains('\0') && !text.contains('\0'),
+        "Invalid credential description"
+    );
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let caption = wide(title);
+    let message = wide(&text);
+    let target = wide("Kithrail");
+    let info = CREDUI_INFOW {
+        cbSize: size_of::<CREDUI_INFOW>() as u32,
+        hwndParent: window.hwnd()?.0,
+        pszMessageText: message.as_ptr(),
+        pszCaptionText: caption.as_ptr(),
+        hbmBanner: std::ptr::null_mut(),
+    };
+    let mut label = Zeroizing::new(vec![0u16; CREDUI_MAX_USERNAME_LENGTH as usize + 1]);
+    let name = wide("API key");
+    label[..name.len()].copy_from_slice(&name);
+    let mut secret = Zeroizing::new(vec![0u16; (CRED_MAX_CREDENTIAL_BLOB_SIZE as usize / 2) + 1]);
+    let mut save = 0;
+    // SAFETY: the modal call borrows live buffers of the stated lengths.
+    // Windows must never save this separately or prefill an existing login.
+    let status = unsafe {
+        CredUIPromptForCredentialsW(
+            &info,
+            target.as_ptr(),
+            std::ptr::null(),
+            0,
+            label.as_mut_ptr(),
+            label.len() as u32,
+            secret.as_mut_ptr(),
+            secret.len() as u32,
+            &mut save,
+            CREDUI_FLAGS_GENERIC_CREDENTIALS
+                | CREDUI_FLAGS_ALWAYS_SHOW_UI
+                | CREDUI_FLAGS_DO_NOT_PERSIST
+                | CREDUI_FLAGS_KEEP_USERNAME
+                | CREDUI_FLAGS_EXCLUDE_CERTIFICATES,
+        )
+    };
+    if status == ERROR_CANCELLED {
+        return Ok(None);
+    }
+    ensure!(status == 0, "Could not open the native key dialog");
+    let len = secret
+        .iter()
+        .position(|&x| x == 0)
+        .context("Invalid API key")?;
+    ensure!(
+        len + 1 < secret.len(),
+        "Use the credential command for long keys"
+    );
+    Ok(Some(Zeroizing::new(String::from_utf16(&secret[..len])?)))
 }

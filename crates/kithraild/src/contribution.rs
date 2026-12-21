@@ -2,22 +2,39 @@
 //! permission is available to this command.
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
-use kithrail_core::{CONTRIBUTION_DOMAIN, CONTRIBUTION_LIMIT, ContributionStatement};
+use kithrail_core::{
+    ATTESTATION_DOMAIN, CONTRIBUTION_DOMAIN, CONTRIBUTION_LIMIT, ContributionStatement,
+    ObjectiveObservation, digest,
+};
 use kithrail_identity::Signed;
 use kithrail_protocol::rpc;
 use serde_json::{Value, json};
 use std::{
     fs::File,
-    io::{Read, Write},
-    os::unix::fs::PermissionsExt,
+    io::Read,
     path::{Path, PathBuf},
 };
-use tempfile::NamedTempFile;
 
 type Receipt = Signed<ContributionStatement>;
 
 #[derive(Subcommand)]
 pub(super) enum Action {
+    /// Export an owner-signed project scope, objective and independent operator roster.
+    Brief {
+        project: String,
+        objective: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Recheck a complete objective and sign its current evidence for one request.
+    Attest {
+        project: String,
+        objective: String,
+        #[arg(long)]
+        challenge: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// List candidate IDs, current gates and locally missing evidence. Read-only.
     List {
         project: String,
@@ -62,23 +79,10 @@ fn observe(dir: &Path, project: &str, candidate: &str) -> Result<Receipt> {
     Ok(receipt)
 }
 
-fn save(path: &Path, receipt: &Receipt) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+fn save(path: &Path, receipt: &impl serde::Serialize) -> Result<()> {
     let data = serde_json::to_vec(receipt)?;
     ensure!(data.len() <= CONTRIBUTION_LIMIT, "receipt too large");
-    let mut private = NamedTempFile::new_in(parent)?;
-    private
-        .as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    private.write_all(&data)?;
-    private.as_file().sync_all()?;
-    private
-        .persist_noclobber(path)
-        .context("choose a new file for this receipt")?;
-    File::open(parent)?.sync_all()?;
+    kithrail_store::save_private(path, &data[..]).context("choose a new file for this receipt")?;
     Ok(())
 }
 fn read(path: &Path) -> Result<Receipt> {
@@ -95,8 +99,48 @@ fn read(path: &Path) -> Result<Receipt> {
     Ok(serde_json::from_slice(&data)?)
 }
 impl Action {
+    fn objective(
+        dir: &Path,
+        project: String,
+        objective: String,
+        challenge: Option<String>,
+        output: PathBuf,
+    ) -> Result<Value> {
+        let signed: Signed<ObjectiveObservation> = serde_json::from_value(rpc(
+            dir,
+            &json!({
+                "op":"attest_outcome","project":project,"objective":objective,"challenge":challenge
+            }),
+        )?)?;
+        let value = &signed.value;
+        signed.verify(ATTESTATION_DOMAIN, &value.observer)?;
+        ensure!(
+            value.version == 1
+                && value.result.as_ref().map(|s| &s.challenge) == challenge.as_ref()
+                && (challenge.is_some() || value.observer == value.brief.owner),
+            "unexpected objective response"
+        );
+        save(&output, &signed)?;
+        Ok(
+            json!({"observer":value.observer,"owner":value.brief.owner,"scope":value.brief.scope,
+            "objective":value.brief.objective,"brief":digest(&value.brief),"result":value.result.as_ref().map(digest),
+            "tasks":value.result.as_ref().map(|r|r.tasks.len()),"findings":value.result.as_ref().map(|r|r.findings.len()),
+            "payment_authorized":false}),
+        )
+    }
     pub(super) fn execute(self, dir: &Path) -> Result<Value> {
         let (receipt, compared) = match self {
+            Self::Brief {
+                project,
+                objective,
+                output,
+            } => return Self::objective(dir, project, objective, None, output),
+            Self::Attest {
+                project,
+                objective,
+                challenge,
+                output,
+            } => return Self::objective(dir, project, objective, Some(challenge), output),
             Self::List { project, after } => {
                 return rpc(
                     dir,

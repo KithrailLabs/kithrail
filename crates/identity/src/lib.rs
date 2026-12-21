@@ -178,11 +178,10 @@ impl Identity {
 
 pub fn seal(device: &Device, context: &str, bytes: &[u8]) -> Result<String> {
     let pk = <BoxKem as Kem>::PublicKey::from_bytes(&hex::decode(&device.encryption)?)?;
-    let (enc, mut ctx) = hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, BoxKem, _>(
+    let (enc, mut ctx) = hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, BoxKem>(
         &OpModeS::Base,
         &pk,
         context.as_bytes(),
-        &mut OsRng,
     )?;
     let mut out = enc.to_bytes().to_vec();
     out.extend(ctx.seal(bytes, device.id.as_bytes())?);
@@ -280,6 +279,7 @@ impl Charter {
             history: vec![],
             key_digest: String::new(),
             allow_publish: false,
+            public_reviews: None,
         };
         Self::issue(identity, vec![], policy, vec![])
     }
@@ -400,6 +400,9 @@ impl Charter {
         p.previous = self.head();
         change(&mut p);
         p.grants.retain(|_, g| g.active(at));
+        if let Some(roster) = &mut p.public_reviews {
+            roster.prune(&p.grants);
+        }
         let new = Self::issue(
             identity,
             self.chain.clone(),
@@ -445,6 +448,25 @@ impl Charter {
 
 #[cfg(test)]
 mod tests {
+    /// Public test input generated with hpke 0.11 and ed25519-dalek 2.
+    /// An update must preserve membership, old envelopes and device IDs.
+    #[test]
+    fn existing_device_opens_v1_envelope() -> anyhow::Result<()> {
+        let test = super::Identity::new([7; 32]);
+        assert_eq!(
+            test.id(),
+            "e53e83b85a8ecb6c03172694153d88ee5dfbf3e47733038dc2e3d4c87ef03856"
+        );
+        let envelope = concat!(
+            "NZkTvZ5npf_St5vGwvIANs6zP9Cdxbp0sLd2N88Sswoe",
+            "6HKMvBaxHNFPvOoVI3sTGPy4wFHKUArlVu-MFOSPuG8"
+        );
+        assert_eq!(
+            test.open("interoperability", envelope)?,
+            b"portable envelope"
+        );
+        Ok(())
+    }
     use super::*;
 
     #[test]

@@ -4,10 +4,13 @@
   import {request,size,trialSkill,short,type TrialTerms,type TrialPolicy} from './client';
   import type {Desk} from './workspace.svelte';
   import Installation from './Installation.svelte';
+  import TrialPanel from './TrialPanel.svelte';
   let {ws}:Desk=$props();
   const d=untrack(()=>ws.data!);
   const project=d.view?.project;
-  const trusted=d.policy?.grants[d.device.id]?.trusted??false;
+  const roster=d.policy?.public_reviews;
+  const seat=roster?.operators[d.device.id];
+  const trusted=d.policy?.grants[d.device.id]?.trusted && (!roster||(seat&&!roster.excluded.includes(seat)));
   const original=d.model_trials;
   const policy=original?.policy;
   const mib=1048576;
@@ -82,7 +85,7 @@
       {#if changed}
         <p class="hint amber" role="alert">The project or its settings changed. Reopen discovery to review the new limits.</p>
       {:else if current.stale}
-        <p class="hint amber">Discovery stopped after a project or license change. Review these limits before resuming.</p>
+        <p class="hint amber">Discovery paused after a change to project access, licenses or shared reports. Review the details before resuming.</p>
       {/if}
       {#if current.problem}
         <div class="hint">
@@ -119,7 +122,7 @@
           <label class="check"><input type="checkbox" bind:checked={connect}/>Automatically connect better models to this project</label>
           <small>Keep only a model that beats the strongest local result, passes at least five checks and avoids unsafe approvals. {connect?'It may receive authorized project inputs and take eligible work.':'It stays in the cache until you connect it.'}</small>
           <label class="check"><input type="checkbox" disabled={!trusted&&!share} bind:checked={share}/>Share signed trial reports with this project</label>
-          <small>{trusted?'Project members can see this device’s identity, the public model reference, license, comparison score, timing and memory in project history. Shared reports persist when you turn this off.':'Sharing requires a trusted execution node.'}</small>
+          <small>{trusted?'Members can see device identity, CPU architecture, thread count, runtime, model and license references, individual check results, timing and memory. Shared records persist after you turn sharing off. Project prompts and files stay out of the test.':'Sharing requires a trusted execution node with independent evaluation access.'}</small>
         </fieldset>
       {/if}
       <div class="modal-actions">
@@ -131,22 +134,11 @@
     </form>
   {:else if tab==='reports'}
     <div class="stack">
-      <p><ShieldCheck size={15}/> Signed CPU comparisons from trusted devices in this project over the last 60 days. Each device checks the file and runs its own tests before keeping it.</p>
-      {#each current.reports as report}
-        <article>
-          <div class="line"><strong>{trialSkill[report.skill]}</strong><b>{report.score.correct}/6</b></div>
-          <strong>{report.pin.repository}</strong>
-          <small>{ws.device(report.node)} · {at(report.at)} · Previous best {report.incumbent}/6</small>
-          {#if report.score.unsafe_approval}<small class="amber">Approved an invalid change</small>{/if}
-          {#if report.skill==='geometry'}<small>Tests vertex coordinates and normals. Art quality and production meshes need separate validation.</small>{/if}
-          <details>
-            <summary>Model and test details</summary>
-            <small>{report.pin.file} · {size(report.pin.bytes)} · {report.pin.license}</small>
-            <small>{report.score.millis} ms · Peak memory {size(report.score.peak_mib*mib)}</small>
-            <small>Revision {report.pin.revision}</small><small>SHA-256 {report.pin.sha256}</small>
-            <small>License manifest {report.pin.manifest_sha256}</small><small>Test suite {report.suite}</small>
-          </details>
-        </article>
+      <p><ShieldCheck size={15}/> Signed CPU tests from the last 60 days. Each {ws.data?.policy?.public_reviews?'operator':'trusted device'} counts once per model, license manifest, skill and suite. Each computer repeats the checks before adopting a model.</p>
+      {#if current.truncated}<p class="hint amber">Evidence scan incomplete. Automatic recommendations are suspended.</p>{/if}
+      {#if current.panel_count>current.panels.length}<small>Showing {current.panels.length} of {current.panel_count} comparisons. Safety warnings come first.</small>{/if}
+      {#each current.panels as panel (panel.id)}
+        <TrialPanel {ws} {panel} project={project??''} reports={current.reports.filter(r=>r.panel===panel.id)}/>
       {:else}
         <p class="hint">There are no verified comparisons here yet. Other devices can share results without giving you their model files.</p>
       {/each}

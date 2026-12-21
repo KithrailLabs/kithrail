@@ -1,0 +1,5 @@
+# iroh also emits a cdylib for WebAssembly. MinGW's default automatic DLL
+# exports overflow PE's ordinal table on debug builds. Kithrail links the
+# Rust library. Keep explicit exports only. MSVC uses its normal defaults.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--exclude-all-symbols"]

@@ -178,14 +178,17 @@ impl Peer {
             .map(|(id, c)| (id, c.value.issued))
             .collect();
         let contact = Box::new(self.server.sign_address(self.address(p)));
+        let nonce = kithrail_core::digest(&kithrail_core::id());
         let Answer::Index {
             policy,
+            confirmation,
             summary,
             contacts,
             supports_wake,
             activity,
         } = session
             .request(Query::Index {
+                challenge: Some(nonce.clone()),
                 head: ch.head(),
                 contact,
                 known,
@@ -210,6 +213,12 @@ impl Peer {
         let current = db.charter(p)?;
         current.current().grant(&db.identity().id(), now())?;
         self.server.learn(&current, contacts)?;
+        if let Some(receipt) = confirmation {
+            // Optional observations must never hold up signed project events.
+            let _ = self
+                .server
+                .remember_confirmation(&current, &endpoint, &nonce, *receipt);
+        }
         progress.activity = ActivityHint::filtered(activity);
         // Retain a manually supplied endpoint after a successful handshake.
         // Relayed referrals expire unless the author refreshes them.

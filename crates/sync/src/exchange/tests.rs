@@ -49,6 +49,7 @@ impl Interrupted {
                 Query::Index { .. } => (
                     Fault::Index,
                     Answer::Index {
+                        confirmation: None,
                         policy: None,
                         contacts: vec![],
                         summary: state.summary(),
@@ -298,6 +299,7 @@ async fn invitation_invalidates_the_snapshot_but_revocation_denies_the_request()
     };
     let index = || -> Result<Query> {
         Ok(Query::Index {
+            challenge: None,
             head: caller.charter(&project)?.head(),
             contact: Box::new(client.server.sign_address(client.address(&project))),
             known: Map::new(),

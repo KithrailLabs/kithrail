@@ -1,4 +1,5 @@
 * text=auto eol=lf
 *.png binary
+*.ico binary
 # Preserve upstream license files byte for byte.
 packaging/licenses/** -text -whitespace

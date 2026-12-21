@@ -45,8 +45,15 @@ impl Store {
     }
     pub fn cache_disk_allowance(&self) -> Result<u64> {
         let reserve = self.disk_floor.load(Ordering::Acquire);
-        let stat = rustix::fs::statvfs(self.path.as_path())?;
-        let available = stat.f_bavail.saturating_mul(stat.f_frsize);
+        #[cfg(unix)]
+        let available = {
+            let stat = rustix::fs::statvfs(self.path.as_path())?;
+            stat.f_bavail.saturating_mul(stat.f_frsize)
+        };
+        #[cfg(windows)]
+        let available = kithrail_windows::available_bytes(
+            self.path.parent().context("missing profile directory")?,
+        )?;
         Ok(packet_headroom(available, reserve))
     }
     pub(super) fn check_disk(&self, bytes: usize) -> Result<()> {
@@ -148,8 +155,13 @@ impl Store {
     /// Include the authenticated envelope in transfer budgets. SQLite's BLOB
     /// length query can skip reading the payload for oversized objects.
     pub fn advertised_objects(&self, project: &str) -> Result<Vec<(Id, u64)>> {
+        Ok(self.inventory_view(project)?.1)
+    }
+    /// Read delivery state and the encrypted object inventory under the same lock.
+    pub fn inventory_view(&self, project: &str) -> Result<(View, Vec<(Id, u64)>)> {
         let db = self.db()?;
-        let live = Self::live(&read_view(&db, project)?);
+        let view = read_view(&db, project)?;
+        let live = Self::live(&view);
         let mut q = db.prepare_cached(
             "SELECT id,length(packet) FROM available_objects WHERE project=?1 ORDER BY id",
         )?;
@@ -161,7 +173,7 @@ impl Store {
                 out.push((key, u64::try_from(size)?));
             }
         }
-        Ok(out)
+        Ok((view, out))
     }
     pub fn object_ids(&self, project: &str) -> Result<Vec<Id>> {
         let db = self.db()?;
@@ -213,8 +225,14 @@ impl Store {
     pub fn references(&self, project: &str) -> Result<BTreeSet<Id>> {
         Ok(Self::live(&self.view(project)?))
     }
-    fn live(v: &View) -> BTreeSet<Id> {
+    pub fn live(v: &View) -> BTreeSet<Id> {
         let mut ids = BTreeSet::new();
+        ids.extend(v.trials.keys().cloned());
+        ids.extend(
+            v.reproductions
+                .values()
+                .flat_map(|r| r.findings.iter().map(|f| f.observation.proof.clone())),
+        );
         if let Some(s) = &v.snapshot {
             ids.insert(s.manifest.clone());
             ids.extend(s.chunks.iter().cloned());

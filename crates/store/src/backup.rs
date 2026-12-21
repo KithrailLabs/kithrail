@@ -60,7 +60,7 @@ fn snapshot(db: &Connection, who: &Identity, dest: &Path) -> Result<u64> {
     let private = tempfile::Builder::new()
         .prefix(".kithrail-backup-")
         .tempdir_in(parent)?;
-    let file = tempfile::NamedTempFile::new_in(private.path())?;
+    let file = super::private_temp(private.path())?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     {
@@ -91,6 +91,7 @@ fn snapshot(db: &Connection, who: &Identity, dest: &Path) -> Result<u64> {
     ensure!(bytes >= 4096, "empty backup");
     file.as_file().sync_all()?;
     file.persist_noclobber(dest).map_err(|e| e.error)?;
+    #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
     Ok(bytes)
 }

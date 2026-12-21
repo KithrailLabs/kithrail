@@ -402,6 +402,13 @@ pub struct Trial {
     pub authorized: Authorized,
     _dir: tempfile::TempDir,
 }
+impl Trial {
+    /// GGML ordinals from validated tensor descriptors. A name such as
+    /// "Q4" alone cannot describe mixed quantization accurately.
+    pub fn tensor_kinds(&self) -> Result<BTreeSet<u32>> {
+        Ok(gguf::inspect_trial(&std::fs::File::open(&self.path)?, self.proof.bytes)?.tensor_kinds)
+    }
+}
 impl Offer {
     pub fn proof(&self) -> &Proof {
         &self.0
@@ -426,12 +433,10 @@ impl Offer {
             origin.repository, origin.revision, proof.file
         );
         let path = dir.path().join(format!("{}.gguf", proof.sha256));
-        let mut out = tokio::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-            .await?;
+        let mut options = tokio::fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut out = options.create_new(true).write(true).open(&path).await?;
         let mut hash = Sha256::new();
         let mut written = 0u64;
         let files = client(true)?;

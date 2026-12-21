@@ -5,17 +5,25 @@ use kithrail_identity::{Identity, Signed};
 use kithrail_runtime::Runtime;
 use kithrail_store::Store;
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Output},
     time::Duration,
 };
 
 fn run(dir: &Path, args: &[&str]) -> Result<Output> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_kithraild"))
-        .env_clear()
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kithraild"));
+    cmd.env_clear();
+    #[cfg(windows)]
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    Ok(cmd
         .current_dir(dir)
         .arg("--home")
         .arg(dir)
@@ -116,6 +124,7 @@ fn create(db: &Store, block: bool, peer: Option<&Store>) -> Result<(Id, Id)> {
     append(Action::Validate {
         candidate: c.clone(),
         checks: vec![Finding {
+            failure: None,
             check: "scope".into(),
             proof: db.put(&p, b"private proof")?,
             passed: true,
@@ -190,7 +199,7 @@ fn blocking_review_has_a_durable_credit_record_without_approving_the_change() ->
 
 async fn wait_for_control(home: &Path) -> Result<()> {
     for _ in 0..100 {
-        if home.join("control.sock").exists() {
+        if kithrail_protocol::rpc(home, &json!({"op":"identity"})).is_ok() {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -201,7 +210,12 @@ async fn wait_for_control(home: &Path) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_can_compare_an_observation_until_its_grant_is_revoked() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let home = temp.path();
+    let profile = temp.path().join("profile");
+    #[cfg(windows)]
+    kithrail_windows::create_dir(&profile)?;
+    #[cfg(unix)]
+    fs::create_dir(&profile)?;
+    let home = profile.as_path();
     let owner = Store::open(home.join("owner.sqlite"), Identity::generate())?;
     let peer = Store::open(home.join("peer.sqlite"), Identity::generate())?;
     let (project, candidate) = create(&owner, true, Some(&peer))?;
@@ -248,7 +262,12 @@ async fn a_peer_can_compare_an_observation_until_its_grant_is_revoked() -> Resul
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_snapshot_stays_private_and_does_not_authorize_work() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let home = temp.path();
+    let profile = temp.path().join("profile");
+    #[cfg(windows)]
+    kithrail_windows::create_dir(&profile)?;
+    #[cfg(unix)]
+    fs::create_dir(&profile)?;
+    let home = profile.as_path();
     let db = Store::open(home.join("records.sqlite"), Identity::generate())?;
     let (project, candidate) = create(&db, false, None)?;
     let rt = Runtime::new(db.clone(), home.into(), None)?;
@@ -270,6 +289,9 @@ async fn signed_snapshot_stays_private_and_does_not_authorize_work() -> Result<(
     assert_eq!(summary["contributions"], 4);
     assert!(!run(home, &export)?.status.success());
     let path = home.join("work.json");
+    #[cfg(windows)]
+    kithrail_windows::check_private(&path, false)?;
+    #[cfg(unix)]
     assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
     let data = fs::read_to_string(&path)?;
     let receipt: Signed<ContributionStatement> = serde_json::from_str(&data)?;
@@ -380,13 +402,7 @@ async fn signed_snapshot_stays_private_and_does_not_authorize_work() -> Result<(
     // Optional disposable test vector for separately built protocol readers.
     // The observer and all of its records above are freshly generated fixtures.
     if let Some(output) = std::env::var_os("KITHRAIL_TEST_RECEIPT_OUT") {
-        use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(output)?
-            .write_all(data.as_bytes())?;
+        kithrail_store::save_private(Path::new(&output), data.as_bytes())?;
     }
     Ok(())
 }

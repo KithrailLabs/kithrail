@@ -12,6 +12,7 @@ pub(crate) enum Operation {
     Plan { objective: Id, revision: u32 },
     Implement { attempt: Id, score: u32 },
     Validate { candidate: Id },
+    Reproduce { candidate: Id },
     Review { candidate: Id },
     Publish { candidate: Id },
     Assist { message: Id },
@@ -23,6 +24,7 @@ impl Operation {
             Self::Plan { .. }
             | Self::Implement { .. }
             | Self::Validate { .. }
+            | Self::Reproduce { .. }
             | Self::Review { .. }
             | Self::Assist { .. }
             | Self::Discover { .. } => true,
@@ -208,6 +210,7 @@ impl Operation {
             Operation::Plan { .. } => "Planning",
             Operation::Implement { .. } => "Implementing",
             Operation::Validate { .. } => "Validating",
+            Operation::Reproduce { .. } => "Reproducing a failure",
             Operation::Review { .. } => "Reviewing",
             Operation::Publish { .. } => "Integrating",
             Operation::Assist { .. } => "Assisting",
@@ -453,6 +456,7 @@ impl Inputs {
 }
 impl Runtime {
     pub(crate) fn interrupt_obsolete(&self, p: &str) {
+        self.check_offer_access(p);
         let jobs = self
             .state
             .lock()
@@ -496,8 +500,10 @@ impl Runtime {
         }
     }
     pub(crate) fn dispatch(self: &Arc<Self>) -> Result<()> {
+        self.expire_offer();
         let (
             settings,
+            offer,
             providers,
             h,
             mut active,
@@ -509,15 +515,17 @@ impl Runtime {
         ) = {
             let mut state = self.state.lock();
             state.retry.retain(|_, until| *until > now());
-            if !state.settings.contribution.enabled
+            let rules = state.execution_rules();
+            if !rules.enabled
                 || (state.testing_hardware() && !state.trial_active())
-                || state.jobs.len() >= usize::from(state.settings.contribution.slots)
+                || state.jobs.len() >= usize::from(rules.slots)
                 || self.stop.is_cancelled()
             {
                 return Ok(());
             }
             (
-                state.settings.clone(),
+                state.dispatch_settings(),
+                state.offer.clone(),
                 state.adapters.clone(),
                 state.health.clone(),
                 state.jobs.clone(),
@@ -551,7 +559,11 @@ impl Runtime {
                 continue;
             }
             let v = self.db.view(p)?;
-            if v.paused || !a.covers(&v) || self.db.pending(p)? > 0 {
+            if v.paused
+                || !a.covers(&v)
+                || self.db.pending(p)? > 0
+                || offer.as_ref().is_some_and(|o| !o.covers(&v))
+            {
                 continue;
             }
             let charter = self.db.charter(p)?;
@@ -617,7 +629,14 @@ impl Runtime {
                     return;
                 }
                 if let Operation::Review { candidate } = &op {
-                    reviews.insert(candidate.clone(), remaining);
+                    reviews.insert(
+                        candidate.clone(),
+                        if policy.public_reviews.is_some() {
+                            remaining.min(1)
+                        } else {
+                            remaining
+                        },
+                    );
                 }
                 let agent = provider.map(|b| identity(&node, b.binding()));
                 let job = Job {
@@ -632,7 +651,9 @@ impl Runtime {
                     agent,
                     token: self.stop.child_token(),
                 };
-                if job.blocked(&settings.contribution, &h, now()).is_none() {
+                if offer.as_ref().is_none_or(|o| o.accepts(&job))
+                    && job.blocked(&settings.contribution, &h, now()).is_none()
+                {
                     // Compare suitability only inside an existing priority,
                     // workflow step and review weight. The focus policy,
                     // resource reservations and eligibility checks still win.
@@ -691,6 +712,9 @@ impl Runtime {
             let mut connections = vec![];
             for provider in providers.values() {
                 let b = provider.binding();
+                if offer.is_some() && !settings.bindings.contains_key(&b.id) {
+                    continue;
+                }
                 if delayed.contains_key(&format!("provider/{}", b.id))
                     || !providers::personal_allowed(&b.endpoint, policy, &node)
                     || !permitted(&settings, &v, b)
@@ -722,6 +746,28 @@ impl Runtime {
                 .filter(|_| ready && has_sources && compatible)
             {
                 let task = &v.tasks[&c.task];
+                if a.validation
+                    && grant.trusted
+                    && v.needs_witness(c)
+                    && !matches!(
+                        v.state(task, now()),
+                        State::Blocked | State::Superseded | State::Cancelled | State::Completed
+                    )
+                    && c.independent_witness(policy, &v.agents, &node)
+                    && inputs.candidate(&v, c)
+                    && inputs.dependencies(&v, task)
+                {
+                    add(
+                        task_rank(task, WorkStep::Validate),
+                        format!("witness/{}", c.id),
+                        Some(&c.task),
+                        None,
+                        Operation::Reproduce {
+                            candidate: c.id.clone(),
+                        },
+                    );
+                    continue;
+                }
                 if c.round != task.round
                     || !inputs.candidate(&v, c)
                     || !inputs.dependencies(&v, task)
@@ -736,6 +782,7 @@ impl Runtime {
                     Gate::Tests
                         if a.validation
                             && grant.trusted
+                            && c.independent(policy, &v.agents, &node)
                             && c.allows_validation_on(&v.agents, &node) =>
                     {
                         add(
@@ -748,7 +795,7 @@ impl Runtime {
                             },
                         );
                     }
-                    Gate::Review if grant.trusted => {
+                    Gate::Review if grant.trusted && c.independent(policy, &v.agents, &node) => {
                         let review = Operation::Review {
                             candidate: c.id.clone(),
                         };
@@ -979,9 +1026,11 @@ impl Runtime {
             let mut inner = self.state.lock();
             // Focus can change while bids are being collected. Already
             // running jobs continue, but a prior selection cannot start.
+            let rules = inner.execution_rules();
             if configuration.is_cancelled()
                 || inner.focus != focus
-                || !inner.settings.contribution.enabled
+                || !rules.enabled
+                || inner.offer.as_ref().is_some_and(|o| !o.accepts(&job))
                 || self.stop.is_cancelled()
             {
                 return Ok(());
@@ -993,7 +1042,7 @@ impl Runtime {
                 break;
             }
             if inner.testing_hardware()
-                || inner.jobs.len() >= usize::from(inner.settings.contribution.slots)
+                || inner.jobs.len() >= usize::from(rules.slots)
                 || inner
                     .jobs
                     .values()
@@ -1005,10 +1054,8 @@ impl Runtime {
                 .installation
                 .as_ref()
                 .is_some_and(|i| i.kind == "cargo" && i.project == job.project)
-                || job.conflicts(&inner.jobs, &inner.settings.contribution, &reviews)
-                || job
-                    .blocked(&inner.settings.contribution, &inner.health, now())
-                    .is_some()
+                || job.conflicts(&inner.jobs, &rules, &reviews)
+                || job.blocked(&rules, &inner.health, now()).is_some()
             {
                 continue;
             }
@@ -1092,6 +1139,7 @@ impl Runtime {
                 }
                 state.jobs.remove(&job.key);
                 state.reservations.release(&job.key);
+                state.finish_offered_job(&rt.db, &job, cancelled);
                 state.progress.remove(&job.key);
             }
             rt.bump("");

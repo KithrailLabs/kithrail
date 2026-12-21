@@ -69,7 +69,11 @@ impl Runtime {
                 )
                 .take(usize::from(rules.slots.min(rules.provider_slots.local)))
                 .count();
-            cpu_share(state.health.cores, rules.max_cpu_percent, parallel)
+            state.cap_review_threads(cpu_share(
+                state.health.cores,
+                rules.max_cpu_percent,
+                parallel,
+            ))
         };
         worker.prepare_cpu(share).await;
     }

@@ -36,3 +36,7 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+kithrail-windows.workspace = true
+windows-sys = {version="0.61.2", features=["Win32_UI_WindowsAndMessaging","Win32_Security_Credentials","Win32_Graphics_Gdi"]}

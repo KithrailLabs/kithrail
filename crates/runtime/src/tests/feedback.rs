@@ -52,6 +52,7 @@ pub(super) fn corrective_context(rt: &Runtime, mut view: View, id: &str) -> Resu
             }
             proof.reviewer = reviewer;
             item.checks.push(Finding {
+                failure: None,
                 check: check.into(),
                 passed: false,
                 proof: rt.db.put(&view.project, &serde_json::to_vec(&proof)?)?,
@@ -95,6 +96,7 @@ pub(super) fn corrective_context(rt: &Runtime, mut view: View, id: &str) -> Resu
         let bytes = serde_json::to_vec(&report)?;
         let proof = rt.db.put(&view.project, &bytes)?;
         item.checks = vec![Finding {
+            failure: None,
             check: check.name.clone(),
             passed: true,
             proof: proof.clone(),

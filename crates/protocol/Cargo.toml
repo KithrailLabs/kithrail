@@ -14,3 +14,7 @@ libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+kithrail-windows.workspace = true
+tokio.workspace = true

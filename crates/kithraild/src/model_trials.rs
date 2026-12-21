@@ -7,6 +7,31 @@ use serde_json::{Value, json};
 pub(super) enum Action {
     /// Inspect consent, cumulative download reservations, results and signed project reports.
     Show { project: String },
+    /// Ask a set of trusted operators to retest a signed comparison. Never grants compute.
+    Request {
+        project: String,
+        object: String,
+        #[arg(long, required = true)]
+        evaluator: Vec<String>,
+        /// Current panel event, required when replacing a prior request.
+        #[arg(long)]
+        previous: Option<String>,
+    },
+    /// Withdraw your own report without erasing the historical verdict.
+    Withdraw {
+        project: String,
+        object: String,
+        reason: String,
+    },
+    /// Resolve a withdrawn warning using two new independent matching trials.
+    Resolve {
+        project: String,
+        object: String,
+        withdrawal: String,
+        reason: String,
+        #[arg(long, required = true)]
+        evidence: Vec<String>,
+    },
     /// Inspect the original notices for one retained model on this computer.
     Terms { model: String },
     /// Stop new trials for this project. Existing assignments and reservations remain.
@@ -52,6 +77,27 @@ impl Action {
     pub(super) fn request(self) -> Value {
         match self {
             Self::Show { project } => json!({"op":"model_trials","project":project}),
+            Self::Request {
+                project,
+                object,
+                evaluator,
+                previous,
+            } => json!({"op":"change_trial","project":project,
+                "change":{"action":"request","object":object,"evaluators":evaluator,"previous":previous}}),
+            Self::Withdraw {
+                project,
+                object,
+                reason,
+            } => json!({"op":"change_trial","project":project,
+                "change":{"action":"withdraw","object":object,"reason":reason}}),
+            Self::Resolve {
+                project,
+                object,
+                withdrawal,
+                reason,
+                evidence,
+            } => json!({"op":"change_trial","project":project,
+                "change":{"action":"resolve","object":object,"withdrawal":withdrawal,"reason":reason,"evidence":evidence}}),
             Self::Terms { model } => json!({"op":"trial_terms","model":model}),
             Self::Disable { project, expected } => {
                 json!({"op":"set_model_trials","project":project,"expected":expected,"policy":null})

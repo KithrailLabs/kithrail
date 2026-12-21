@@ -2,9 +2,11 @@
 //! receipts stay in this node's encrypted local table, outside project events.
 use super::*;
 use kithrail_identity::Signed;
+#[cfg(unix)]
+use kithrail_inference::ollama::{Candidate, Library};
 use kithrail_inference::{
     Model, Worker, WorkerConfig, catalog,
-    ollama::{Authorized, Candidate, Library, Receipt},
+    ollama::{Authorized, Receipt},
 };
 use std::path::Path;
 
@@ -88,6 +90,7 @@ impl Settings {
     }
 }
 
+#[cfg(unix)]
 fn models_folder(selected: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = selected {
         return Ok(path);
@@ -164,6 +167,7 @@ impl Runtime {
         })
     }
 
+    #[cfg(unix)]
     fn ollama_path(&self, candidate: &Candidate) -> Result<PathBuf> {
         if candidate.built_in {
             self.model_storage(&candidate.model)
@@ -177,6 +181,7 @@ impl Runtime {
         }
     }
 
+    #[cfg(unix)]
     pub(super) async fn ollama_terms(
         &self,
         library: Option<PathBuf>,
@@ -191,6 +196,7 @@ impl Runtime {
         Ok(json!({"terms":files}))
     }
 
+    #[cfg(unix)]
     pub(super) async fn inspect_ollama(&self, library: Option<PathBuf>) -> Result<Value> {
         let revision = self.state.lock().configuration.child_token();
         let root = models_folder(library)?;
@@ -234,6 +240,7 @@ impl Runtime {
         Ok(json!({"entries":out,"memory_mib":limits.memory,"free_mib":limits.disk}))
     }
 
+    #[cfg(unix)]
     pub(super) async fn import_ollama(
         &self,
         library: Option<PathBuf>,

@@ -61,6 +61,11 @@ impl Endpoint {
                     );
                     (claude::catalog(&alias).await?, None)
                 }
+                #[cfg(windows)]
+                Endpoint::ClaudeCode { .. } => {
+                    anyhow::bail!("Connect Claude Code on a macOS or Linux execution peer")
+                }
+                #[cfg(unix)]
                 Endpoint::ClaudeCode { home } => {
                     ensure!(account == CLAUDE_PERSONAL, "wrong Claude Code account");
                     let session = kithrail_claude_code::Personal::open(home, None, 256).await?;

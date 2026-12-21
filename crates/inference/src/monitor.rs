@@ -2,10 +2,9 @@
 //! authorize background inference, including on a laptop with no active GUI.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    process::Command,
-    time::{Duration, Instant},
-};
+#[cfg(unix)]
+use std::process::Command;
+use std::time::{Duration, Instant};
 use sysinfo::{Components, Gpus, System};
 
 #[cfg(any(test, target_os = "linux"))]
@@ -265,6 +264,19 @@ impl Contribution {
         None
     }
 }
+
+#[cfg(windows)]
+pub fn inactivity() -> Option<u64> {
+    kithrail_windows::idle_seconds()
+}
+#[cfg(windows)]
+fn power() -> Option<bool> {
+    kithrail_windows::ac_power()
+}
+#[cfg(windows)]
+fn hot() -> bool {
+    false
+} // No thermal sensor. Local dispatch is disabled independently.
 
 #[cfg(target_os = "macos")]
 pub fn inactivity() -> Option<u64> {

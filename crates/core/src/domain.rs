@@ -46,6 +46,37 @@ impl Grant {
     }
 }
 
+/// The owner attests control groups using project-scoped opaque IDs.
+/// Unknown operators cannot occupy independent seats on a public project.
+/// Wallets, funding and balances have no representation in this type.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewRoster {
+    pub operators: Map<Id>,
+    pub excluded: BTreeSet<Id>,
+}
+
+impl ReviewRoster {
+    pub fn check(&self, grants: &Map<Grant>) -> Result<()> {
+        ensure!(
+            self.operators
+                .iter()
+                .all(|(id, group)| grants.contains_key(id) && valid_hash(group))
+                && self
+                    .excluded
+                    .iter()
+                    .all(|id| self.operators.values().any(|g| g == id)),
+            "choose a current member for each operator and exclude only known groups"
+        );
+        Ok(())
+    }
+    pub fn prune(&mut self, grants: &Map<Grant>) {
+        self.operators.retain(|id, _| grants.contains_key(id));
+        self.excluded
+            .retain(|group| self.operators.values().any(|g| g == group));
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
     pub version: u16,
@@ -60,6 +91,8 @@ pub struct Policy {
     pub history: Vec<Id>,
     pub key_digest: Id,
     pub allow_publish: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_reviews: Option<ReviewRoster>,
 }
 
 impl Policy {
@@ -78,6 +111,9 @@ impl Policy {
         Ok(grant)
     }
     pub fn validate(&self) -> Result<()> {
+        if let Some(roster) = &self.public_reviews {
+            roster.check(&self.grants)?;
+        }
         ensure!(
             self.version == 1 && valid_name(&self.project) && self.epoch > 0,
             "unsupported policy"
@@ -780,6 +816,9 @@ pub struct Finding {
     pub check: String,
     pub passed: bool,
     pub proof: Id,
+    /// A deterministic failure observed by the verifier outside the guest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Id>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Stage {
@@ -827,6 +866,9 @@ pub struct WorkBasis {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    ModelTrial {
+        change: crate::TrialAction,
+    },
     Project {
         spec: Box<ProjectSpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -926,6 +968,20 @@ pub enum Action {
     Validate {
         candidate: Id,
         checks: Vec<Finding>,
+    },
+    Reproduce {
+        candidate: Id,
+        observations: Vec<crate::Observation>,
+    },
+    ChallengeFinding {
+        record: Id,
+        reason: String,
+    },
+    ResolveFinding {
+        record: Id,
+        challenge: Id,
+        uphold: bool,
+        reason: String,
     },
     Review {
         candidate: Id,

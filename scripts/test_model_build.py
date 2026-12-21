@@ -63,13 +63,16 @@ class ModelBuild(unittest.TestCase):
         self.assertIn("TokenLookup::new(", (models / "quantized_qwen.rs").read_text())
         if model_build.sys.platform == "darwin":
             quantized = self.root / model_build.CANDLE_PACKAGE / "src/quantized"
-            self.assertIn(str(quantized.parents[1].resolve()), config[1])
+            self.assertIn(str(quantized.parents[1].resolve()), config[-1])
             self.assertIn("kithrail_pages::load", (quantized / "gguf_file.rs").read_text())
             self.assertEqual((quantized / "kithrail_pages.rs").read_bytes(), (self.worker / "pages.rs").read_bytes())
         self.assertEqual((models / "kithrail_lookup.rs").read_bytes(), (self.worker / "lookup.rs").read_bytes())
         (self.root / "linux").mkdir(mode=0o700)
         config = model_build.lookup_config(self.worker, self.root / "linux", offline=True, mac=False)
-        self.assertNotIn("candle-core",config[1])
+        self.assertIn("patch.crates-io.candle-core",config[-1])
+        manifest = self.root / "linux" / model_build.CANDLE_PACKAGE / "Cargo.toml"
+        self.assertIn(f'version = "={model_build.ZIP}"', manifest.read_text())
+        self.assertNotIn("kithrail_pages", (manifest.parent / "src/quantized/gguf_file.rs").read_text())
         self.assertIn("mistralrs-core",config[1])
         with self.assertRaises(FileExistsError):
             model_build.lookup_config(self.worker, self.root, offline=True)

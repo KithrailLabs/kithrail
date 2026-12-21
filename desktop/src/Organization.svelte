@@ -30,7 +30,7 @@
     <div class="row hardware">
       <span class="symbol"><Monitor size={20}/></span>
       <div class="grow"><strong>{d.health.os==='macos'?'macOS':d.health.os||'This computer'} · {d.health.arch||'Detecting'}</strong><small>{d.health.cores||'—'} cores · {Math.round(d.health.total_mib/1024)||'—'} GiB memory</small></div>
-      <Badge value={d.contribution.enabled?'online':'paused'} text={d.contribution.enabled?'Enabled':'Paused'}/>
+      <Badge value={d.contribution.enabled||d.volunteer?.active?'online':'paused'} text={d.volunteer?.active?'Volunteering':d.contribution.enabled?'Enabled':'Paused'}/>
     </div>
     <div class="line"><span>CPU utilization</span><b>{d.health.cpu_pct}%</b></div>
     <progress value={d.health.cpu_pct} max="100"></progress>
@@ -117,7 +117,9 @@
   {#if ws.pending}
     <button class="warning wide" onclick={()=>ws.open('attention')}><TriangleAlert size={16}/>{ws.pending} {ws.pending===1?'decision needs':'decisions need'} your attention <ChevronRight size={16}/></button>
   {/if}
-  {#if !ws.execute}
+  {#if d.volunteer?.active}
+    <button class="banner bare wide" onclick={()=>ws.navigate('Control center')}><Clock3 size={17}/><div class="grow">Idle compute offer · {d.volunteer.blocked??'Ready for scoped work'} · View or stop</div><ChevronRight size={15}/></button>
+  {:else if !ws.execute}
     <section class="banner">
       <div class="grow"><strong>Contributor access</strong><p>Propose work, join discussions and inspect results. Running agents on this computer requires an execution role.</p></div>
     </section>

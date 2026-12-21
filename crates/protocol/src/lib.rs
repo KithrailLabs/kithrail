@@ -3,7 +3,11 @@ pub mod prop;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(windows)]
+pub mod pipe;
 
 /// Guest and broker agree on a small fixed set of interactive methods.
 pub fn studio_read(name: &str, arguments: &serde_json::Map<String, serde_json::Value>) -> bool {
@@ -196,10 +200,31 @@ pub fn home() -> std::path::PathBuf {
             .join("kithrail")
     }
 }
+#[cfg(windows)]
+pub fn home() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("KITHRAIL_HOME") {
+        return path.into();
+    }
+    // A missing LOCALAPPDATA gives a relative path which the daemon refuses.
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
+        .join("Kithrail")
+}
+
 #[cfg(unix)]
-pub fn rpc(home: &std::path::Path, request: &serde_json::Value) -> Result<serde_json::Value> {
+fn exchange(home: &std::path::Path, body: &[u8], wait: u64) -> Result<Vec<u8>> {
     let mut s = std::os::unix::net::UnixStream::connect(home.join("control.sock"))
         .context("cannot reach kithraild")?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(wait)))?;
+    s.set_write_timeout(Some(std::time::Duration::from_secs(15)))?;
+    s.write_all(&frame(body, MAX_IPC)?)?;
+    read_frame(&mut s, MAX_IPC)
+}
+#[cfg(windows)]
+use pipe::exchange;
+
+pub fn rpc(home: &std::path::Path, request: &serde_json::Value) -> Result<serde_json::Value> {
     // Model downloads have an independent 30-minute timeout per model.
     // A slow approved team setup or VM baseline can outlive ordinary RPCs.
     let wait = match request["op"].as_str() {
@@ -208,10 +233,8 @@ pub fn rpc(home: &std::path::Path, request: &serde_json::Value) -> Result<serde_
         ) => 24_000,
         _ => 600,
     };
-    s.set_read_timeout(Some(std::time::Duration::from_secs(wait)))?;
-    s.set_write_timeout(Some(std::time::Duration::from_secs(15)))?;
-    s.write_all(&frame(&serde_json::to_vec(request)?, MAX_IPC)?)?;
-    let response: serde_json::Value = serde_json::from_slice(&read_frame(&mut s, MAX_IPC)?)?;
+    let response: serde_json::Value =
+        serde_json::from_slice(&exchange(home, &serde_json::to_vec(request)?, wait)?)?;
     if let Some(err) = response.get("error").and_then(|v| v.as_str()) {
         anyhow::bail!("{}", err)
     }

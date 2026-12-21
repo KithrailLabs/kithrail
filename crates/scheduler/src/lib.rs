@@ -123,18 +123,17 @@ pub fn experience(view: &View, agent: &Agent, domain: Option<&str>) -> Experienc
             exp.geometry.learn(a, view, !corrections.contains(&a.task));
         }
     }
-    for c in view
-        .candidates
-        .values()
-        .filter(|c| c.integrated() && relevant(&c.task))
-    {
-        for (key, vote) in &c.reviews {
+    for c in view.candidates.values().filter(|c| relevant(&c.task)) {
+        for key in c.reviews.keys() {
+            let Some(accurate) = view.review_accuracy(c, key) else {
+                continue;
+            };
             let Some(other) = view.agents.get(key) else {
                 continue;
             };
             if let Some(stats) = exp.group(agent, &id, key, other) {
                 stats.reviews += 1;
-                if vote.approve != c.reopened {
+                if accurate {
                     stats.accurate += 1;
                 }
             }

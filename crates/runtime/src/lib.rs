@@ -20,8 +20,10 @@ use std::{
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
+mod independence;
 mod providers;
 mod publishing;
+pub use independence::ReviewGroups;
 pub use providers::{ProviderSetup, Source};
 mod doctor;
 mod focus;
@@ -40,6 +42,7 @@ mod settings;
 pub use doctor::{export_worker, inspect_installation};
 mod dependencies;
 pub use settings::*;
+mod attestation;
 mod baseline;
 mod benchmark;
 mod control;
@@ -47,6 +50,7 @@ mod coordination;
 mod dashboard;
 mod execute;
 mod network;
+mod outcomes;
 mod preload;
 mod prompts;
 mod records;
@@ -56,6 +60,8 @@ mod relocation;
 mod reservations;
 mod routing;
 mod snapshot;
+mod volunteer;
+pub use volunteer::ComputeRequest;
 mod source;
 mod workflow;
 pub use control::*;
@@ -103,6 +109,7 @@ struct Progress {
     usage: Usage,
 }
 struct Inner {
+    offer: Option<volunteer::Offer>,
     installation: Option<install::Installation>,
     progress: Map<Progress>,
     inflight: std::collections::BTreeSet<Id>,
@@ -199,6 +206,7 @@ impl Runtime {
             peer: peer.map(Arc::new),
             home,
             state: Mutex::new(Inner {
+                offer: None,
                 installation: None,
                 progress: Map::new(),
                 inflight: Default::default(),
@@ -221,6 +229,7 @@ impl Runtime {
             wake: Notify::new(),
             revision: AtomicU64::new(1),
         });
+        rt.recover_offer()?;
         rt.orphans()?;
         rt.recover_trial()?;
         if let Err(error) = rt.import_introductions() {
@@ -616,9 +625,28 @@ impl Runtime {
         ensure!(policy.epoch == v.epoch, "policy is changing");
         let grant = policy.execution_grant(&self.db.identity().id(), now())?;
         let assignment = self.assigned(v)?;
-        if matches!(job.op, Operation::Validate { .. }) {
+        if let Operation::Reproduce { candidate } = &job.op {
             ensure!(
-                assignment.validation && grant.trusted,
+                v.candidates
+                    .get(candidate)
+                    .is_some_and(|c| v.needs_witness(c)
+                        && c.independent_witness(policy, &v.agents, &self.db.identity().id())),
+                "reproduction is no longer needed or requires a different witness"
+            );
+        }
+        if matches!(
+            job.op,
+            Operation::Validate { .. } | Operation::Reproduce { .. }
+        ) {
+            ensure!(
+                grant.trusted
+                    && (assignment.validation
+                        || self
+                            .state
+                            .lock()
+                            .offer
+                            .as_ref()
+                            .is_some_and(|o| o.accepts(job) && o.covers(v))),
                 "candidate validation not granted on this device"
             );
         }
@@ -683,6 +711,22 @@ impl Runtime {
                 "this operation is outside the current project access"
             );
         }
+        if let Operation::Validate { candidate } | Operation::Review { candidate } = &job.op {
+            let c = v
+                .candidates
+                .get(candidate)
+                .context("candidate is no longer available")?;
+            ensure!(
+                c.independent(policy, &v.agents, &self.db.identity().id()),
+                "review requires a different verified operator"
+            );
+            if matches!(job.op, Operation::Validate { .. }) {
+                ensure!(
+                    c.allows_validation_on(&v.agents, &self.db.identity().id()),
+                    "a different validation device is required for this change"
+                );
+            }
+        }
         if let Some(task) = job.task.as_ref() {
             let t = v.tasks.get(task).context("task removed")?;
             ensure!(
@@ -694,13 +738,21 @@ impl Runtime {
             );
         }
         let guard = self.state.lock();
-        if let Some(reason) = job.blocked(&guard.settings.contribution, &guard.health, now()) {
+        ensure!(
+            guard
+                .offer
+                .as_ref()
+                .is_none_or(|o| o.accepts(job) && o.covers(v)),
+            "outside the volunteer offer"
+        );
+        if let Some(reason) = job.blocked(&guard.execution_rules(), &guard.health, now()) {
             bail!(reason)
         }
         Ok(())
     }
 
     fn pressure(&self, mut health: Health) -> Vec<Arc<dyn Provider>> {
+        self.expire_offer();
         let mut state = self.state.lock();
         health.track_pressure(
             &state.health,
@@ -709,7 +761,8 @@ impl Runtime {
         );
         state.health = health;
         state.interrupt_unsafe_test();
-        let config = &state.settings.contribution;
+        let effective = state.execution_rules();
+        let config = &effective;
         if config.enabled
             && config.max_cpu_percent < 100
             && state.health.cpu_pct >= config.max_cpu_percent

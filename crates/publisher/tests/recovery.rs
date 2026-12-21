@@ -334,6 +334,7 @@ async fn validated_multi_repo_feature_lands_once_after_response_loss() -> Result
         evidence: "Checked source and consumer".into(),
         suggestion: None,
         reruns: vec![Finding {
+            failure: None,
             check: "compatible".into(),
             proof: digest(&("review", n)),
             passed: true,
@@ -344,6 +345,7 @@ async fn validated_multi_repo_feature_lands_once_after_response_loss() -> Result
     emit(Action::Validate {
         candidate: id.clone(),
         checks: vec![Finding {
+            failure: None,
             check: "compatible".into(),
             passed: true,
             proof,

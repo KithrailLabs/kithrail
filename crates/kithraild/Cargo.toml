@@ -31,3 +31,7 @@ tracing-subscriber.workspace = true
 kithrail-avatar.workspace = true
 
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+kithrail-windows.workspace = true
+same-file = "1"

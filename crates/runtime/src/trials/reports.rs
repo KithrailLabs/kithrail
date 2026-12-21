@@ -1,5 +1,5 @@
-//! Reports are signed project evidence. Older clients can read the short
-//! knowledge entry. New clients verify the evidence object independently.
+//! Reports are signed project evidence. Preserve pre-registry knowledge
+//! entries. Resolve new typed references to independent signed objects.
 //! Never trust a title, reported score, or model name as execution authority.
 use super::*;
 use hub::Pin;
@@ -7,8 +7,80 @@ use kithrail_identity::Signed;
 
 const DOMAIN: &str = "kithrail/model-comparison/cpu/v1";
 const TITLE: &str = "Local model comparison";
-const LIMIT: u32 = 4096;
+const LIMIT: u32 = 16 * 1024;
 const AGE: u64 = 60 * 24 * 3600;
+mod panel;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Conditions {
+    runtime: Id,
+    arch: Id,
+    threads: u8,
+    model_arch: Id,
+    tensor_kinds: BTreeSet<u32>,
+    context: u32,
+    ram_mib: u32,
+    licenses: Vec<(String, Id, ModelLicense, Id)>,
+}
+impl Conditions {
+    pub(super) fn read(trial: &hub::Trial) -> Result<Self> {
+        let candidate = trial.authorized.candidate();
+        trial.proof.verify(candidate)?;
+        Ok(Self {
+            runtime: format!("mistralrs-0.8.1-cpu-{}", env!("CARGO_PKG_VERSION")),
+            arch: std::env::consts::ARCH.into(),
+            threads: 2,
+            model_arch: candidate.architecture.clone(),
+            tensor_kinds: trial.tensor_kinds()?,
+            context: candidate.model.context,
+            ram_mib: candidate.model.ram_mib,
+            licenses: trial
+                .proof
+                .chain
+                .iter()
+                .map(|c| {
+                    (
+                        c.repository.clone(),
+                        c.revision.clone(),
+                        c.license,
+                        c.sha256.clone(),
+                    )
+                })
+                .collect(),
+        })
+    }
+    fn check(&self, pin: &Pin) -> bool {
+        valid_name(&self.runtime)
+            && valid_name(&self.arch)
+            && valid_name(&self.model_arch)
+            && self.threads == 2
+            && (2048..=8192).contains(&self.context)
+            && self.ram_mib > 0
+            && !self.tensor_kinds.is_empty()
+            && self
+                .tensor_kinds
+                .iter()
+                .all(|k| matches!(k,0..=3|6..=15|30))
+            && self
+                .licenses
+                .first()
+                .is_some_and(|(repo, rev, _, _)| repo == &pin.repository && rev == &pin.revision)
+            && self.licenses.len() <= 16
+            && self.licenses.iter().all(|(repo, rev, license, sha)| {
+                repo.split_once('/').is_some_and(|(publisher, model)| {
+                    hub::publisher(publisher)
+                        && model.len() <= 128
+                        && model
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                }) && rev.len() == 40
+                    && rev.bytes().all(|c| c.is_ascii_hexdigit())
+                    && *license == pin.license
+                    && valid_hash(sha)
+            })
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,8 +93,32 @@ pub(super) struct Report {
     pub pin: Pin,
     score: Score,
     incumbent: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conditions: Option<Conditions>,
 }
 impl Report {
+    fn memory_floor(&self) -> u64 {
+        let download = (self.pin.bytes * 5).div_ceil(4 * MIB) + 1024;
+        download
+            .max(self.score.peak_mib)
+            .max(self.conditions.as_ref().map_or(0, |c| u64::from(c.ram_mib)))
+    }
+    fn key(&self) -> TrialKey {
+        TrialKey {
+            weights: self.pin.sha256.clone(),
+            manifest: self.pin.manifest_sha256.clone(),
+            suite: self.suite.clone(),
+            skill: self.skill.name().into(),
+        }
+    }
+    fn stamp(&self, object: Id) -> TrialStamp {
+        TrialStamp {
+            key: self.key(),
+            object,
+            correct: self.score.correct,
+            unsafe_approval: self.score.unsafe_approval,
+        }
+    }
     fn verify(record: Signed<Self>, policy: &Policy, at: u64) -> Result<Self> {
         let value = &record.value;
         record.verify(DOMAIN, &value.node)?;
@@ -34,7 +130,11 @@ impl Report {
                 && value.suite == probes::suite()
                 && value.at <= at.saturating_add(60)
                 && at.saturating_sub(value.at) <= AGE
-                && value.score.correct <= 6
+                && value.score.consistent(value.skill)
+                && value
+                    .conditions
+                    .as_ref()
+                    .is_none_or(|c| value.score.cases.is_some() && c.check(&value.pin))
                 && value.incumbent <= 6
                 && value.score.millis <= 240_000
                 && value.score.peak_mib <= 4_194_304
@@ -43,6 +143,7 @@ impl Report {
         );
         Ok(record.value)
     }
+    #[cfg(test)]
     fn note(&self, object: Id) -> Note {
         Note {
             title: TITLE.into(),
@@ -102,43 +203,39 @@ impl Runtime {
         if !policy.try_reports {
             return Ok(None);
         }
-        let reports = self.reports(v)?;
+        let evidence = self.comparisons(v)?;
         let node = self.db.identity().id();
+        let charter = self.db.charter(&v.project)?;
+        let p = charter.current();
+        let own = p.evaluator(&node, now());
+        let memory = {
+            let state = self.state.lock();
+            state
+                .health
+                .free_mib
+                .saturating_sub(u64::from(state.settings.contribution.min_free_mib))
+        };
+        // Filter the complete comparison, never drop a dissenting vote
+        // just because the computer that reported it used more memory.
+        let reports = evidence
+            .rows
+            .iter()
+            .filter(|(k, seats)| {
+                !evidence.excluded(k) && seats.values().all(|(_, r)| r.memory_floor() <= memory)
+            })
+            .flat_map(|(_, seats)| seats.values())
+            .filter(|(_, r)| p.evaluator(&r.node, now()) != own)
+            .map(|(_, r)| r.clone())
+            .collect::<Vec<_>>();
         Ok(ranked(
             &reports, &node, policy, licenses, excluded, available, eligible,
         )
         .cloned())
     }
 
+    #[cfg(test)]
     pub(super) fn reports(&self, v: &View) -> Result<Vec<Report>> {
-        let charter = self.db.charter(&v.project)?;
-        let mut known = BTreeSet::new();
-        let mut reports = Vec::new();
-        let at = now();
-        for note in v
-            .note_order
-            .iter()
-            .rev()
-            .filter_map(|id| v.knowledge.get(id))
-            .filter(|note| note.title == TITLE && note.evidence.len() == 1)
-            .take(32)
-        {
-            let key = &note.evidence[0];
-            let Ok(bytes) = self.db.small_object(&v.project, key, LIMIT) else {
-                continue;
-            };
-            let Ok(signed) = serde_json::from_slice::<Signed<Report>>(&bytes) else {
-                continue;
-            };
-            let Ok(report) = Report::verify(signed, charter.current(), at) else {
-                continue;
-            };
-            // A copied report is never an independent observation.
-            if known.insert((report.node.clone(), report.pin.sha256.clone(), report.skill)) {
-                reports.push(report);
-            }
-        }
-        Ok(reports)
+        Ok(self.comparisons(v)?.active().cloned().collect())
     }
 
     pub(super) fn report_trial(
@@ -162,6 +259,7 @@ impl Runtime {
             pin: proof.pin()?,
             score: row.score.context("No benchmark result")?,
             incumbent: row.incumbent,
+            conditions: row.conditions.clone(),
         };
         let signed = signer.sign(DOMAIN, data);
         let bytes = serde_json::to_vec(&signed)?;
@@ -181,14 +279,16 @@ impl Runtime {
         self.db.append_from_local::<Map<Grant>>(
             &v.project,
             GRANTS,
-            Action::Knowledge {
-                note: record.note(object),
+            Action::ModelTrial {
+                change: TrialAction::Record {
+                    stamp: record.stamp(object),
+                },
             },
             |current, all| {
                 ensure!(
                     !current.paused
                         && all.get(&v.project) == Some(grant)
-                        && scope(current, &state.settings) == grant.scope
+                        && grant_scope(current, &state.settings, &grant.policy) == grant.scope
                         && !token.is_cancelled(),
                     "The trial policy changed"
                 );
@@ -210,7 +310,7 @@ fn ranked<'a>(
     available: u64,
     eligible: impl Fn(Skill) -> bool,
 ) -> Option<&'a Report> {
-    // At most 32 deduplicated observations from verified project evidence.
+    // Bounded, deduplicated observations from verified project evidence.
     reports
         .iter()
         .filter(|r| eligible(r.skill) && r.suitable(node, policy, licenses, excluded, available))
@@ -237,7 +337,7 @@ fn ranked<'a>(
 mod tests {
     use super::*;
     use kithrail_identity::Identity;
-    fn report(signer: &Identity, project: &str) -> Report {
+    pub(super) fn report(signer: &Identity, project: &str) -> Report {
         Report {
             node: signer.id(),
             project: project.into(),
@@ -258,6 +358,7 @@ mod tests {
                 ..Default::default()
             },
             incumbent: 4,
+            conditions: None,
         }
     }
     #[test]

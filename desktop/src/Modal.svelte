@@ -14,7 +14,6 @@
   import ProjectFocus from './ProjectFocus.svelte';
   import ModelLicenses from './ModelLicenses.svelte';
   import Ollama from './Ollama.svelte';
-  import ModelTrials from './ModelTrials.svelte';
   import NodeForms from './NodeForms.svelte';
   import Details from './Details.svelte';
   import Search from './Search.svelte';
@@ -63,7 +62,14 @@
       {:else if kind==='guide'}<Guide {ws}/>
       {:else if kind==='allocation'}<ProjectFocus {ws}/>
       {:else if kind==='licenses'}<ModelLicenses {ws}/>
-      {:else if kind==='trials'}<ModelTrials {ws}/>
+      {:else if kind==='trials'}
+        {#await import('./ModelTrials.svelte')}
+          <p role="status">Opening model discovery…</p>
+        {:then discovery}
+          <discovery.default {ws}/>
+        {:catch}
+          <p role="alert">Model discovery could not load. Close this dialog and reopen the dashboard.</p>
+        {/await}
       {:else if kind==='ollama'}<Ollama {ws}/>
       {:else if kind==='cargo'}<Cargo {ws}/>
       {:else if kind==='revisions'}<Revisions {ws}/>

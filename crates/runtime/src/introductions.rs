@@ -5,14 +5,11 @@
 use super::*;
 use kithrail_protocol::rpc;
 use kithrail_providers::{Adapter, Binding, CLAUDE_PERSONAL, Payment, Stream};
-use std::{
-    collections::BTreeSet,
-    fs::{self, File},
-    io::Read,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::Path,
-    sync::atomic::AtomicBool,
-};
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::{collections::BTreeSet, fs, io::Read, path::Path, sync::atomic::AtomicBool};
 use tokio::time::timeout;
 
 const DOMAIN: &str = "kithrail/personal-introduction/v1";
@@ -52,12 +49,14 @@ struct NameReceipt {
 fn read_receipt(path: &Path) -> Result<String> {
     private(path, false)?;
     let mut encrypted = String::new();
-    File::options()
+    #[cfg(windows)]
+    let file = kithrail_windows::read_private(path)?;
+    #[cfg(unix)]
+    let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?
-        .take(MAX_RECEIPT + 1)
-        .read_to_string(&mut encrypted)?;
+        .open(path)?;
+    file.take(MAX_RECEIPT + 1).read_to_string(&mut encrypted)?;
     ensure!(
         encrypted.len() <= MAX_RECEIPT as usize,
         "oversized profile receipt"
@@ -98,6 +97,11 @@ fn account(provider: &str) -> Result<&'static str> {
     }
 }
 
+#[cfg(windows)]
+fn private(path: &Path, directory: bool) -> Result<()> {
+    Ok(kithrail_windows::check_private(path, directory)?)
+}
+#[cfg(unix)]
 fn private(path: &Path, directory: bool) -> Result<()> {
     let meta = path.symlink_metadata()?;
     ensure!(
@@ -116,6 +120,9 @@ fn private(path: &Path, directory: bool) -> Result<()> {
 fn inbox(home: &Path) -> Result<PathBuf> {
     let dir = home.join(INBOX);
     if !dir.try_exists()? {
+        #[cfg(windows)]
+        kithrail_windows::create_dir(&dir)?;
+        #[cfg(unix)]
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
     }
     private(&dir, true)?;
@@ -213,6 +220,9 @@ pub async fn introduce(
     ensure!(valid_name(project), "invalid project");
     let alias = account(provider)?;
     let dir = inbox(home)?;
+    #[cfg(windows)]
+    let lock = kithrail_windows::open_lock(&dir.join("lock"))?;
+    #[cfg(unix)]
     let lock = File::options()
         .read(true)
         .write(true)

@@ -236,13 +236,14 @@ impl Runtime {
                 let endpoint = &member.device.endpoint;
                 let online = key == node
                     || links.values().any(|l| {
-                        l.endpoint == *endpoint
+                        l.project == *p
+                            && l.endpoint == *endpoint
                             && l.online
                             && now().saturating_sub(l.last_sync) < 60
                     });
                 let last = links
                     .values()
-                    .filter(|l| l.endpoint == *endpoint)
+                    .filter(|l| l.project == *p && l.endpoint == *endpoint)
                     .map(|l| l.last_sync)
                     .max()
                     .unwrap_or_default();
@@ -380,6 +381,7 @@ impl Runtime {
                 .get(&v.project)
                 .is_some_and(|a| a.replicated_input)
                 && !inputs.snapshot(v);
+            let executing = self.state.lock().dispatch_settings();
             let reviews = review::ReviewContext {
                 dispatch_hold,
                 compatible,
@@ -388,10 +390,10 @@ impl Runtime {
                 node: &node,
                 policy: selected_policy.as_ref().context("missing project policy")?,
                 view: v,
-                settings: &settings,
+                settings: &executing,
                 jobs: &jobs,
                 remaining: reservations
-                    .remaining(reservations::Load::available(&settings, &health)),
+                    .remaining(reservations::Load::available(&executing, &health)),
                 retry: &retry,
                 links: &links,
                 health: &health,
@@ -669,6 +671,11 @@ impl Runtime {
             }
             let agent = identity(&node, b);
             let budget = allowances[id];
+            let funding_hold = if !budget.directed && !b.disabled {
+                exposure(&self.db, b, true).err().map(|e| e.to_string())
+            } else {
+                None
+            };
             let personal_blocked = selected_policy
                 .as_ref()
                 .is_some_and(|p| !providers::personal_allowed(&b.endpoint, p, &node));
@@ -691,7 +698,7 @@ impl Runtime {
                 .and_then(|p| p.retry_threads());
             let retry_at = retry.get(&format!("provider/{id}")).filter(|t| **t > now());
             bindings.push(json!({"retry_at":retry_at,"retry_threads":retry_threads,"id":id,"agent":agent,"registered":registered,"provider":b.endpoint.kind(),"model":b.model,"family":b.family,"context":b.context,
-                "personal_blocked":personal_blocked,"skills":local_roles,"benchmark":self.measurement(&b.endpoint)?,
+                "personal_blocked":personal_blocked,"funding_hold":funding_hold,"skills":local_roles,"benchmark":self.measurement(&b.endpoint)?,
                 "review_benchmark":self.review_measurement(&b.endpoint)?,"gpu":matches!(&b.endpoint,Endpoint::Local{worker} if worker.gpu),"disabled":b.disabled,"account":b.payment.account(),"budget":budget.general,"directed_budget":budget.directed,
                 "load_ms":workers.get(id).map(|(_,millis)|*millis),"available":available.get(id),"projects":b.projects}));
         }
@@ -825,6 +832,14 @@ impl Runtime {
             .as_ref()
             .map(|v| goals::resumptions(v, &states, compact, focus))
             .unwrap_or_default();
+        let confirmations = selected_view
+            .as_ref()
+            .and_then(|v| kithrail_sync::confirmations(&self.db, v).ok())
+            .unwrap_or_default();
+        let integrity = selected_view
+            .as_ref()
+            .and_then(|v| kithrail_sync::last_integrity(&self.db, v));
+        let referenced_files = selected_view.as_ref().map_or(0, |v| Store::live(v).len());
         let passed = if compact {
             selected_view
                 .as_mut()
@@ -837,6 +852,17 @@ impl Runtime {
             .as_ref()
             .map(|v| self.intake_status(v))
             .transpose()?;
+        // Project history can contain many thousands of trial stamps and
+        // reproduction records. The dashboard carries bounded summaries.
+        let comparisons = selected_view
+            .as_ref()
+            .map(|view| self.trial_report(view, &settings))
+            .transpose()?;
+        if let Some(view) = selected_view.as_mut() {
+            view.trials.clear();
+            view.evaluation_panels.clear();
+            view.reproductions.clear();
+        }
         let mut dashboard = json!({
             "compact":compact,"focus":focus,"project_focus":project_focus,"passed_checks":passed,
             "publication":publication,"validation_queue":validation_queue,"review_queue":review_queue,"pending_evidence":pending_evidence,"version":1,"release":env!("CARGO_PKG_VERSION"),"revision":self.revision(),"time":now(),"device":self.db.identity().device(),"network":self.peer.is_some(),
@@ -851,10 +877,14 @@ impl Runtime {
         dashboard["personal_providers"] = json!(["codex", "claude"]);
         dashboard["fit"] = json!(fit);
         dashboard["local_team"] = json!(team);
-        if let Some(view) = &selected_view {
-            dashboard["model_trials"] = self.trial_report(view, &settings)?;
+        if let Some(summary) = comparisons {
+            dashboard["model_trials"] = summary;
         }
         dashboard["intake"] = json!(intake);
+        dashboard["volunteer"] = self.offer_status()?;
+        dashboard["confirmations"] = json!(confirmations);
+        dashboard["integrity"] = json!(integrity);
+        dashboard["referenced_files"] = json!(referenced_files);
         dashboard["peer_work"] = json!(peer_work);
         dashboard["goal_status"] = json!(goal_status);
         dashboard["resumptions"] = json!(resumptions);
@@ -899,6 +929,10 @@ impl Runtime {
         config.check()?;
         let (mut settings, revision) = {
             let mut state = self.state.lock();
+            ensure!(
+                state.offer.is_none(),
+                "end the temporary compute offer before changing limits"
+            );
             ensure!(
                 expected.is_none_or(|hash| hash == state.settings.limits_hash()),
                 "this device’s limits changed. Reopen the form to review current settings"
@@ -1025,6 +1059,23 @@ impl HistoryRow {
                 task(&v.attempts.get(&attempt)?.task)
             ),
             Validate { candidate: k, .. } => format!("Validation recorded · {}", candidate(&k)),
+            Reproduce { candidate: k, .. } => {
+                format!("Independent rerun recorded · {}", candidate(&k))
+            }
+            ChallengeFinding { .. } => "Finding challenged".into(),
+            ModelTrial { change } => match change {
+                TrialAction::Record { .. } => "Recorded model comparison",
+                TrialAction::Withdraw { .. } => "Model report withdrawn",
+                TrialAction::Request { .. } => "Independent model trials requested",
+                TrialAction::Resolve { .. } => "Model warning reconsidered",
+            }
+            .into(),
+            ResolveFinding { uphold, .. } => if uphold {
+                "Finding upheld"
+            } else {
+                "Finding withdrawn"
+            }
+            .into(),
             Review { candidate: k, .. } => format!("Review recorded · {}", candidate(&k)),
             VisualAssessment {
                 candidate: k,

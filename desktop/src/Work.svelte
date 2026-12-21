@@ -5,6 +5,7 @@
   import Portrait from './Portrait.svelte';
   import Badge from './Badge.svelte';
   import GoalProgress from './GoalProgress.svelte';
+  import Outcome from './Outcome.svelte';
   import TaskCard from './TaskCard.svelte';
   import { ListTree, ArrowUpRight, UsersRound, Search, ChevronRight, GitMerge, CheckCheck, ShieldCheck, CircleAlert,
     MessageCircle, Network, CornerDownRight, PanelsTopLeft, List, CircleDashed, PencilRuler, RotateCcw } from '@lucide/svelte';
@@ -91,6 +92,7 @@
           {:else}<Badge value="blocked" text="Budget unavailable"/>{/if}
         {/if}
       </div>
+      {#if b.funding_hold&&b.projects.includes(ws.project)}<small class="amber">{label(b.provider)} · {b.funding_hold}</small>{/if}
     {:else}
       <p>Connect the bundled local model from a project. Use Connect provider to add a project-approved account on this computer.</p>
     {/each}
@@ -115,6 +117,12 @@
       <button class:selected={list} title="List" aria-label="List" onclick={()=>list=true}><List size={16}/></button>
     </div>
   </div>
+  {#if ws.objectives.length}
+    {@const focus=objective||ws.objectives[0].id}
+    {#key ws.project+focus+(view?.objectives[focus]?.revision??0)}
+      <Outcome {ws} objective={focus}/>
+    {/key}
+  {/if}
   {#if objective && view?.objectives[objective] && (view.goals?.[objective] || ws.manage)}
     <div class="panel row">
       <div class="grow">

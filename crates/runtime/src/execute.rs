@@ -1,4 +1,5 @@
 mod feedback;
+pub(super) mod findings;
 mod rebase;
 mod recovery;
 mod review_checkpoint;
@@ -206,7 +207,12 @@ impl Runtime {
     }
     async fn guest(&self, job: &Job, v: &View, tree: Option<&Tree>) -> Result<Session> {
         self.permitted(job, v)?;
-        let vm = self.settings().vm.context("no isolated guest configured")?;
+        let vm = self
+            .state
+            .lock()
+            .dispatch_settings()
+            .vm
+            .context("no isolated guest configured")?;
         let planning = matches!(
             job.op,
             Operation::Plan { .. } | Operation::Assist { .. } | Operation::Discover { .. }
@@ -460,6 +466,9 @@ impl Runtime {
             }
             Operation::Validate { candidate } => {
                 self.validate(job, &v, &v.candidates[candidate]).await
+            }
+            Operation::Reproduce { candidate } => {
+                self.reproduce(job, &v, &v.candidates[candidate]).await
             }
             Operation::Review { candidate } => self.review(job, &v, &v.candidates[candidate]).await,
             Operation::Publish { candidate } => {
@@ -1520,6 +1529,7 @@ impl Runtime {
             let passed = goals::verify_report(v, c, &report).is_ok();
             let proof = self.db.put(&v.project, &serde_json::to_vec(&report)?)?;
             checks.push(Finding {
+                failure: findings::failure(&v.spec, c, &report)?,
                 check: report.check,
                 passed,
                 proof,
@@ -1536,6 +1546,7 @@ impl Runtime {
             }
             let proof = self.db.put(&v.project, &serde_json::to_vec(&record)?)?;
             checks.push(Finding {
+                failure: None,
                 check: "scope".into(),
                 passed: record["accepted"] == true,
                 proof,
@@ -1546,9 +1557,8 @@ impl Runtime {
             .filter(|f| !f.passed)
             .map(|f| f.check.clone())
             .collect::<Vec<_>>();
-        self.permitted(job, &self.db.view(&v.project)?)?;
-        self.event(
-            &v.project,
+        self.commit_check(
+            job,
             Action::Validate {
                 candidate: c.id.clone(),
                 checks,
@@ -1654,6 +1664,7 @@ impl Runtime {
             }
             let proof = self.db.put(&v.project, &serde_json::to_vec(&report)?)?;
             reruns.push(Finding {
+                failure: findings::failure(&v.spec, c, &report)?,
                 check: report.check.clone(),
                 passed,
                 proof,
@@ -1780,8 +1791,8 @@ impl Runtime {
             return Ok(());
         }
         let receipt = assessment.evidence;
-        self.event(
-            &v.project,
+        self.commit_check(
+            job,
             Action::Review {
                 candidate: c.id.clone(),
                 reviewer: job.worker()?.into(),

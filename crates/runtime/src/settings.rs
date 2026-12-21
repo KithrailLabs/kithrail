@@ -480,6 +480,10 @@ impl Runtime {
         );
         let mut inner = self.state.lock();
         ensure!(
+            inner.offer.is_none(),
+            "end the temporary compute offer before changing device settings"
+        );
+        ensure!(
             !prior.is_cancelled() && expected.is_none_or(|token| !token.is_cancelled()),
             "node settings changed during setup"
         );
@@ -519,6 +523,7 @@ impl Runtime {
     /// Other projects may keep running on the same model.
     pub fn detach(&self, project: &str, binding: Option<&str>) -> Result<()> {
         let mut state = self.state.lock();
+        state.close_offer(&self.db, "Local access withdrawn")?;
         let mut updated = state.settings.clone();
         ensure!(
             updated.projects.contains_key(project),
@@ -605,6 +610,7 @@ impl Runtime {
         self.sources.clear();
         state.configuration = CancellationToken::new();
         state.settings.contribution.enabled = false;
+        let offer_result = state.close_offer(&self.db, "Stopped by device owner");
         for job in state.jobs.values() {
             job.token.cancel();
         }
@@ -617,7 +623,7 @@ impl Runtime {
             });
         }
         self.bump("");
-        Ok(())
+        offer_result
     }
     pub(crate) fn assigned(&self, v: &View) -> Result<Assignment> {
         let a = self

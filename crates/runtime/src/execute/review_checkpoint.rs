@@ -20,7 +20,7 @@ pub(super) struct Slot {
 
 impl Slot {
     pub(super) fn new(rt: &Runtime, job: &Job, v: &View, c: &Candidate) -> Result<Self> {
-        let settings = rt.settings();
+        let settings = rt.state.lock().dispatch_settings();
         let vm = settings.vm.context("no isolated guest configured")?;
         let image = kithrail_isolation::hash_path(&vm.image.join("image.json"))?;
         let helper = kithrail_isolation::hash_path(&vm.helper)?;
@@ -128,6 +128,7 @@ mod tests {
             slot.save(
                 &db,
                 &[Finding {
+                    failure: None,
                     passed: true,
                     proof,
                     check: r.check.clone(),

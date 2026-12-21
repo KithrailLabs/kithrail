@@ -699,6 +699,8 @@ mod onboarding;
 mod persistence;
 pub(crate) mod publication;
 mod registry;
+mod search;
+mod volunteers;
 mod weight_licenses;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
@@ -896,6 +898,7 @@ async fn correction_trial(exercise: Exercise) -> Result<()> {
                 mixed::check_admission(&peers, &p).await?;
             }
             let mut last = String::new();
+            let mut last_diagnostic = std::time::Instant::now();
             loop {
                 let v = owner.db.view(&p)?;
                 let gates = v
@@ -907,6 +910,15 @@ async fn correction_trial(exercise: Exercise) -> Result<()> {
                 if last != line {
                     println!("{line}");
                     last = line;
+                    last_diagnostic = std::time::Instant::now();
+                } else if last_diagnostic.elapsed() >= Duration::from_secs(30) {
+                    for (index, peer) in peers.iter().enumerate() {
+                        let d=peer.dashboard(Some(&p))?;
+                        println!("peer {index} jobs={} reviews={} holds={} sync={} agents={}",
+                            d["jobs"],d["review_queue"],d["blocked"],d["peers"],
+                            d["view"]["agents"].as_object().map_or(0,|map|map.len()));
+                    }
+                    last_diagnostic=std::time::Instant::now();
                 }
                 if automatic {
                     if let Some(c) = v.candidates.values().find(|c| c.published) {
@@ -3306,6 +3318,7 @@ fn candidate_selection(high_risk: bool) -> Result<()> {
         Action::Validate {
             candidate: candidate.into(),
             checks: vec![Finding {
+                failure: None,
                 check: "scope".into(),
                 passed: true,
                 proof: proof.clone(),

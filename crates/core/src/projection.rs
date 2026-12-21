@@ -180,6 +180,24 @@ impl Candidate {
                     .iter()
                     .all(|id| agents.get(id).is_some_and(|a| a.node != node))
     }
+    /// Public pilots require a distinct attested operator for each technical
+    /// seat, including the validator. Ordinary teams retain agent-level review.
+    pub fn independent(&self, policy: &Policy, agents: &Map<Agent>, node: &str) -> bool {
+        let Some(roster) = &policy.public_reviews else {
+            return true;
+        };
+        let Some(group) = roster.operators.get(node) else {
+            return false;
+        };
+        let separate = |other: &str| roster.operators.get(other).is_some_and(|g| g != group);
+        !roster.excluded.contains(group)
+            && self.validator.as_deref().is_none_or(separate)
+            && self
+                .authors
+                .iter()
+                .chain(self.reviews.keys())
+                .all(|id| agents.get(id).is_some_and(|agent| separate(&agent.node)))
+    }
     pub fn integrated(&self) -> bool {
         self.published || !self.adopted.is_empty()
     }
@@ -383,6 +401,12 @@ pub struct View {
     pub project_paused: bool,
     #[serde(default)]
     pub organization_paused: bool,
+    /// Last accepted control event in each scope. Repeating a pause starts
+    /// a new delivery round even when the effective flag is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_control: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_control: Option<Id>,
     pub snapshot: Option<Snapshot>,
     /// Accepted, repository-changing publications after the last explicit
     /// specification edit. A signed snapshot may precede some of these.
@@ -409,6 +433,12 @@ pub struct View {
     pub agents: Map<Agent>,
     pub attempts: Map<Attempt>,
     pub candidates: Map<Candidate>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub reproductions: Map<crate::Reproduction>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub trials: Map<crate::TrialEntry>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub evaluation_panels: Map<crate::EvaluationPanel>,
     pub messages: Vec<Message>,
     pub knowledge: Map<Note>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -472,6 +502,16 @@ impl View {
         use DecisionLimit::*;
         let mut provisional = false;
         for id in &note.links {
+            if let Some(run) = self.reproductions.values().find(|run| run.event == *id)
+                && run
+                    .findings
+                    .iter()
+                    .any(|f| note.evidence.contains(&f.observation.proof) && !f.credited())
+            {
+                return Some(Historical(
+                    "The linked reproduction is disputed, duplicated or unconfirmed",
+                ));
+            }
             if self.conflicts.contains_key(id) {
                 return Some(Historical("A competing change superseded this decision"));
             }
@@ -899,7 +939,7 @@ impl View {
         o.planned = true;
         Ok(())
     }
-    fn current(&self, candidate: &str) -> Result<&Candidate> {
+    pub(crate) fn current(&self, candidate: &str) -> Result<&Candidate> {
         let c = self
             .candidates
             .get(candidate)
@@ -917,11 +957,11 @@ impl View {
         for c in self
             .candidates
             .values()
-            .filter(|c| c.integrated() && self.tasks[&c.task].work.domain == domain)
+            .filter(|c| self.tasks[&c.task].work.domain == domain)
         {
-            if let Some(v) = c.reviews.get(agent) {
+            if let Some(accurate) = self.review_accuracy(c, agent) {
                 total += 1;
-                if v.approve != c.reopened {
+                if accurate {
                     correct += 1
                 }
             }
@@ -999,6 +1039,10 @@ impl View {
                 matches!(
                     &e.action,
                     Objective { .. }
+                        | ChallengeFinding { .. }
+                        | ModelTrial {
+                            change: crate::TrialAction::Withdraw { .. }
+                        }
                         | Plan { .. }
                         | Knowledge { .. }
                         | Mention { .. }
@@ -1009,6 +1053,7 @@ impl View {
             );
         }
         match &e.action {
+            ModelTrial { change } => self.apply_trial(id, e, p, change)?,
             Project { spec, previous } => {
                 ensure!(
                     e.author == p.owner || publisher,
@@ -1534,6 +1579,25 @@ impl View {
                 a.usage = usage.clone();
                 self.candidates.insert(key, c);
             }
+            Reproduce {
+                candidate,
+                observations,
+            } => {
+                self.reproduce(id, e, p, candidate, observations)?;
+            }
+            ChallengeFinding { record, reason } => self.challenge(id, e, record, reason)?,
+            ResolveFinding {
+                record,
+                challenge,
+                uphold,
+                reason,
+            } => {
+                ensure!(
+                    grant.maintain(),
+                    "only a maintainer can resolve a challenge"
+                );
+                self.resolve(id, e, record, challenge, *uphold, reason)?;
+            }
             Validate { candidate, checks } => {
                 let c = self.current(candidate)?;
                 ensure!(
@@ -1541,15 +1605,16 @@ impl View {
                     "validation unavailable"
                 );
                 ensure!(
-                    c.allows_validation_on(&self.agents, &e.author),
-                    "high-risk changes require a different validation node"
+                    c.allows_validation_on(&self.agents, &e.author)
+                        && c.independent(p, &self.agents, &e.author),
+                    "high-risk changes require a different validation node and public projects require an independent operator"
                 );
                 let unique: BTreeSet<_> = checks.iter().map(|f| &f.check).collect();
                 ensure!(
                     unique.len() == checks.len()
-                        && checks
-                            .iter()
-                            .all(|f| valid_name(&f.check) && valid_hash(&f.proof))
+                        && checks.iter().all(|f| valid_name(&f.check)
+                            && valid_hash(&f.proof)
+                            && f.valid_failure(&self.spec))
                         && self.spec.checks.iter().all(|r| unique.contains(&r.name)),
                     "missing required evidence"
                 );
@@ -1574,6 +1639,10 @@ impl View {
                 ensure!(
                     !c.authors.contains(reviewer) && !c.reviews.contains_key(reviewer),
                     "self or duplicate review"
+                );
+                ensure!(
+                    c.independent(p, &self.agents, &e.author),
+                    "public reviews require a new, independent operator"
                 );
                 ensure!(
                     review_evidence(&self.tasks[&c.task].work, evidence)
@@ -1604,6 +1673,7 @@ impl View {
                         && self.spec.checks.iter().all(|c| checks.contains(&c.name))
                         && reruns.iter().all(|f| valid_hash(&f.proof)
                             && proofs.insert(&f.proof)
+                            && f.valid_failure(&self.spec)
                             && (f.passed || *blocking)),
                     "independent reruns must cover every check and identify all failures"
                 );
@@ -2042,6 +2112,7 @@ impl View {
             }
             Pause { paused } => {
                 ensure!(grant.maintain(), "insufficient permission");
+                self.project_control = Some(id.into());
                 self.project_paused = *paused;
                 self.paused = self.project_paused || self.organization_paused;
             }
@@ -2055,6 +2126,7 @@ impl View {
                     self.project_paused = self.paused;
                 }
                 self.organization_paused = *paused;
+                self.organization_control = Some(id.into());
                 self.paused = self.project_paused || self.organization_paused;
             }
             Question { task, round, text }

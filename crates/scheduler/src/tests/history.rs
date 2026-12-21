@@ -42,6 +42,7 @@ fn recorded() -> (View, Agent) {
         risk: Risk::Routine,
         created: 13,
         checks: vec![Finding {
+            failure: None,
             check: "test".into(),
             passed: false,
             proof: "d".repeat(64),

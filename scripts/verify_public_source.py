@@ -19,6 +19,7 @@ import tempfile
 # These are original assets, reviewed visually and by byte digest. A changed
 # image needs a new visual review, including its metadata.
 ARTWORK = {
+    "desktop/src-tauri/icons/icon.ico": "66efd91467c90f73cdeeb53b1c512d8c355b202d88dc5801c3a8fc35273409b4",
     "desktop/src-tauri/icons/icon.png": "3b9bc90982f0b08bdd747b6c39c44321086b669e48799972e8666e90b7d0579a",
     "docs/images/kithrail-network.png": "89dc6f06b7e0e506f93c6becd48332b468b24b07ed302abf8f17865e54b6371a",
 }

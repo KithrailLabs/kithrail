@@ -4,10 +4,7 @@ use anyhow::{Context, Result, ensure};
 use kithrail_protocol::{home, rpc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    path::PathBuf,
-    process::{Command, Stdio},
-};
+use std::{path::PathBuf, process::Stdio};
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -106,14 +103,7 @@ impl Export {
             }
             Self::Backup => json!({"op":"backup","path":path}),
             Self::LinuxWorker => {
-                let exe = std::env::current_exe()?.with_file_name("kithraild");
-                ensure!(
-                    exe.is_file() && !exe.is_symlink(),
-                    "missing Kithrail client"
-                );
-                let result = Command::new(exe)
-                    .env_clear()
-                    .current_dir("/")
+                let result = super::client_command()?
                     .stdin(Stdio::null())
                     .arg("--home")
                     .arg("/")
@@ -130,15 +120,8 @@ impl Export {
             Self::Recovery => {
                 // Recovery keys are written by the trusted CLI. Neither the
                 // renderer nor the IPC protocol ever receives the seed.
-                let exe = std::env::current_exe()?.with_file_name("kithraild");
-                ensure!(
-                    exe.is_file() && !exe.is_symlink(),
-                    "missing local Kithrail installation"
-                );
-                let mut cmd = Command::new(exe);
-                cmd.current_dir("/")
-                    .env_clear()
-                    .stdin(Stdio::null())
+                let mut cmd = super::client_command()?;
+                cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 for key in [
@@ -251,14 +234,7 @@ fn check_pair(backup: PathBuf, key: PathBuf) -> Result<Value> {
         backup.is_absolute() && key.is_absolute() && backup != key,
         "select the backup and a separate private recovery key"
     );
-    let exe = std::env::current_exe()?.with_file_name("kithraild");
-    ensure!(
-        exe.is_file() && !exe.is_symlink(),
-        "missing local Kithrail installation"
-    );
-    let result = Command::new(exe)
-        .current_dir("/")
-        .env_clear()
+    let result = super::client_command()?
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .arg("--home")

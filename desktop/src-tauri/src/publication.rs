@@ -9,10 +9,13 @@ use anyhow::{Context, Result, ensure};
 use kithrail_protocol::{home, rpc};
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::{
     fs::OpenOptions,
-    io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
+};
+use std::{
+    io::Read,
     path::Path,
     sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -335,12 +338,22 @@ fn read_pem(path: &Path) -> Result<Zeroizing<String>> {
             .is_some_and(|e| e.eq_ignore_ascii_case("pem")),
         "Select a GitHub App private key in PEM format"
     );
+    #[cfg(windows)]
+    let file = kithrail_windows::read_private(path)
+        .context("Select a PEM file accessible only to your Windows account")?;
+    #[cfg(unix)]
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
         .context("Open the original private key file directly")?;
     let meta = file.metadata()?;
+    #[cfg(windows)]
+    ensure!(
+        (1..=65536).contains(&meta.len()),
+        "Select a PEM file under 64 KiB"
+    );
+    #[cfg(unix)]
     // SAFETY: geteuid takes no arguments and has no preconditions.
     ensure!(
         meta.is_file()

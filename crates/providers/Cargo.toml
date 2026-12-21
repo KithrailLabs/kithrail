@@ -26,3 +26,6 @@ tempfile.workspace = true
 
 [dev-dependencies]
 http = "1"
+
+[target.'cfg(windows)'.dependencies]
+kithrail-windows.workspace = true

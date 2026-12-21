@@ -266,3 +266,112 @@ async fn rehearsal_is_bound_to_loopback_and_rejects_nonlocal_cards() -> Result<(
     peer.close().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_delivery_and_custody_survive_disconnect_and_encrypted_recovery() -> Result<()> {
+    use kithrail_sync::{confirmations, last_integrity, verify_holdings};
+    let root = tempdir()?;
+    let who = Identity::generate();
+    let a = Store::open(root.path().join("owner"), who.clone())?;
+    let b = Store::open(root.path().join("worker"), Identity::generate())?;
+    let c = Store::open(root.path().join("offline"), Identity::generate())?;
+    let p = a.create(ProjectSpec::observe("Search", "Preserve equal-score order"))?;
+    for db in [&b, &c] {
+        let invitation = a.invite(
+            &p,
+            Grant {
+                device: db.identity().device(),
+                role: Role::Executor,
+                trusted: true,
+                expires: 0,
+            },
+            600,
+        )?;
+        db.join(&a.identity().id(), &invitation)?;
+    }
+    let author = a.identity().id();
+    let worker = b.identity().id();
+    let offline = c.identity().id();
+    let owner = Peer::loopback(a.clone(), 0).await?;
+    let peer = Peer::loopback(b.clone(), 0).await?;
+    let absent = Peer::loopback(c.clone(), 0).await?;
+    let pull = || owner.address(&p);
+    let status = || confirmations(&a, &a.view(&p)?);
+    peer.pull(&pull()).await?;
+    absent.pull(&pull()).await?;
+    owner.pull(&peer.address(&p)).await?;
+    owner.pull(&absent.address(&p)).await?;
+    assert!(!status()?[&worker].current_control);
+    let payload =
+        b"Query: station. Results 41 and 27 have equal scores. Their input order must be retained.";
+    let key = a.put(&p, payload)?;
+    a.append(
+        &p,
+        Action::Knowledge {
+            note: Note {
+                title: "Stable sorting".into(),
+                text: "Use input order to break ties.".into(),
+                evidence: vec![key.clone()],
+                alternatives: vec!["Order by numeric ID".into()],
+                links: vec![],
+            },
+        },
+    )?;
+    a.append(&p, Action::Pause { paused: true })?;
+    let limit = peer.pull_limited(&pull(), 0).await?;
+    assert_eq!(limit.deferred, 1);
+    assert!(b.view(&p)?.paused);
+    // Online or having sent the events does not prove peer receipt.
+    assert!(!status()?[&worker].current_control);
+    owner.pull(&peer.address(&p)).await?;
+    let received = status()?;
+    assert!(received[&worker].current_control);
+    assert!(!received[&worker].matching_inventory && !received[&offline].current_control);
+    assert!(verify_holdings(&b, &p, || false).is_err());
+    peer.pull(&pull()).await?;
+    assert!(verify_holdings(&b, &p, || true).is_err());
+    let proof = verify_holdings(&b, &p, || false)?;
+    assert_eq!(proof.files, 1);
+    owner.pull(&peer.address(&p)).await?;
+    let received = status()?;
+    assert!(received[&worker].matching_inventory);
+    assert_eq!(received[&worker].checked, Some(proof.checked));
+    assert!(verify_holdings(&a, &p, || false).is_ok());
+    assert!(last_integrity(&a, &a.view(&p)?).is_some());
+    let copy = root.path().join("encrypted.backup");
+    a.backup(&copy)?;
+    assert!(
+        !std::fs::read(&copy)?
+            .windows(payload.len())
+            .any(|buf| buf == payload)
+    );
+    let restored = Store::open(&copy, who)?;
+    assert_eq!(restored.get(&p, &key)?, payload);
+    assert_eq!(restored.identity().id(), author);
+    assert!(confirmations(&restored, &restored.view(&p)?)?[&worker].current_control);
+    assert!(verify_holdings(&restored, &p, || false).is_ok());
+    for action in [
+        Action::Pause { paused: true },
+        Action::OrganizationPause { paused: true },
+        Action::Pause { paused: false },
+        Action::OrganizationPause { paused: false },
+    ] {
+        a.append(&p, action)?;
+        assert!(!status()?[&worker].current_control);
+        peer.pull(&pull()).await?;
+        owner.pull(&peer.address(&p)).await?;
+        assert!(status()?[&worker].current_control);
+        assert!(!status()?[&offline].current_control);
+    }
+    assert!(!b.view(&p)?.paused);
+    let state = digest(&a.view(&p)?);
+    a.rebuild(&p)?;
+    assert_eq!(state, digest(&a.view(&p)?));
+    a.revoke(&p, &worker)?;
+    assert!(!status()?.contains_key(&worker));
+    assert!(last_integrity(&a, &a.view(&p)?).is_none());
+    owner.close().await?;
+    peer.close().await?;
+    absent.close().await?;
+    Ok(())
+}

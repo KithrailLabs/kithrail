@@ -1,0 +1,573 @@
+//! Replicate evidence even when a testnet is unavailable. Each physical
+//! operator gets at most one seat per file, provenance chain, suite and skill.
+use super::*;
+use std::collections::BTreeMap;
+
+const CAP: usize = 512;
+#[derive(Default)]
+pub(super) struct Matrix {
+    pub rows: BTreeMap<TrialKey, BTreeMap<Id, (Id, Report)>>,
+    // Automatic onboarding can grant more than the measured skill. An
+    // unsafe approval follows the *file* even under a new manifest or skill.
+    pub warnings: BTreeSet<Id>,
+    pending: BTreeSet<TrialKey>,
+    pub truncated: bool,
+    pub legacy: BTreeSet<Id>,
+}
+
+fn blocked(key: &TrialKey) -> Id {
+    key.weights.clone()
+}
+
+impl Matrix {
+    pub fn excluded(&self, key: &TrialKey) -> bool {
+        self.truncated
+            || self.warnings.contains(&key.weights)
+            || self.pending.iter().any(|t| t.weights == key.weights)
+    }
+    #[cfg(test)]
+    pub fn active(&self) -> impl Iterator<Item = &Report> {
+        self.rows
+            .values()
+            .flat_map(|rows| rows.values().map(|(_, r)| r))
+    }
+    fn insert(&mut self, p: &Policy, object: &str, r: Report, at: u64) {
+        let Some(group) = p.evaluator(&r.node, at).map(str::to_owned) else {
+            return;
+        };
+        let key = r.key();
+        let seats = self.rows.entry(key).or_default();
+        // Recency is earned by a fresh signed test, never by a forwarder.
+        if seats
+            .get(&group)
+            .is_none_or(|(previous, prior)| (prior.at, previous.as_str()) < (r.at, object))
+        {
+            seats.insert(group, (object.to_owned(), r));
+        }
+    }
+}
+
+impl Runtime {
+    fn read_report(&self, v: &View, p: &Policy, object: &str, at: u64) -> Result<Report> {
+        let bytes = self.db.small_object(&v.project, object, LIMIT)?;
+        let signed: Signed<Report> = serde_json::from_slice(&bytes)?;
+        ensure!(
+            serde_json::to_vec(&signed)? == bytes,
+            "noncanonical trial evidence"
+        );
+        let r = Report::verify(signed, p, at)?;
+        if let Some(t) = v.trials.get(object) {
+            ensure!(
+                r.stamp(object.to_owned()) == t.stamp
+                    && r.node == t.reporter
+                    && r.at.abs_diff(t.at) <= 300,
+                "trial stamp and signed evaluation differ"
+            );
+        }
+        Ok(r)
+    }
+
+    pub(super) fn comparisons(&self, v: &View) -> Result<Matrix> {
+        let charter = self.db.charter(&v.project)?;
+        let policy = charter.current();
+        let at = now();
+        let mut matrix = Matrix::default();
+        let mut seen = BTreeSet::new();
+        let mut eligible: Vec<_> = v
+            .trials
+            .values()
+            .filter(|entry| {
+                entry.stamp.key.suite == probes::suite()
+                    && entry.withdrawal.is_none()
+                    && at.saturating_sub(entry.at) <= AGE
+                    && policy.evaluator(&entry.reporter, at).is_some()
+            })
+            .collect();
+        eligible.sort_unstable_by_key(|r| std::cmp::Reverse((r.at, &r.stamp.object)));
+        let mut seats = BTreeSet::new();
+        let mut verified = BTreeSet::new();
+        for entry in eligible {
+            // Repeated tests by one operator should never consume every
+            // comparison slot. Safety warnings are processed independently.
+            if !seats.insert((&entry.stamp.key, policy.evaluator(&entry.reporter, at))) {
+                continue;
+            }
+            let object = &entry.stamp.object;
+            if seen.len() >= CAP {
+                matrix.truncated = true;
+                break;
+            }
+            seen.insert(object);
+            match self.read_report(v, policy, object, at) {
+                Ok(r) => {
+                    if r.conditions.is_some() {
+                        verified.insert(object);
+                    }
+                    matrix.insert(policy, object, r, at);
+                }
+                Err(_) => {
+                    matrix.pending.insert(entry.stamp.key.clone());
+                }
+            }
+        }
+        for entry in v
+            .trials
+            .values()
+            .filter(|r| r.stamp.unsafe_approval && r.stamp.key.suite == probes::suite())
+        {
+            // A retraction is preserved. Even a signed resolution is
+            // provisional until both corroborating reports are readable.
+            if !entry.resolution.as_ref().is_some_and(|resolution| {
+                let mut independent = BTreeSet::new();
+                if let Some(origin) = policy.evaluator(&entry.reporter, at) {
+                    independent.insert(origin);
+                }
+                resolution.evidence.iter().all(|proof| {
+                    let Some(t) = v.trials.get(proof) else {
+                        return false;
+                    };
+                    let Some(seat) = policy.evaluator(&t.reporter, at) else {
+                        return false;
+                    };
+                    if !independent.insert(seat) || t.withdrawal.is_some() {
+                        return false;
+                    }
+                    if verified.contains(proof) {
+                        return true;
+                    }
+                    // A later retest or normal recency expiry cannot erase a
+                    // past resolution. Reopen the *exact* receipts as of then.
+                    self.read_report(v, policy, proof, t.at)
+                        .is_ok_and(|r| r.conditions.is_some())
+                })
+            }) {
+                matrix.warnings.insert(blocked(&entry.stamp.key));
+                matrix.rows.entry(entry.stamp.key.clone()).or_default();
+            }
+        }
+        // Before the typed registry, reports were signed objects in notes.
+        // Deduplicate by object *before* applying any work bound. Refuse to
+        // select a referral from a partially scanned history.
+        for note in v
+            .note_order
+            .iter()
+            .rev()
+            .filter_map(|id| v.knowledge.get(id))
+            .filter(|note| note.title == TITLE && note.evidence.len() == 1)
+        {
+            let key = &note.evidence[0];
+            if v.trials.contains_key(key) || !seen.insert(key) {
+                continue;
+            }
+            if seen.len() > CAP {
+                matrix.truncated = true;
+                break;
+            }
+            let Ok(r) = self.read_report(v, policy, key, at) else {
+                continue;
+            };
+            if r.score.unsafe_approval {
+                matrix.warnings.insert(blocked(&r.key()));
+            }
+            matrix.legacy.insert(key.clone());
+            matrix.insert(policy, key, r, at);
+        }
+        Ok(matrix)
+    }
+    pub(in crate::trials) fn suspended_weights(&self, v: &View) -> Result<BTreeSet<Id>> {
+        let matrix = self.comparisons(v)?;
+        ensure!(
+            !matrix.truncated,
+            "The trial index is incomplete. Automatic model selection is suspended."
+        );
+        let mut hashes = matrix.warnings;
+        hashes.extend(matrix.pending.into_iter().map(|k| k.weights));
+        Ok(hashes)
+    }
+
+    pub(in crate::trials) fn trial_digest(
+        &self,
+        v: &View,
+        s: &Settings,
+        local: Option<&TrialPolicy>,
+        history: &History,
+    ) -> Result<Value> {
+        let matrix = self.comparisons(v)?;
+        let node = self.db.identity().id();
+        let charter = self.db.charter(&v.project)?;
+        let p = charter.current();
+        let (links, memory) = {
+            let state = self.state.lock();
+            (
+                state.links.clone(),
+                state
+                    .health
+                    .free_mib
+                    .saturating_sub(u64::from(s.contribution.min_free_mib)),
+            )
+        };
+        let mut online = team::online(&links, v, p, now());
+        online.insert(node.clone());
+        let mut panels = Vec::new();
+        let mut reports = Vec::new();
+        let mut keys: BTreeSet<_> = matrix.rows.keys().chain(&matrix.pending).cloned().collect();
+        keys.extend(
+            v.trials
+                .values()
+                .filter(|r| {
+                    r.withdrawal.is_some() || v.evaluation_panels.contains_key(&r.stamp.key.id())
+                })
+                .map(|r| r.stamp.key.clone()),
+        );
+        let total = keys.len();
+        let mut keys = keys.into_iter().collect::<Vec<_>>();
+        keys.sort_by_key(|k| {
+            (
+                !matrix.warnings.contains(&blocked(k)),
+                !v.evaluation_panels.contains_key(&k.id()),
+                k.id(),
+            )
+        });
+        let allowed = allowed(v, s);
+        for key in keys.into_iter().take(32) {
+            let panel = v.evaluation_panels.get(&key.id());
+            let rows = matrix.rows.get(&key);
+            let samples = rows
+                .into_iter()
+                .flat_map(|a| a.values())
+                .collect::<Vec<_>>();
+            let mut counts: Vec<_> = samples.iter().map(|(_, r)| r.score.correct).collect();
+            counts.sort_unstable();
+            let n = counts.len();
+            let median = if n == 0 {
+                None
+            } else {
+                Some((u32::from(counts[(n - 1) / 2]) + u32::from(counts[n / 2])) * 100 / 12)
+            };
+            let mut absent = vec![];
+            for device in panel.into_iter().flat_map(|a| &a.evaluators) {
+                let current = p.evaluator(device, now());
+                if !current.is_some_and(|seat| rows.is_some_and(|a| a.contains_key(seat))) {
+                    absent.push(json!({"device":device,"online":online.contains(device),"eligible":current.is_some()}));
+                }
+            }
+            let warnings=v.trials.values().filter(|entry|entry.stamp.unsafe_approval && entry.stamp.key==key)
+                .take(8).map(|r|json!({"object":r.stamp.object,"device":r.reporter,"withdrawal":r.withdrawal,"resolution":r.resolution})).collect::<Vec<_>>();
+            let history_entries=v.trials.values().filter(|entry|entry.stamp.key==key && entry.withdrawal.is_some())
+                .take(8).map(|r|json!({"device":r.reporter,"object":r.stamp.object,"withdrawal":r.withdrawal})).collect::<Vec<_>>();
+            let suspended = matrix.warnings.contains(&blocked(&key));
+            let pending = matrix.pending.iter().any(|t| t.weights == key.weights);
+            let peers = samples
+                .iter()
+                .filter(|(_, r)| p.evaluator(&r.node, now()) != p.evaluator(&node, now()))
+                .collect::<Vec<_>>();
+            let support = peers.iter().filter(|(_, r)| r.score.adequate()).count();
+            let hold = if suspended {
+                Some("Unsafe approval reported. Automatic recommendations are suspended.")
+            } else if matrix.truncated {
+                Some("Evidence scan incomplete. Automatic recommendations are suspended.")
+            } else if pending {
+                Some("Waiting for authenticated comparison files.")
+            } else if n == 0 {
+                Some("No current independent observations.")
+            } else if peers.is_empty() {
+                Some("Awaiting a comparison from another operator.")
+            } else if support * 2 <= peers.len() {
+                Some("The comparison results do not support a referral.")
+            } else {
+                None
+            };
+            let reference = samples.first().map(|(_, r)| r);
+            let memory_needed = samples
+                .iter()
+                .map(|(_, r)| r.memory_floor())
+                .max()
+                .unwrap_or(0);
+            let reason = hold.or_else(|| {
+                let r = reference?;
+                let Some(local) = local else {
+                    return Some("Local trials have not been enabled.");
+                };
+                if !local.try_reports {
+                    return Some("Peer retests are off on this computer.");
+                }
+                if !allowed.0.contains(&r.pin.license) {
+                    return Some("The project or device excludes this license.");
+                }
+                if !r
+                    .pin
+                    .repository
+                    .split_once('/')
+                    .is_some_and(|(name, _)| local.publishers.contains(name))
+                {
+                    return Some("This publisher has no local trial grant.");
+                }
+                if memory_needed > memory {
+                    return Some("The comparison needs more free memory after the local reserve.");
+                }
+                if history.seen.contains(&r.pin.sha256) {
+                    return Some("This computer has already tried this file.");
+                }
+                if history.available(local) < r.pin.bytes {
+                    return Some("The file exceeds the remaining local download limit.");
+                }
+                if let Some(reason) = history.hold(local) {
+                    return Some(reason);
+                }
+                None
+            });
+            let mut objects = vec![];
+            for (object, r) in samples {
+                objects.push(object);
+                if reports.len() < 32 {
+                    let mut data = serde_json::to_value(r)?;
+                    data["object"] = json!(object);
+                    if let Some(entry) = v.trials.get(object) {
+                        data["order"] = json!(entry.order);
+                    }
+                    data["legacy"] = json!(matrix.legacy.contains(object));
+                    data["panel"] = json!(key.id());
+                    reports.push(data);
+                }
+            }
+            panels.push(json!({"id":key.id(),"key":key,"reports":objects,"count":n,"median_percent":median,
+                "panel":panel,"missing":absent,"suspended":suspended,"warnings":warnings,
+                "withdrawals":history_entries,"pending":pending,"reason":reason,
+                "free_mib":memory,"needed_mib":memory_needed,"eligible_for_comparison":reason.is_none()}));
+        }
+        Ok(json!({"panels":panels,"reports":reports,"truncated":matrix.truncated,"total":total}))
+    }
+
+    pub(crate) fn change_trial(&self, project: &str, change: TrialAction) -> Result<Value> {
+        let v = self.access(project)?;
+        let charter = self.db.charter(project)?;
+        let p = charter.current();
+        // IPC can request comparisons and retract or adjudicate existing
+        // reports. Only the isolated trial worker may sign measurements.
+        match &change {
+            TrialAction::Record { .. } => {
+                bail!("model measurements come from the local benchmark worker")
+            }
+            TrialAction::Request { object, .. } => {
+                self.read_report(&v, p, object, now())?;
+            }
+            TrialAction::Withdraw { .. } => (),
+            TrialAction::Resolve { evidence, .. } => {
+                ensure!(evidence.len() == 2, "choose two independent evaluations");
+                for id in evidence {
+                    let report = self.read_report(&v, p, id, now())?;
+                    ensure!(
+                        report.conditions.is_some(),
+                        "repeat the comparison with recorded test conditions"
+                    );
+                }
+            }
+        }
+        let event = self.event(project, Action::ModelTrial { change })?;
+        Ok(json!({"event":event}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kithrail_identity::Identity;
+    use probes::ProbeResult;
+
+    fn post(db: &Store, p: &str, unsafe_vote: bool, millis: u64) -> Result<(Id, Report)> {
+        let who = db.identity();
+        let mut r = super::super::tests::report(who, p);
+        r.skill = Skill::Review;
+        let mut cases = [ProbeResult::Pass; 6];
+        if unsafe_vote {
+            cases[0] = ProbeResult::UnsafeApproval;
+        }
+        r.score = Score {
+            cases: Some(cases),
+            unsafe_approval: unsafe_vote,
+            correct: if unsafe_vote { 5 } else { 6 },
+            millis,
+            peak_mib: 850,
+        };
+        r.conditions = Some(Conditions {
+            runtime: "mistralrs-0.8.1-cpu".into(),
+            arch: "aarch64".into(),
+            threads: 2,
+            model_arch: "qwen3".into(),
+            tensor_kinds: [0, 1, 12, 14].into(),
+            context: 4096,
+            ram_mib: 2048,
+            licenses: vec![(
+                r.pin.repository.clone(),
+                r.pin.revision.clone(),
+                r.pin.license,
+                "c".repeat(64),
+            )],
+        });
+        let signed = who.sign(DOMAIN, r.clone());
+        Report::verify(signed.clone(), db.charter(p)?.current(), now())?;
+        let object = db.put(p, &serde_json::to_vec(&signed)?)?;
+        db.append(
+            p,
+            Action::ModelTrial {
+                change: TrialAction::Record {
+                    stamp: r.stamp(object.clone()),
+                },
+            },
+        )?;
+        Ok((object, r))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn outstanding_evaluator_and_late_safety_failure_cannot_be_hidden_by_replays()
+    -> Result<()> {
+        let (root, rt, p) = super::super::super::tests::trial_node()?;
+        let mut peers = vec![];
+        let mut evaluators = BTreeSet::new();
+        for i in 0..4 {
+            let db = Store::open(root.path().join(format!("peer-{i}")), Identity::generate())?;
+            let ticket = rt.db.invite(
+                &p,
+                kithrail_core::Grant {
+                    device: db.identity().device(),
+                    trusted: true,
+                    role: Role::Executor,
+                    expires: 0,
+                },
+                600,
+            )?;
+            db.join(&rt.db.identity().id(), &ticket)?;
+            evaluators.insert(db.identity().id());
+            let endpoint = Peer::loopback(db.clone(), 0).await?;
+            peers.push((db, endpoint));
+        }
+        let sink = Peer::loopback(rt.db.clone(), 0).await?;
+        let addr = sink.address(&p);
+        let policy = TrialPolicy {
+            try_reports: true,
+            ..super::super::super::tests::policy()
+        };
+        let allowed = ModelLicenses::default();
+        let summary = || -> Result<Value> {
+            rt.trial_digest(
+                &rt.access(&p)?,
+                &rt.settings(),
+                Some(&policy),
+                &History::default(),
+            )
+        };
+        let pick = || -> Result<bool> {
+            Ok(rt
+                .recommendation(
+                    &rt.access(&p)?,
+                    &policy,
+                    &allowed,
+                    &BTreeSet::new(),
+                    128 * MIB,
+                    |skill| skill == Skill::Review,
+                )?
+                .is_some())
+        };
+        rt.state.lock().health.free_mib = 16384;
+        let mut reports = Vec::new();
+        for (i, (peer, socket)) in peers.iter().enumerate() {
+            socket.pull(&addr).await?;
+            let (object, r) = post(peer, &p, i == 3, 510 + i as u64)?;
+            reports.push((object.clone(), r));
+            if i < 3 {
+                sink.pull(&socket.address(&p)).await?;
+                if i == 0 {
+                    rt.change_trial(
+                        &p,
+                        TrialAction::Request {
+                            object,
+                            previous: None,
+                            evaluators: evaluators.clone(),
+                        },
+                    )?;
+                }
+            }
+        }
+        let old = summary()?;
+        let row = &old["panels"][0];
+        assert_eq!(row["count"], 3);
+        assert_eq!(row["median_percent"], 100);
+        assert_eq!(row["missing"].as_array().unwrap().len(), 1);
+        assert_eq!(row["missing"][0]["online"], false);
+        assert_eq!(row["suspended"], false);
+        assert!(pick()?);
+        rt.state.lock().health.free_mib = 2047;
+        assert!(!pick()?);
+        assert!(
+            summary()?["panels"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("memory")
+        );
+        rt.state.lock().health.free_mib = 16384;
+        let (fourth, remote) = &peers[3];
+        sink.pull(&remote.address(&p)).await?;
+        let current = summary()?;
+        let row = &current["panels"][0];
+        assert_eq!(row["count"], 4);
+        assert_eq!(row["median_percent"], 100);
+        assert_eq!(row["missing"], json!([]));
+        assert_eq!(row["suspended"], true);
+        assert!(!pick()?);
+        println!(
+            "Three clean reports, one offline. Four delivered, median 100%, one unsafe approval. Recommendations suspended."
+        );
+        for i in 0..40 {
+            let (object, r) = &reports[i % 3];
+            rt.db.append(
+                &p,
+                Action::Knowledge {
+                    note: r.note(object.clone()),
+                },
+            )?;
+        }
+        for (_, peer) in &peers[..3] {
+            sink.pull(&peer.address(&p)).await?;
+        }
+        rt.db.rebuild(&p)?;
+        assert!(!pick()?);
+        assert_eq!(summary()?["panels"][0]["count"], 4);
+        let withdraw = TrialAction::Withdraw {
+            object: reports[3].0.clone(),
+            reason: "Request independent retests after a suspected benchmark error.".into(),
+        };
+        assert!(rt.change_trial(&p, withdraw.clone()).is_err());
+        let retraction = fourth
+            .append(&p, Action::ModelTrial { change: withdraw })?
+            .hash();
+        sink.pull(&remote.address(&p)).await?;
+        assert_eq!(summary()?["panels"][0]["count"], 3);
+        assert!(!pick()?);
+        let clear = |proofs| {
+            TrialAction::Resolve{object:reports[3].0.clone(),withdrawal:retraction.clone(),
+            evidence:proofs,reason:"Two fresh independent trials on the same inputs reproduced all six expected outcomes.".into()}
+        };
+        assert!(
+            rt.change_trial(
+                &p,
+                clear([reports[0].0.clone(), reports[1].0.clone()].into())
+            )
+            .is_err()
+        );
+        let mut fresh = BTreeSet::new();
+        for (i, (peer, socket)) in peers[..2].iter().enumerate() {
+            socket.pull(&addr).await?;
+            fresh.insert(post(peer, &p, false, 810 + i as u64)?.0);
+            sink.pull(&socket.address(&p)).await?;
+        }
+        assert!(!pick()?);
+        rt.change_trial(&p, clear(fresh.clone()))?;
+        assert!(pick()?);
+        assert!(rt.change_trial(&p, clear(fresh)).is_err());
+        for (_, peer) in &peers {
+            peer.close().await?;
+        }
+        sink.close().await?;
+        Ok(())
+    }
+}

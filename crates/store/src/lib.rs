@@ -26,6 +26,13 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+fn private_temp(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    #[cfg(windows)]
+    return tempfile::Builder::new().make_in(parent, kithrail_windows::create_file);
+    #[cfg(unix)]
+    tempfile::NamedTempFile::new_in(parent)
+}
+
 /// Durable private export. A short write, failed sync or collision leaves the
 /// destination untouched. A competing creator cannot be overwritten.
 pub fn save_private(path: &Path, mut source: impl std::io::Read) -> Result<u64> {
@@ -34,10 +41,11 @@ pub fn save_private(path: &Path, mut source: impl std::io::Read) -> Result<u64> 
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     ensure!(!path.try_exists()?, "destination already exists");
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = private_temp(parent)?;
     let n = std::io::copy(&mut source, &mut file)?;
     file.as_file().sync_all()?;
     file.persist_noclobber(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
     Ok(n)
 }
@@ -431,6 +439,53 @@ impl Store {
         })?
         .context("publisher policy unchanged")
     }
+    /// The device owner must see the exact membership and outstanding
+    /// publication state that will be rotated. Never carry an old publication
+    /// enrollment through a change to the independence requirements.
+    pub fn set_review_roster(
+        &self,
+        project: &str,
+        expected: &str,
+        roster: Option<ReviewRoster>,
+    ) -> Result<Charter> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let ch = read_charter(&tx, project)?;
+        let view = read_view(&tx, project)?;
+        ensure!(
+            ch.current().owner == self.who.id()
+                && !ch.current().allow_publish
+                && view.paused
+                && view.publishing().is_none(),
+            "the owner must pause work, reconcile pending merges and disable publisher authority first"
+        );
+        ensure!(
+            expected == view.publisher_state(ch.current()) && ch.current().public_reviews != roster,
+            "review policy unchanged or project state changed"
+        );
+        if let Some(r) = &roster {
+            r.check(&ch.current().grants)?;
+        }
+        let pending: i64 = tx.query_row(
+            "SELECT pending FROM projects WHERE id=?1",
+            [project],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            pending == 0,
+            "finish syncing the project before changing operator groups"
+        );
+        let new = ch.rotate(&self.who, now(), heads(&tx, project)?, |p| {
+            p.public_reviews = roster
+        })?;
+        tx.execute(
+            "UPDATE projects SET charter=?2 WHERE id=?1",
+            params![project, bytes(&new)?],
+        )?;
+        replay::rebuild(&tx, &new)?;
+        tx.commit()?;
+        Ok(new)
+    }
     fn rotate_policy(
         &self,
         project: &str,
@@ -507,7 +562,10 @@ impl Store {
         ensure!(
             matches!(
                 action,
-                Action::Plan { .. } | Action::Accept { .. } | Action::Adopt { .. }
+                Action::Plan { .. }
+                    | Action::Accept { .. }
+                    | Action::Adopt { .. }
+                    | Action::Reproduce { .. }
             ),
             "invalid decision action"
         );

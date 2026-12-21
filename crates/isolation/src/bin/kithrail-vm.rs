@@ -6,10 +6,21 @@ mod backend;
 #[path = "../firecracker.rs"]
 mod backend;
 
+#[cfg(unix)]
 use anyhow::{Context, Result};
+#[cfg(unix)]
 use kithrail_protocol::{MAX_FRAME, frame, read_frame};
+#[cfg(unix)]
 use std::io::{Read, Write};
 
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!(
+        "Windows cannot host isolated Kithrail guests. Use a Linux or Apple Silicon execution peer."
+    )
+}
+
+#[cfg(unix)]
 fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     backend::prepare_control()?;
@@ -31,6 +42,7 @@ fn main() -> Result<()> {
     backend::run(boot)
 }
 
+#[cfg(unix)]
 fn bridge(mut stream: impl Read + Write) -> Result<()> {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();

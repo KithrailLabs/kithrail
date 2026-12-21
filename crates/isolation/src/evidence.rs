@@ -124,7 +124,9 @@ impl Report {
         writer.finish()?;
         Ok(result)
     }
-    fn bound_check<'a>(&self, spec: &'a ProjectSpec, artifact: &str) -> Result<&'a Check> {
+    /// Verify the inputs independently of whether the test passed. Failed
+    /// checks must also be bound before comparing two machines' results.
+    pub fn bound_check<'a>(&self, spec: &'a ProjectSpec, artifact: &str) -> Result<&'a Check> {
         ensure!(
             self.version == receipt_version(spec)
                 && self.spec == digest(spec)

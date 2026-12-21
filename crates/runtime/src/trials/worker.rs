@@ -7,7 +7,25 @@ use kithrail_inference::{
 };
 use kithrail_providers::{Adapter, Binding, Payment};
 use rand::{random, seq::SliceRandom};
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
+use std::{fs, path::Path};
+
+fn same_regular(a: &Path, b: &Path) -> bool {
+    let (Ok(src), Ok(dst)) = (a.symlink_metadata(), b.symlink_metadata()) else {
+        return false;
+    };
+    if !src.is_file() || !dst.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        src.ino() == dst.ino() && src.dev() == dst.dev()
+    }
+    #[cfg(windows)]
+    {
+        same_file::is_same_file(a, b).unwrap_or(false)
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Staging {
@@ -48,10 +66,7 @@ impl Runtime {
         let target = cache.join(&name);
         if let Ok(source) = file.symlink_metadata() {
             ensure!(source.is_file(), "Expected a regular trial file");
-            if let Ok(dest) = target.symlink_metadata()
-                && dest.is_file()
-                && source.dev() == dest.dev()
-                && source.ino() == dest.ino()
+            if same_regular(&file, &target)
                 && !ollama::LocalModels::read(&self.db)?
                     .models
                     .iter()
@@ -110,7 +125,7 @@ impl Runtime {
             if v.paused
                 || self.db.pending(&project)? > 0
                 || self.trial_access(&v, &s).is_err()
-                || scope(&v, &s) != consent.scope
+                || grant_scope(&v, &s, &consent.policy) != consent.scope
             {
                 continue;
             }
@@ -188,7 +203,7 @@ impl Session<'_> {
             !v.paused
                 && self.rt.db.pending(self.project)? == 0
                 && grants(&self.rt.db)?.get(self.project) == Some(self.consent)
-                && scope(&v, &s) == self.consent.scope,
+                && grant_scope(&v, &s, &self.consent.policy) == self.consent.scope,
             "Model trial approval changed"
         );
         self.rt.trial_access(&v, &s)?;
@@ -294,6 +309,7 @@ impl Session<'_> {
             "Not enough disk or memory to try a model now"
         );
         let mut excluded = h.seen.clone();
+        excluded.extend(self.rt.suspended_weights(&view)?);
         excluded.extend(local.models.iter().map(|m| m.sha256.clone()));
         self.progress
             .trial("preparing", "Checking licenses and available weights", 0);
@@ -417,6 +433,7 @@ impl Session<'_> {
         };
         let score = self.measure(skill, worker.clone()).await?;
         h.recent[0].score = Some(score);
+        h.recent[0].conditions = Some(super::reports::Conditions::read(&trial)?);
         if let Err(e) =
             self.rt
                 .report_trial(&view, self.consent, &trial.proof, &h.recent[0], &self.token)
@@ -482,6 +499,10 @@ impl Session<'_> {
         trial.proof.verify(weight)?;
         s.check_model(model, Some(&v.spec))?;
         let row = h.recent.first().context("Missing trial result")?;
+        ensure!(
+            !self.rt.suspended_weights(&v)?.contains(&model.sha256),
+            "An independent comparison raised a safety warning during the trial"
+        );
         ensure!(
             row.sha256 == model.sha256
                 && row.score.is_some_and(|score| score.improves(row.incumbent)),
@@ -585,12 +606,7 @@ impl Session<'_> {
         // entry is never replaced. Dropping the trial reclaims its name.
         fs::hard_link(&trial.path, &destination)?;
         if let Err(e) = self.rt.db.set_local_batch(&rows) {
-            if let (Ok(src), Ok(dst)) = (
-                trial.path.symlink_metadata(),
-                destination.symlink_metadata(),
-            ) && src.ino() == dst.ino()
-                && src.dev() == dst.dev()
-            {
+            if same_regular(&trial.path, &destination) {
                 fs::remove_file(&destination)?;
             }
             return Err(e);
@@ -631,6 +647,7 @@ mod tests {
             budget_mib: 512,
             max_file_mib: 512,
             auto_connect: true,
+            share_reports: true,
             ..super::super::tests::policy()
         };
         rt.set_trials(&p, &revision(&v, &s, None), Some(policy.clone()))?;
@@ -676,6 +693,24 @@ mod tests {
         };
         let tested = session.measure(Skill::Classify, worker.clone()).await?;
         println!("Real synthetic classification result {}/6", tested.correct);
+        h.recent[0].conditions = Some(super::super::reports::Conditions::read(&trial)?);
+        h.recent[0].score = Some(tested);
+        rt.report_trial(&v, &grant, &trial.proof, &h.recent[0], &token)?;
+        let evidence = rt.trial_report(&rt.access(&p)?, &s)?;
+        let row = &evidence["reports"][0];
+        assert_eq!(row["score"]["correct"], tested.correct);
+        assert_eq!(row["score"]["cases"].as_array().unwrap().len(), 6);
+        assert_eq!(
+            row["conditions"]["licenses"].as_array().unwrap().len(),
+            trial.proof.chain.len()
+        );
+        assert!(
+            !row["conditions"]["tensor_kinds"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!row.to_string().contains(&trial.proof.chain[0].text));
         // Exercise the adoption transaction deterministically, independently
         // of the real screen above. No actual scores or grants leave this test.
         let Endpoint::Local { worker: baseline } = &s.bindings["local"].endpoint else {
@@ -725,7 +760,11 @@ mod tests {
             recovered.trial_report(&v, &saved)?["history"]["reserved_bytes"],
             model.bytes
         );
-        assert!(recovered.reports(&recovered.access(&p)?)?.is_empty());
+        let restored = recovered.trial_report(&recovered.access(&p)?, &saved)?;
+        assert_eq!(
+            restored["reports"], evidence["reports"],
+            "only the measurements made by the isolated worker should survive as signed evidence"
+        );
         let Endpoint::Local { worker } = &b.endpoint else {
             unreachable!()
         };

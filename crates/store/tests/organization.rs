@@ -555,6 +555,7 @@ fn visual_checks_require_review_of_the_current_pixels() -> Result<()> {
         })?;
         let id = db.view(&p)?.attempts["a"].result.clone().unwrap();
         let finding = |index: usize| Finding {
+            failure: None,
             proof: digest(&(n, index)),
             passed: true,
             check: "visual".into(),
@@ -883,6 +884,7 @@ fn reopening_an_accepted_decision_invalidates_its_transitive_consumers_after_rep
         add(Action::Validate {
             candidate: id.clone(),
             checks: vec![Finding {
+                failure: None,
                 check: "scope".into(),
                 proof: digest(&(k, 0)),
                 passed: true,
@@ -1221,6 +1223,7 @@ fn late_claims_and_submissions_keep_the_original_git_basis() -> Result<()> {
         claim(&a, k, k, &agents[0])?;
         let id = submit(&a, k, None)?;
         let finding = |n: usize| Finding {
+            failure: None,
             proof: digest(&(k, n)),
             passed: true,
             check: "unit".into(),

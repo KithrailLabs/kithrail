@@ -1,25 +1,34 @@
 //! Owner-operated Claude Code. Only the official CLI handles the sign-in
 //! link, callback and credentials. The personal session never exposes a
 //! token, runs native tools or supplies a key to the Messages API.
+#[cfg(unix)]
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
 use std::{
     fs::{self, File},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Mutex,
     time::Duration,
 };
+#[cfg(unix)]
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+#[cfg(unix)]
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
 mod personal;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
+#[cfg(unix)]
 pub use personal::{Personal, Reply};
 
+#[cfg(unix)]
 /// Never let a new login inherit a previous subscriber's grant. Run this
 /// check with the same private profile lock used for turns and discovery.
 async fn check_account_change(home: &Path) -> Result<()> {
@@ -38,6 +47,7 @@ async fn check_account_change(home: &Path) -> Result<()> {
     allow_change(&account)
 }
 
+#[cfg(unix)]
 fn allow_change(account: &serde_json::Value) -> Result<()> {
     ensure!(
         account["account"] == "claude-included"
@@ -85,6 +95,20 @@ pub enum Status {
     StorageWarning,
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+pub struct Auth;
+#[cfg(windows)]
+impl Auth {
+    pub fn cancel(&self) {}
+    pub async fn run(&self, _: &std::path::Path, _: Action) -> anyhow::Result<Status> {
+        anyhow::bail!(
+            "Claude Code requires a verified private installation on a macOS or Linux peer"
+        )
+    }
+}
+
+#[cfg(unix)]
 fn installed() -> Option<PathBuf> {
     let mut paths = Vec::new();
     if let Some(home) = std::env::var_os("HOME")
@@ -139,6 +163,7 @@ async fn verify(exe: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn private_dir(path: &Path) -> Result<()> {
     let meta = path.symlink_metadata()?;
     ensure!(
@@ -153,6 +178,7 @@ fn private_dir(path: &Path) -> Result<()> {
 
 /// Only deserialize values needed to validate this specific login. Ignore
 /// personal fields even when the CLI reports them on a failed sign-in.
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Report {
@@ -165,6 +191,7 @@ struct Report {
     api_key_source: Option<String>,
 }
 
+#[cfg(unix)]
 fn decode(data: &[u8], code: Option<i32>, profile: &Path) -> Result<Status> {
     let report: Report = serde_json::from_slice(data).map_err(|_| {
         anyhow::anyhow!("Claude Code returned an unsupported status. Update the official client.")
@@ -218,6 +245,7 @@ fn decode(data: &[u8], code: Option<i32>, profile: &Path) -> Result<Status> {
     Ok(Status::Connected { plan, expires_at })
 }
 
+#[cfg(unix)]
 struct Session {
     cli: PathBuf,
     profile: PathBuf,
@@ -227,6 +255,7 @@ struct Session {
 
 // The official client creates a passive counter after its first turn, even
 // in safe mode. Accept only that cache, never installed plugins or links.
+#[cfg(unix)]
 fn check_builtin_store(plugins: &Path) -> Result<()> {
     private_dir(plugins)?;
     for item in fs::read_dir(plugins)? {
@@ -264,6 +293,7 @@ fn check_builtin_store(plugins: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 impl Session {
     fn open(home: &Path, cli: PathBuf) -> Result<Self> {
         private_dir(home)?;
@@ -435,18 +465,22 @@ impl Session {
     }
 }
 
+#[cfg(unix)]
 #[derive(Default)]
 pub struct Auth {
     pending: Mutex<Option<CancellationToken>>,
 }
 
+#[cfg(unix)]
 struct Pending<'a>(&'a Auth);
+#[cfg(unix)]
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
         self.0.pending.lock().unwrap().take();
     }
 }
 
+#[cfg(unix)]
 impl Auth {
     pub fn cancel(&self) {
         if let Some(cancel) = self.pending.lock().unwrap().as_ref() {

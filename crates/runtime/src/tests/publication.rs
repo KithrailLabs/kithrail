@@ -662,6 +662,10 @@ async fn verify_consensus(
                         replica.state(&replica.tasks[&c.task], now()) == State::Completed,
                         "reviewer did not complete the task"
                     );
+                    let result=receiver.outcome(&v.project,Some(&v.tasks[&c.task].objective),None)?;
+                    ensure!(result["status"]=="integrated" && result["deployment"]=="unobserved"
+                        && result["tasks"][0]["results"][0]["verified"]==true,
+                        "the recovered result must distinguish integration from deployment: {result}");
                     let tree = receiver.tree(&replica).await?;
                     let bytes = tree
                         .reader()

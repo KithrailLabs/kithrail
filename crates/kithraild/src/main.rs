@@ -1,5 +1,9 @@
 //! Local node service and administrative client. Private keys never pass
 //! through the dashboard or the replicated event protocol.
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 mod accounts;
 mod concurrency;
 mod connect;
@@ -21,9 +25,8 @@ use kithrail_store::Store;
 use kithrail_sync::Peer;
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
@@ -277,7 +280,74 @@ impl OllamaAction {
     }
 }
 #[derive(Subcommand)]
+enum Volunteer {
+    /// Inspect an offer. Submit the exact same request with --confirm and the returned approval to start.
+    Offer {
+        project: String,
+        #[arg(long, default_value_t = 60)]
+        minutes: u16,
+        #[arg(long, default_value_t = 1)]
+        cores: u16,
+        /// Also allow existing local, free, project-authorized reviewers.
+        #[arg(long)]
+        review: bool,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Inspect the running or most recently completed offer on this computer.
+    Status,
+    /// End the offer and release any interruptible work.
+    End,
+}
+#[derive(Subcommand)]
 enum Commands {
+    /// Check the evidence and next steps for an objective. Defaults to the most recent one.
+    Outcome {
+        project: String,
+        objective: Option<String>,
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Ask for a project review of a failure record, suspending any technical credit.
+    ChallengeFinding {
+        project: String,
+        record: String,
+        reason: String,
+    },
+    /// Record a maintainer decision on a specific challenge. Never changes a check result.
+    ResolveFinding {
+        project: String,
+        record: String,
+        challenge: String,
+        #[arg(long,action=clap::ArgAction::Set)]
+        uphold: bool,
+        reason: String,
+    },
+    /// Read and authenticate all locally retained files for the current project.
+    VerifyHoldings {
+        project: String,
+    },
+    /// Inspect or update the owner-attested independent reviewer policy.
+    ReviewGroups {
+        project: String,
+        /// Repeat once per independent operator, joining their device IDs with commas.
+        #[arg(long, conflicts_with = "ordinary")]
+        group: Vec<String>,
+        /// A member of an operator group with a conflict of interest.
+        #[arg(long, requires = "group")]
+        exclude: Vec<String>,
+        /// Return to normal agent-level review.
+        #[arg(long)]
+        ordinary: bool,
+        /// Approval returned by previewing this exact policy.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Lend one idle guest to a signed project snapshot without enabling regular work.
+    Volunteer {
+        #[command(subcommand)]
+        action: Volunteer,
+    },
     /// Export or verify a signed observation of project work without a wallet.
     Contribution {
         #[command(subcommand)]
@@ -570,6 +640,19 @@ fn absolute(path: &Path) -> Result<PathBuf> {
         std::env::current_dir()?.join(path)
     })
 }
+#[cfg(windows)]
+fn private_home(path: &Path) -> Result<PathBuf> {
+    ensure!(path.is_absolute(), "absolute Kithrail home required");
+    if !path.try_exists()? {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        kithrail_windows::create_dir(path)?;
+    }
+    kithrail_windows::check_private(path, true)?;
+    Ok(path.canonicalize()?)
+}
+#[cfg(unix)]
 fn private_home(path: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "absolute Kithrail home required");
     if !path.try_exists()? {
@@ -594,11 +677,17 @@ fn device(dir: &Path, key_file: Option<&Path>, create: bool) -> Result<Identity>
         if !path.try_exists()? && create {
             write_key(path, &Identity::generate())?;
         }
+        #[cfg(windows)]
+        let key = kithrail_windows::read_private(path)?;
+        #[cfg(unix)]
         let key = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         let md = key.metadata()?;
+        #[cfg(windows)]
+        ensure!(md.len() <= 128, "invalid recovery seed");
+        #[cfg(unix)]
         ensure!(
             md.is_file()
                 && md.mode() & 0o077 == 0
@@ -615,6 +704,9 @@ fn device(dir: &Path, key_file: Option<&Path>, create: bool) -> Result<Identity>
     }
 }
 fn lock(dir: &Path) -> Result<File> {
+    #[cfg(windows)]
+    let guard = kithrail_windows::open_lock(&dir.join("daemon.lock"))?;
+    #[cfg(unix)]
     let guard = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -671,6 +763,66 @@ async fn main() -> Result<()> {
     let dir = absolute(&args.home.unwrap_or_else(home))?;
     let key = args.key_file.as_deref();
     let request = match args.command {
+        Commands::VerifyHoldings { project } => json!({"op":"verify_holdings","project":project}),
+        Commands::Outcome {
+            project,
+            objective,
+            after,
+        } => json!({"op":"outcome","project":project,"objective":objective,"after":after}),
+        Commands::ChallengeFinding {
+            project,
+            record,
+            reason,
+        } => json!({"op":"challenge_finding","project":project,"record":record,"reason":reason}),
+        Commands::ResolveFinding {
+            project,
+            record,
+            challenge,
+            uphold,
+            reason,
+        } => {
+            json!({"op":"resolve_finding","project":project,"record":record,"challenge":challenge,"uphold":uphold,"reason":reason})
+        }
+        Commands::ReviewGroups {
+            project,
+            group,
+            exclude,
+            ordinary,
+            confirm,
+        } => {
+            let groups = group
+                .into_iter()
+                .map(|s| s.split(',').map(str::to_owned).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            let proposal = if ordinary {
+                json!({"mode":"ordinary"})
+            } else if groups.is_empty() {
+                Value::Null
+            } else {
+                json!({"mode":"independent","groups":groups,"exclude":exclude})
+            };
+            json!({"op":"review_groups","project":project,"proposal":proposal,"confirm":confirm})
+        }
+        Commands::Volunteer { action } => match action {
+            Volunteer::Offer {
+                project,
+                minutes,
+                cores,
+                review,
+                confirm,
+            } => {
+                let request =
+                    json!({"project":project,"minutes":minutes,"cores":cores,"review":review});
+                match confirm {
+                    Some(approval) => {
+                        json!({"op":"offer_compute","request":request,"approval":approval})
+                    }
+                    None => json!({"op":"preview_compute","request":request}),
+                }
+            }
+            Volunteer::Status => json!({"op":"offer_status"}),
+            Volunteer::End => json!({"op":"end_offer"}),
+        },
         Commands::Contribution { action } => return print_json(&action.execute(&dir)?),
         Commands::ExportWorker { output } => {
             return print_json(&kithrail_runtime::export_worker(&absolute(&output)?)?);
@@ -747,10 +899,17 @@ async fn main() -> Result<()> {
             };
             let rt = Runtime::new(db, dir, peer)?;
             let stop = rt.stop.clone();
+            #[cfg(unix)]
             let mut terminate =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             tokio::spawn(async move {
+                #[cfg(unix)]
                 tokio::select! {_ = tokio::signal::ctrl_c()=>{},_=terminate.recv()=>{}}
+                #[cfg(windows)]
+                if tokio::signal::ctrl_c().await.is_err() {
+                    return;
+                }
+
                 stop.cancel();
             });
             return rt.serve().await;

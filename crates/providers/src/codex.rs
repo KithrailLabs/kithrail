@@ -406,10 +406,14 @@ pub async fn codex_login(exe: &Path, home: &Path, token: &CancellationToken) -> 
 }
 fn turn_input(path: &Path, prompt: &str, images: &[Screenshot]) -> Result<Value> {
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
     let mut input = vec![json!({"type":"text","text":prompt,"text_elements":[]})];
     for (index, image) in images.iter().enumerate() {
         let filename = path.join(format!("capture-{index}.png"));
+        #[cfg(windows)]
+        let mut file = kithrail_windows::create_file(&filename)?;
+        #[cfg(unix)]
         let mut file = std::fs::OpenOptions::new()
             .mode(0o600)
             .create_new(true)

@@ -444,6 +444,11 @@ impl Adapter {
             Endpoint::Claude => {
                 claude::generate(b, prompt, images, Dispatch::new(&b.payment, token, s)).await
             }
+            #[cfg(windows)]
+            Endpoint::ClaudeCode { .. } => {
+                anyhow::bail!("Connect Claude Code on a macOS or Linux execution peer")
+            }
+            #[cfg(unix)]
             Endpoint::ClaudeCode { home } => {
                 let session =
                     kithrail_claude_code::Personal::open(home, Some(&b.model), prompt.max_tokens)

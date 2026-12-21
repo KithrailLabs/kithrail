@@ -85,10 +85,13 @@ impl ReviewContext<'_> {
                 .is_ok_and(|g| g.trusted)
         };
         let assignment = self.settings.projects.get(&v.project);
-        let needs_another_device = !c.allows_validation_on(&v.agents, self.node);
+        let independent = c.independent(self.policy, &v.agents, self.node);
+        let needs_another_device = !independent || !c.allows_validation_on(&v.agents, self.node);
         let slot = self.slot_hold(None, workflow::Residency::Concurrent);
         let reason = if self.jobs.contains_key(&key) {
             "Running checks in a private guest"
+        } else if !independent {
+            "Public verification needs a separate verified operator"
         } else if needs_another_device {
             "This computer contributed to the change. A different trusted device must validate it."
         } else if !trusted(self.node) {
@@ -127,7 +130,11 @@ impl ReviewContext<'_> {
         let mut remote = 0;
         let mut remote_online = 0;
         for (id, grant) in &self.policy.grants {
-            if id != self.node && trusted(id) && c.allows_validation_on(&v.agents, id) {
+            if id != self.node
+                && trusted(id)
+                && c.allows_validation_on(&v.agents, id)
+                && c.independent(self.policy, &v.agents, id)
+            {
                 remote += 1;
                 if self.connected(grant) {
                     remote_online += 1;
@@ -229,6 +236,7 @@ impl ReviewContext<'_> {
         let mut remote = 0;
         let mut remote_online = 0;
         let mut local = vec![];
+        let mut operators = BTreeSet::new();
         for (id, a) in &self.view.agents {
             let Ok(grant) = self.policy.execution_grant(&a.node, self.at) else {
                 continue;
@@ -237,6 +245,7 @@ impl ReviewContext<'_> {
                 || !self.view.spec.allowed_providers.contains(&a.provider)
                 || self.view.spec.check_agent_license(a).is_err()
                 || !can_review(c, a)
+                || !c.independent(self.policy, &self.view.agents, &a.node)
             {
                 continue;
             }
@@ -244,8 +253,14 @@ impl ReviewContext<'_> {
                 let Some(row) = self.local(c, id) else {
                     continue;
                 };
+                if let Some(r) = &self.policy.public_reviews {
+                    operators.insert(&r.operators[&a.node]);
+                }
                 local.push(row);
             } else {
+                if let Some(r) = &self.policy.public_reviews {
+                    operators.insert(&r.operators[&a.node]);
+                }
                 remote += 1;
                 if self.connected(grant) {
                     remote_online += 1;
@@ -255,7 +270,11 @@ impl ReviewContext<'_> {
         }
         let need_family = c.risk != Risk::Routine && families.len() < 2;
         let remaining = c.reviews_needed();
-        let eligible = remote + local.len();
+        let eligible = if self.policy.public_reviews.is_some() {
+            operators.len()
+        } else {
+            remote + local.len()
+        };
         local.truncate(8);
         ReviewQueue {
             remaining,

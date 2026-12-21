@@ -8,7 +8,7 @@
 </script>
 {#if goal&&current}
   <div class="goal-line">
-    <div class="caption">
+    <div class="goal-caption">
       {#if goal.persistent}<Repeat2 size={14} aria-hidden="true"/><b>Persistent</b>{/if}
       <span>{current.phase}</span>
       {#if current.continuations}<span>· {current.continuations} {current.continuations===1?'continuation':'continuations'}</span>{/if}
@@ -41,8 +41,8 @@
 {/if}
 <style>
   .goal-line {display:grid;gap:6px;margin:9px 0;font-size:12px;color:var(--secondary);overflow-wrap:anywhere}
-  .caption,.measurement {display:flex;align-items:center;flex-wrap:wrap;gap:6px}
-  .caption b,.caption :global(svg) {color:var(--lilac);font-size:12px}
+  .goal-caption,.measurement {display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+  .goal-caption b,.goal-caption :global(svg) {color:var(--lilac);font-size:12px}
   .measurement code {font-size:12px;color:var(--text)}
   .measurement :global(svg) {color:var(--blue)}
   .measurement span {color:var(--muted)}

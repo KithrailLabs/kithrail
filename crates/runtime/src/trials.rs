@@ -85,6 +85,8 @@ pub(super) fn provenance(db: &Store, weight: &Weight) -> Result<Proof> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ResultRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conditions: Option<reports::Conditions>,
     at: u64,
     skill: Skill,
     source: String,
@@ -146,6 +148,7 @@ impl History {
         self.recent.insert(
             0,
             ResultRow {
+                conditions: None,
                 at: now(),
                 skill,
                 source: proof.chain[0].repository.clone(),
@@ -184,7 +187,17 @@ fn scope(view: &View, s: &Settings) -> Id {
     ))
 }
 fn revision(view: &View, s: &Settings, grant: Option<&Grant>) -> Id {
-    digest(&(scope(view, s), grant))
+    digest(&("trial-consent/v2", scope(view, s), grant))
+}
+// The original sharing grant did not cover CPU architecture, license
+// provenance or per-case results. Only sharing nodes need new consent.
+fn grant_scope(view: &View, s: &Settings, policy: &TrialPolicy) -> Id {
+    let previous = scope(view, s);
+    if policy.share_reports {
+        digest(&("trial-conditions/v2", previous))
+    } else {
+        previous
+    }
 }
 fn allowed(view: &View, s: &Settings) -> ModelLicenses {
     ModelLicenses(
@@ -260,11 +273,13 @@ impl Runtime {
         let all = grants(&self.db)?;
         let grant = all.get(&v.project);
         let h: History = self.db.local(&ledger(&v.project))?.unwrap_or_default();
-        let stale = grant.is_some_and(|g| g.scope != scope(v, s));
+        let stale = grant.is_some_and(|g| g.scope != grant_scope(v, s, &g.policy));
         let problem = self.trial_access(v, s).err().map(|e| e.to_string());
         let blocked = grant.and_then(|g| {
             if stale {
-                return Some("Review the project or license changes".to_owned());
+                return Some(
+                    "Review changes to project access, licenses or shared trial details".to_owned(),
+                );
             }
             if let Some(msg) = &problem {
                 return Some(msg.clone());
@@ -281,9 +296,11 @@ impl Runtime {
             }
             state.trial_hold().map(str::to_owned)
         });
+        let summary = self.trial_digest(v, s, grant.map(|g| &g.policy), &h)?;
         Ok(
             json!({"expected":revision(v,s,grant),"policy":grant.map(|g|&g.policy),"problem":problem,
-            "reports":self.reports(v)?,"blocked":blocked,"stale":stale,"history":{"message":h.message,"kept":h.kept,
+            "reports":summary["reports"],"panels":summary["panels"],"panel_count":summary["total"],
+            "truncated":summary["truncated"],"blocked":blocked,"stale":stale,"history":{"message":h.message,"kept":h.kept,
             "recent":h.recent,"skipped":h.skipped,"next_scan":h.next_scan,"next_explore":h.next_explore,
             "reserved_bytes":h.reserved_bytes,"tested":h.seen.len()}}),
         )
@@ -313,16 +330,16 @@ impl Runtime {
                         self.db
                             .charter(p)?
                             .current()
-                            .execution_grant(&self.db.identity().id(), now())?
-                            .trusted,
-                        "Only trusted execution nodes may share signed model comparisons"
+                            .evaluator(&self.db.identity().id(), now())
+                            .is_some(),
+                        "Sharing requires a trusted execution node with independent evaluation access"
                     );
                 }
                 all.insert(
                     p.to_owned(),
                     Grant {
+                        scope: grant_scope(&view, s, &policy),
                         policy,
-                        scope: scope(&view, s),
                     },
                 );
             } else {

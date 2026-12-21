@@ -238,15 +238,29 @@ export interface TrialPolicy {
   publishers:string[];budget_mib:number;max_file_mib:number;keep:number;auto_connect:boolean;
   explore:boolean;try_reports:boolean;share_reports:boolean;
 }
-export interface TrialScore {correct:number;unsafe_approval:boolean;millis:number;peak_mib:number}
+export interface TrialScore {correct:number;unsafe_approval:boolean;millis:number;peak_mib:number;cases?:('pass'|'miss'|'invalid'|'unsafe_approval')[]}
+export interface TrialReport {
+  node:string;project:string;at:number;suite:string;skill:SkillTrial;score:TrialScore;incumbent:number;
+  object:string;legacy:boolean;panel:string;order?:number;
+  conditions?:{runtime:string;arch:string;threads:number;model_arch:string;tensor_kinds:number[];context:number;ram_mib:number;licenses:[string,string,string,string][]};
+  pin:{repository:string;revision:string;file:string;bytes:number;sha256:string;license:string;manifest_sha256:string};
+}
+interface Retraction {event:string;reason:string;after:number}
+export interface Comparison {
+  id:string;key:{weights:string;manifest:string;suite:string;skill:SkillTrial};
+  reports:string[];count:number;median_percent:number|null;panel:{event:string;evaluators:string[]}|null;
+  missing:{device:string;online:boolean;eligible:boolean}[];suspended:boolean;pending:boolean;
+  warnings:{object:string;device:string;withdrawal:Retraction|null;resolution:{explanation:{device:string;reason:string;event:string};evidence:string[]}|null}[];
+  withdrawals:{object:string;device:string;withdrawal:Retraction}[];reason:string|null;
+  free_mib:number;needed_mib:number;eligible_for_comparison:boolean;
+}
 export interface TrialTerms {
   file:string;sha256:string;bytes:number;
   chain:{repository:string;revision:string;file:string;license:string;sha256:string;text:string;bases:string[]}[];
 }
 export interface Trials {
   policy:TrialPolicy|null;expected:string;blocked:string|null;problem:string|null;stale:boolean;
-  reports:{node:string;project:string;at:number;suite:string;skill:SkillTrial;score:TrialScore;incumbent:number;
-    pin:{repository:string;revision:string;file:string;bytes:number;sha256:string;license:string;manifest_sha256:string}}[];
+  reports:TrialReport[];panels:Comparison[];panel_count:number;truncated:boolean;
   history:{
     kept:string[];skipped:string[];message:string;next_scan:number;next_explore:number;reserved_bytes:number;tested:number;
     recent:{at:number;skill:SkillTrial;source:string;file:string;sha256:string;
@@ -278,7 +292,7 @@ export interface Snapshot {
     local:null|PublisherScope;
     outstanding:null|{id:string;merged:number;staged:number;repositories:number;stale:boolean}
   };
-  projects:Project[];view:View|null;spec_hash:string|null;policy:{owner:string;publisher:string;grants:MapOf<Grant>;allow_publish:boolean}|null;
+  projects:Project[];view:View|null;spec_hash:string|null;policy:{owner:string;publisher:string;grants:MapOf<Grant>;allow_publish:boolean;public_reviews?:{operators:MapOf<string>;excluded:string[]}}|null;
   intake?:IntakeStatus|null;
   goal_status?:MapOf<GoalStatus>;
   resumptions?:MapOf<{attempt:string;used:number;limit:number;correction:boolean;next_step:string|null}>;
@@ -302,9 +316,13 @@ export interface Snapshot {
   account_usage?:MapOf<AccountUsage>;
   accounts:MapOf<{capacity:number;spent:number;reserve_percent:number;emergency_percent:number;outstanding:MapOf<Exposure>;batch?:MeteredBatch;
     cap_micros:number;billed_micros:number;reset:number|null;estimated:boolean}>;
-  bindings:{id:string;agent:string;registered?:boolean;personal_blocked?:boolean;provider:string;model:string;review_benchmark?:ReviewBenchmark|null;retry_at?:number|null;retry_threads?:number|null;load_ms?:number|null;gpu:boolean;benchmark:{at:number;load_ms:number;peak_mib:number;millis:number;generated:number;passed:string[];failed:string[]}|null;disabled:boolean;budget:boolean;directed_budget?:boolean;skills:string[];projects:string[];account:string|null}[];
+  bindings:{id:string;agent:string;registered?:boolean;personal_blocked?:boolean;provider:string;model:string;review_benchmark?:ReviewBenchmark|null;retry_at?:number|null;retry_threads?:number|null;load_ms?:number|null;gpu:boolean;benchmark:{at:number;load_ms:number;peak_mib:number;millis:number;generated:number;passed:string[];failed:string[]}|null;disabled:boolean;budget:boolean;funding_hold?:string|null;directed_budget?:boolean;skills:string[];projects:string[];account:string|null}[];
   local_backend:'cpu'|'metal'|'cuda';contribution:Contribution;resource_limits:ResourceLimits;limits_hash:string;assigned:boolean;enrolled:boolean;shared_sources?:boolean;replicated_input:boolean;example:boolean;validation:boolean;blocked:string|null;automatic_guest_blocked?:string|null;disk_bytes:number;cache_mib:number;artifact_bytes:number;cache_disk_allowance?:number;sync_mib:number;missing:string[];
   catalog:LocalModel[];
+  volunteer?:OfferStatus;
+  confirmations?:MapOf<{received:number;current_control:boolean;matching_inventory:boolean;checked:number|null;receipt:string}>;
+  integrity?:{project:string;objects:string;checked:number;files:number;bytes:number}|null;
+  referenced_files?:number;
   project_focus?:FocusReport;
   model_licenses:LicensePolicy;
   ollama?:Record<string,string>;
@@ -327,12 +345,26 @@ export interface InstallationReport {
 export interface GuestTest {
   arch:string; memory_mib:number; disk_mib:number; boot_millis:[number,number]; elapsed_millis:number;
 }
+export type ComputeRequest = {project:string; minutes:number; cores:number; review:boolean};
+export interface ComputePreview {
+  request:ComputeRequest; spec:string; snapshot:string; epoch:number; approval:string;
+  bytes:number; inputs:MapOf<string[]>; checks:string[]; reviewers:MapOf<string>; model_mib:number;
+  guest:GuestLimits; cache_mib:number; sync_mib:number; idle_seconds:number; utc_hours:number[]; expires:number;
+}
+export interface OfferStatus {
+  active:boolean; scope?:ComputePreview; blocked?:string|null;
+  summary:{project:string; started:number; until:number; ended:number|null; reason:string|null;
+    checks:number; reviews:number; interrupted:number; worker_seconds:number; transfer_bytes:number;
+    last_candidate:string|null}|null;
+}
 
 export interface ReleaseCheck {
   installed:string;latest:string|null;state:'available'|'current'|'ahead'|'unpublished';page:string
 }
 type Intent = 'model_trials' | 'set_model_trials' | 'trial_terms' | 'inspect_intake' | 'enable_intake' | 'check_intake' | 'disable_intake' | 'intake_status' | 'dismiss_intake' | 'doctor' | 'check_release' | 'relocate' | 'check_guest' | 'local_template' | 'preview_checkouts' | 'connect_checkouts' | 'game_template' | 'kithrail_template' | 'create_example' | 'create_team_example' | 'inspect_repository' | 'inspect_revisions' | 'update_revisions' | 'preview_repository' | 'import_repository' | 'status' | 'portrait' | 'create' | 'update_project' | 'objective' | 'steer' | 'plan' | 'audience' | 'announce' | 'message' | 'mention' | 'respond'
   | 'note' | 'answer' | 'reopen' | 'cancel' | 'permit' | 'pause' | 'stop_local' | 'contribute' | 'account' | 'billing_history' | 'withdraw' | 'thread' | 'decisions' | 'decision' | 'search'
+  | 'preview_compute' | 'offer_compute' | 'end_offer' | 'verify_holdings' | 'review_groups'
+  | 'outcome' | 'challenge_finding' | 'resolve_finding' | 'change_trial'
   | 'withdraw_publisher' | 'symbols' | 'evidence' | 'visual_assessment' | 'patch' | 'invite' | 'join' | 'revoke' | 'ticket' | 'pair' | 'profile' | 'refresh' | 'setup_environment' | 'setup_local' | 'setup_team' | 'project_focus' | 'set_project_focus' | 'model_licenses' | 'set_model_licenses' | 'inspect_ollama' | 'ollama_terms' | 'import_ollama' | 'test_ollama' | 'inspect_cargo' | 'prepare_cargo' | 'remove_cargo' | 'cancel_install' | 'detach' | 'baseline' | 'benchmark_model' | 'adoption' | 'preview_share' | 'share' | 'provider_models' | 'codex_login' | 'codex_logout' | 'cancel_login' | 'setup_provider';
 
 export function request<T = unknown>(op:Intent, args:Record<string,unknown> = {}):Promise<T> {

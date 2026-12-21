@@ -5,10 +5,9 @@ use anyhow::{Context, Result};
 use kithrail_inference::{Model, catalog};
 use kithrail_isolation::{Config, Limits, free_mib};
 use serde_json::{Value, json};
-use std::{
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 mod ceilings;
 pub(super) use ceilings::host_limits;
@@ -75,6 +74,16 @@ impl PackagePaths {
     }
 }
 
+#[cfg(windows)]
+fn platform() -> (&'static str, bool, bool) {
+    ("Coordination only", false, false)
+}
+#[cfg(windows)]
+pub(super) fn executable(_: &Path) -> bool {
+    // Only for execution helpers. No supported local isolation backend.
+    false
+}
+#[cfg(unix)]
 pub(super) fn executable(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -118,7 +127,9 @@ pub(super) fn guest_issue(vm: &Config) -> Option<String> {
 
 fn guest_issue_for(vm: &Config, host: bool) -> Option<String> {
     if !host {
-        return Some(if cfg!(target_os="linux"){
+        return Some(if cfg!(windows) {
+            "This Windows node coordinates work. Connect a Linux or Apple Silicon peer for isolated tasks and inference."
+        }else if cfg!(target_os="linux"){
             "Private guests are unavailable. Check KVM, cgroups v2 and the Kithrail guest service socket."
         }else {
             "Private guests are unavailable. Check Apple Silicon and the Virtualization framework."
@@ -216,6 +227,7 @@ impl WorkerArchive {
         Ok((archive, path))
     }
     fn export(resources: &Path, destination: &Path) -> Result<Self> {
+        #[cfg(unix)]
         use std::os::unix::fs::OpenOptionsExt;
         anyhow::ensure!(
             destination.is_absolute()
@@ -230,10 +242,15 @@ impl WorkerArchive {
         let mut target = tempfile::Builder::new()
             .prefix(".kithrail-kit-")
             .tempfile_in(dir)?;
-        let mut input = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(kithrail_windows::NO_FOLLOW);
+        }
+        let mut input = options.read(true).open(path)?;
         anyhow::ensure!(input.metadata()?.is_file(), "worker kit not found");
         let bytes = std::io::copy(&mut input, &mut target)?;
         target.as_file().sync_all()?;

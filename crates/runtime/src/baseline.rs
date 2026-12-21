@@ -84,6 +84,22 @@ fn preview(stdout: &str, stderr: &str) -> String {
 }
 
 impl Baseline {
+    /// A baseline is a local observation only. Never use its bounded preview
+    /// as evidence for a candidate. Omit mixed streams and partial results.
+    pub(crate) fn reading(&self, target: &Target) -> Option<Value> {
+        if !self.passed || self.failure.is_some() || self.phase.is_some() || self.finished == 0 {
+            return None;
+        }
+        let check = self
+            .checks
+            .iter()
+            .find(|c| c.name == target.check && c.passed)?;
+        let text = check.output.trim();
+        if text.len() > 48 || !text.parse::<f64>().is_ok_and(f64::is_finite) {
+            return None;
+        }
+        Some(json!({"check":target.check,"value":text,"at":self.finished}))
+    }
     /// Only a complete, current failing run can be the starting point for
     /// a new objective. This token stays in the local control plane.
     pub(crate) fn draft_key(&self, v: &View) -> Option<Id> {

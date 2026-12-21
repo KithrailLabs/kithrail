@@ -32,7 +32,9 @@ use tokio::{
 };
 
 mod activity;
+mod confirmation;
 pub use activity::{ActivityHint, WorkNotice};
+pub use confirmation::{Confirmation, Integrity, confirmations, last_integrity, verify_holdings};
 mod discovery;
 mod exchange;
 mod inventory;
@@ -53,6 +55,8 @@ enum Query {
         head: Id,
         contact: Box<Card>,
         known: Map<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        challenge: Option<Id>,
     },
     Wake,
     Page {
@@ -77,6 +81,8 @@ enum Answer {
         supports_wake: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         activity: Vec<ActivityHint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation: Option<Box<confirmation::Statement>>,
     },
     Acknowledged,
     EventPage(Vec<Id>),
@@ -226,6 +232,7 @@ impl Server {
                         head,
                         contact,
                         known,
+                        challenge,
                     } => {
                         ensure!(
                             contact.value.addr.id == conn.remote_id()
@@ -237,8 +244,12 @@ impl Server {
                         let contacts = self.referrals(&ch, &author, known)?;
                         let state = Inventory::new(&self.db, p, ch.head())?;
                         let summary = state.summary();
+                        let confirmation = challenge
+                            .filter(|nonce| valid_hash(nonce))
+                            .map(|nonce| Box::new(state.confirm(&self.db, &author, nonce)));
                         inventory = Some(state);
                         Answer::Index {
+                            confirmation,
                             policy: (head != ch.head()).then_some(ch),
                             summary,
                             contacts,
@@ -286,6 +297,7 @@ impl Server {
                 && let Some(notice) = ch.revocation(&other, head)
             {
                 Answer::Index {
+                    confirmation: None,
                     policy: Some(notice),
                     summary: Summary::default(),
                     contacts: vec![],

@@ -8,6 +8,7 @@ use kithrail_store::Allowance;
 mod catalog;
 pub(crate) mod usage;
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
 #[derive(Deserialize, Clone)]
@@ -100,6 +101,11 @@ pub(crate) struct Authorization {
 
 /// Inventory and account setup must agree on which installations count.
 /// Looking up the executable never creates the private login directory.
+#[cfg(windows)]
+pub(super) fn codex_binary() -> Result<PathBuf> {
+    bail!("Connect a private Codex installation on a Linux or macOS peer")
+}
+#[cfg(unix)]
 pub(super) fn codex_binary() -> Result<PathBuf> {
     [
         "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
@@ -170,10 +176,13 @@ impl Runtime {
     fn codex_endpoint(&self) -> Result<Endpoint> {
         let binary = codex_binary()?;
         let home = self.home.join("codex-login");
+        #[cfg(unix)]
         if !home.try_exists()? {
             std::fs::DirBuilder::new().mode(0o700).create(&home)?;
         }
+        #[cfg(unix)]
         let info = home.symlink_metadata()?;
+        #[cfg(unix)]
         ensure!(
             info.is_dir() && info.mode() & 0o077 == 0 && info.uid() == unsafe { libc::geteuid() },
             "Codex login directory must be private"

@@ -10,9 +10,11 @@ use tokio_util::sync::CancellationToken;
 
 mod gguf;
 pub mod hub;
+#[cfg(unix)]
 mod library;
 mod license;
 use kithrail_core::ModelLicense;
+#[cfg(unix)]
 pub use library::Library;
 
 const DOMAIN: &str = "kithrail.local-ollama-import.verified-license.v1";
@@ -117,6 +119,7 @@ pub struct Entry {
 }
 
 impl Entry {
+    #[cfg(unix)]
     fn available(candidate: Candidate) -> Self {
         Self {
             reference: candidate.reference.clone(),
@@ -125,6 +128,7 @@ impl Entry {
             reason: None,
         }
     }
+    #[cfg(unix)]
     fn blocked(reference: &str, reason: String) -> Self {
         Self {
             reference: reference.to_owned(),

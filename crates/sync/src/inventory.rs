@@ -15,6 +15,7 @@ pub(super) struct Summary {
 pub(super) struct Inventory {
     pub project: Id,
     pub policy: Id,
+    pub control: Id,
     events: Vec<Id>,
     objects: Vec<(Id, u64)>,
 }
@@ -28,12 +29,17 @@ fn page<T>(values: &[T], offset: usize) -> Result<&[T]> {
 }
 impl Inventory {
     pub fn new(db: &Store, project: &str, policy: Id) -> Result<Self> {
+        let (view, objects) = db.inventory_view(project)?;
         Ok(Self {
             project: project.into(),
             policy,
+            control: confirmation::control(&view),
             events: db.record_ids(project)?,
-            objects: db.advertised_objects(project)?,
+            objects,
         })
+    }
+    pub(super) fn available_ids(&self) -> impl Iterator<Item = &Id> {
+        self.objects.iter().map(|(key, _)| key)
     }
     pub fn summary(&self) -> Summary {
         Summary {

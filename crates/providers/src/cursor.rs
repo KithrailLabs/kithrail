@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 fn runtimes() -> &'static [&'static str] {
@@ -12,6 +13,19 @@ fn runtimes() -> &'static [&'static str] {
     ]
 }
 
+#[cfg(windows)]
+fn executable(_: &Path) -> bool {
+    false
+}
+#[cfg(windows)]
+fn private_node(_: &Path) -> Option<PathBuf> {
+    None
+}
+#[cfg(windows)]
+fn command(_: &Path, _: &Path, _: &Path, _: bool) -> Result<Command> {
+    bail!("No isolated Cursor adapter installed on Windows")
+}
+#[cfg(unix)]
 fn executable(node: &Path) -> bool {
     node.is_absolute()
         && node
@@ -19,12 +33,14 @@ fn executable(node: &Path) -> bool {
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
+#[cfg(unix)]
 fn private_executable_mode(mode: u32) -> bool {
     matches!(mode & 0o7777, 0o500 | 0o700)
 }
 
 /// A standalone runtime can live beside the adapter on a single node. Only
 /// accept it in the owner's private adapter tree, never from a checkout or PATH.
+#[cfg(unix)]
 fn private_node(adapter: &Path) -> Option<PathBuf> {
     let parent = adapter.parent()?;
     // SAFETY: geteuid only reads this process's effective user ID.

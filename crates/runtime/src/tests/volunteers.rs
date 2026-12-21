@@ -1,0 +1,519 @@
+use super::*;
+use kithrail_project::{ChangeSet, Edit, Proposal};
+
+pub(super) fn reading(idle: u64) -> Health {
+    Health {
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        cores: 4,
+        total_mib: 16384,
+        free_mib: 8192,
+        on_ac: Some(true),
+        idle_secs: Some(idle),
+        ..Default::default()
+    }
+}
+
+fn node(root: &Path, name: &str) -> Result<Arc<Runtime>> {
+    let home = root.join(name);
+    std::fs::create_dir_all(home.join("guests"))?;
+    Runtime::new(
+        Store::open(home.join("data"), Identity::generate())?,
+        home,
+        None,
+    )
+}
+
+fn request(p: &str) -> ComputeRequest {
+    ComputeRequest {
+        project: p.into(),
+        cores: 1,
+        minutes: 60,
+        review: false,
+    }
+}
+
+fn sync(source: &Runtime, dest: &Runtime, p: &str) -> Result<()> {
+    dest.db.update(p, &source.db.charter(p)?)?;
+    dest.db
+        .ingest(p, &source.db.records(p, &source.db.record_ids(p)?)?)?;
+    for key in source.db.object_ids(p)? {
+        assert_eq!(dest.db.put(p, &source.db.get(p, &key)?)?, key);
+    }
+    Ok(())
+}
+
+pub(super) fn offer(rt: &Runtime, p: &str) -> Result<Id> {
+    let q = request(p);
+    let preview = rt.preview_compute(q.clone())?;
+    assert_eq!(preview["model_mib"], 0);
+    assert_eq!(preview["reviewers"], json!({}));
+    assert_eq!(preview["request"]["minutes"], 60);
+    let key = preview["approval"].as_str().unwrap();
+    assert!(
+        rt.offer_compute(
+            ComputeRequest {
+                minutes: 61,
+                ..q.clone()
+            },
+            key
+        )
+        .is_err()
+    );
+    assert!(
+        rt.offer_compute(
+            ComputeRequest {
+                review: true,
+                ..q.clone()
+            },
+            key
+        )
+        .is_err()
+    );
+    assert!(
+        rt.offer_compute(
+            ComputeRequest {
+                cores: 0,
+                ..q.clone()
+            },
+            key
+        )
+        .is_err()
+    );
+    rt.offer_compute(q, key)?;
+    assert!(!rt.settings().contribution.enabled);
+    assert!(rt.settings().bindings.is_empty());
+    assert!(rt.contribution(enabled(), None, None).is_err());
+    Ok(key.to_owned())
+}
+
+fn join(owner: &Runtime, volunteer: &Runtime, p: &str) -> Result<()> {
+    let invitation = owner.db.invite(
+        p,
+        Grant {
+            role: Role::Executor,
+            device: volunteer.db.identity().device(),
+            expires: 0,
+            trusted: true,
+        },
+        600,
+    )?;
+    volunteer.db.join(&owner.db.identity().id(), &invitation)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn offers_never_grant_membership_or_host_access() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owner = node(root.path(), "owner")?;
+    let host = node(root.path(), "reader")?;
+    let info = owner.control(Control::CreateExample).await?;
+    let p = info["project"].as_str().unwrap();
+    let q = request(p);
+    assert!(host.preview_compute(q.clone()).is_err());
+    let invitation = owner.db.invite(
+        p,
+        Grant {
+            role: Role::Contributor,
+            device: host.db.identity().device(),
+            expires: 0,
+            trusted: false,
+        },
+        600,
+    )?;
+    host.db.join(&owner.db.identity().id(), &invitation)?;
+    sync(&owner, &host, p)?;
+    assert!(host.preview_compute(q.clone()).is_err());
+    assert!(host.offer_compute(q, "forged").is_err());
+    assert!(host.offer_status()?["summary"].is_null());
+    assert!(host.settings().projects.is_empty());
+    assert!(host.settings().bindings.is_empty());
+    Ok(())
+}
+
+struct Scenario {
+    host: Arc<Runtime>,
+    first: Arc<Runtime>,
+    next: Arc<Runtime>,
+    project: Id,
+    key: Id,
+    _root: tempfile::TempDir,
+}
+
+async fn scenario() -> Result<Scenario> {
+    let root = tempfile::tempdir()?;
+    let host = node(root.path(), "owner")?;
+    let first = node(root.path(), "first")?;
+    let next = node(root.path(), "next")?;
+    let info = host.control(Control::CreateExample).await?;
+    let p = info["project"].as_str().unwrap();
+    join(&host, &first, p)?;
+    join(&host, &next, p)?;
+    let db = &host.db;
+    let v = db.view(p)?;
+    let author = prompts::agent(
+        &local(p, &["implement"]),
+        &db.identity().id(),
+        Profile {
+            name: "Fixture Author".into(),
+            presentation: "neutral".into(),
+            avatar: Default::default(),
+        },
+    )?;
+    db.append(
+        p,
+        Action::Profile {
+            agent: author.clone(),
+        },
+    )?;
+    let goal = info["objective"].as_str().unwrap();
+    let title = &v.objectives[goal].title;
+    db.append(
+        p,
+        Action::Plan {
+            objective: goal.into(),
+            revision: 1,
+            tasks: prompts::rule_plan(title, &prompts::rules(title), &v.spec)?,
+        },
+    )?;
+    let task = db.view(p)?.tasks.keys().next().unwrap().clone();
+    let change=ChangeSet::create(&host.tree(&v).await?,&task,Proposal{
+        summary:"Require open doors and at least one free seat before boarding.".into(),
+        edits:vec![Edit{repo:"demo".into(),path:"boarding.py".into(),
+            content:"def can_board(train_station, passenger_station, stopped, doors_open, seats_free):\n    return train_station == passenger_station and stopped and doors_open and seats_free > 0\n".into(), remove:false}]
+    })?;
+    db.append(
+        p,
+        Action::Claim {
+            task,
+            agent: author.id(),
+            attempt: "change".into(),
+            score: 100_000,
+            until: now() + 300,
+            basis: None,
+        },
+    )?;
+    db.append(
+        p,
+        Action::Start {
+            attempt: "change".into(),
+        },
+    )?;
+    db.append(
+        p,
+        Action::Submit {
+            attempt: "change".into(),
+            artifact: db.put(p, &serde_json::to_vec(&change)?)?,
+            changes: change.repositories(),
+            coauthors: Default::default(),
+            usage: Usage::default(),
+            rebased_from: None,
+        },
+    )?;
+    let key = db.view(p)?.attempts["change"].result.clone().unwrap();
+    for r in [&first, &next] {
+        sync(&host, r, p)?;
+        let mut a = Assignment::new(v.spec.clone());
+        a.replicated_input = true;
+        let mut settings = Settings {
+            vm: Some(environment(&r.home.join("guests"))?),
+            projects: Map::from([(p.into(), a)]),
+            ..Default::default()
+        };
+        // The one-hour offer must override these more permissive device preferences.
+        settings.contribution.allow_battery = true;
+        settings.contribution.idle_seconds = 0;
+        r.configure(settings)?;
+    }
+    Ok(Scenario {
+        host,
+        first,
+        next,
+        project: p.to_owned(),
+        key,
+        _root: root,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "two trusted peers, a shared snapshot and private guests with Python"]
+async fn volunteer_preemption_handoff_and_restart() -> Result<()> {
+    let Scenario {
+        host,
+        first,
+        next,
+        project,
+        key,
+        _root,
+    } = scenario().await?;
+    let p = &project;
+    let prior = offer(&first, p)?;
+    for sample in [
+        reading(0),
+        reading(599),
+        Health {
+            on_ac: Some(false),
+            ..reading(999)
+        },
+    ] {
+        first.pressure(sample);
+        first.dispatch()?;
+        assert!(first.state.lock().jobs.is_empty());
+    }
+    first.pressure(reading(600));
+    first.dispatch()?;
+    tokio::time::timeout(Duration::from_secs(40), async {
+        while std::fs::read_dir(first.home.join("guests"))?
+            .next()
+            .is_none()
+        {
+            ensure!(
+                !first.state.lock().jobs.is_empty(),
+                "guest was never dispatched"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let start = std::time::Instant::now();
+    first.pressure(reading(0));
+    assert!(
+        first
+            .state
+            .lock()
+            .jobs
+            .values()
+            .all(|job| job.token.is_cancelled())
+    );
+    assert!(start.elapsed() < Duration::from_secs(2));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !first.state.lock().jobs.is_empty()
+            || std::fs::read_dir(first.home.join("guests"))?
+                .next()
+                .is_some()
+        {
+            first.dispatch()?;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    println!("Temporary guest reclaimed in {:?}", start.elapsed());
+    assert!(first.db.view(p)?.candidates[&key].checks.is_empty());
+    assert_eq!(first.offer_status()?["summary"]["interrupted"], 1);
+    first.end_offer("Owner returned")?;
+    assert!(first.offer_compute(request(p), &prior).is_err());
+    assert!(!first.settings().projects[p].validation);
+    offer(&next, p)?;
+    next.pressure(reading(800));
+    next.dispatch()?;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        while !next.state.lock().jobs.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let completed = next.db.view(p)?;
+    let candidate = &completed.candidates[&key];
+    assert_eq!(
+        candidate.gate(completed.epoch, &completed.spec),
+        Gate::Review,
+        "{:?}",
+        next.state.lock().feed
+    );
+    next.verify(&completed, candidate)?;
+    assert_eq!(next.offer_status()?["summary"]["checks"], 1);
+    assert_eq!(next.offer_status()?["summary"]["reviews"], 0);
+    assert!(
+        next.offer_status()?["summary"]["transfer_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let home = next.home.clone();
+    let identity = next.db.identity().clone();
+    drop(next);
+    let restarted = Runtime::new(Store::open(home.join("data"), identity)?, home, None)?;
+    assert_eq!(restarted.offer_status()?["active"], false);
+    assert_eq!(restarted.offer_status()?["summary"]["checks"], 1);
+    assert!(!restarted.settings().contribution.enabled);
+    offer(&first, p)?;
+    host.db.revoke(p, &first.db.identity().id())?;
+    first.db.update(p, &host.db.charter(p)?)?;
+    first.interrupt_obsolete(p);
+    assert_eq!(first.offer_status()?["active"], false);
+    assert!(first.preview_compute(request(p)).is_err());
+    Ok(())
+}
+
+fn review_offer(rt: &Runtime, p: &str, replacement: bool) -> Result<Id> {
+    let mut s = rt.settings();
+    let mut binding = local(p, &["review"]);
+    let cores = if replacement { 2 } else { 1 };
+    if replacement {
+        binding.model = "qwen3-1.7b-q8".into();
+        s.vm.as_mut().unwrap().limits.cores = cores;
+        if let Endpoint::Local { worker } = &mut binding.endpoint {
+            worker.model = binding.model.clone();
+            worker.weights = std::env::var("KITHRAIL_PLANNER")?.into();
+        }
+    }
+    let expected = binding.model.clone();
+    let id = persistence::profile(&rt.db, p, &binding)?;
+    s.bindings.insert(binding.id.clone(), binding);
+    rt.configure(s)?;
+    let q = ComputeRequest {
+        review: true,
+        cores,
+        ..request(p)
+    };
+    let preview = rt.preview_compute(q.clone())?;
+    assert_eq!(preview["reviewers"]["local"], expected);
+    assert!(preview["model_mib"].as_u64().unwrap() > 0);
+    rt.offer_compute(q, preview["approval"].as_str().unwrap())?;
+    assert_eq!(rt.state.lock().cap_review_threads(4), cores);
+    Ok(id)
+}
+
+async fn finish_job(rt: &Arc<Runtime>) -> Result<()> {
+    rt.pressure(reading(900));
+    rt.dispatch()?;
+    tokio::time::timeout(Duration::from_secs(450), async {
+        while !rt.state.lock().jobs.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated guests with Python and a verified CPU reviewer"]
+async fn return_during_streamed_review_hands_off_without_partial_vote() -> Result<()> {
+    let Scenario {
+        first,
+        next,
+        project: p,
+        key,
+        _root,
+        ..
+    } = scenario().await?;
+    offer(&next, &p)?;
+    finish_job(&next).await?;
+    assert_eq!(next.offer_status()?["summary"]["checks"], 1);
+    next.end_offer("Validation finished")?;
+    sync(&next, &first, &p)?;
+    let interrupted = review_offer(&first, &p, false)?;
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal = active.clone();
+    let probe = tokio::spawn(first.clone().monitor_with(move || {
+        move || {
+            reading(if signal.load(Ordering::Acquire) {
+                0
+            } else {
+                900
+            })
+        }
+    }));
+    let pid = tokio::time::timeout(Duration::from_secs(150), async {
+        loop {
+            first.dispatch()?;
+            {
+                let state = first.state.lock();
+                if let Some((pid, _)) = state.workers.get("local")
+                    && state.progress.values().any(|p| p.response_bytes >= 8)
+                {
+                    return Ok::<_, anyhow::Error>(*pid);
+                }
+                ensure!(
+                    state.feed.iter().all(|e| !e.error),
+                    "review interrupted early {:?}",
+                    state.feed
+                );
+                ensure!(
+                    first.db.view(&p)?.candidates[&key].reviews.is_empty(),
+                    "review did not stream"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await??;
+    let started = std::time::Instant::now();
+    active.store(true, Ordering::Release);
+    let mut blocked = None;
+    loop {
+        first.dispatch()?;
+        let elapsed = started.elapsed();
+        {
+            let state = first.state.lock();
+            if state.health.idle_secs == Some(0)
+                && state.jobs.values().all(|j| j.token.is_cancelled())
+            {
+                blocked.get_or_insert(elapsed);
+            }
+        }
+        // SAFETY: signal zero only checks the known test process.
+        let gone = unsafe { libc::kill(pid as i32, 0) } < 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if gone
+            && blocked.is_some()
+            && first.state.lock().jobs.is_empty()
+            && std::fs::read_dir(first.home.join("guests"))?
+                .next()
+                .is_none()
+        {
+            break;
+        }
+        ensure!(
+            elapsed < Duration::from_secs(10),
+            "review did not release resources"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    ensure!(
+        blocked.unwrap() < Duration::from_secs(2),
+        "review did not pause promptly"
+    );
+    println!(
+        "Stopped review in {:?}, released resources in {:?}",
+        blocked.unwrap(),
+        started.elapsed()
+    );
+    let checkpoint = format!("review-checkpoint/{}", digest(&(&p, &interrupted)));
+    let saved = first
+        .db
+        .local::<Value>(&checkpoint)?
+        .context("missing private rerun checkpoint")?;
+    assert_eq!(saved["proofs"].as_array().unwrap().len(), 1);
+    first.dispatch()?;
+    assert!(first.state.lock().jobs.is_empty());
+    assert!(first.db.view(&p)?.candidates[&key].reviews.is_empty());
+    first.end_offer("User resumed work")?;
+    assert_eq!(first.state.lock().cap_review_threads(4), 4);
+    let receipt = first.offer_status()?["summary"].clone();
+    assert_eq!(receipt["reviews"], 0);
+    assert_eq!(receipt["interrupted"], 1);
+    first.stop.cancel();
+    probe.await?;
+    sync(&first, &next, &p)?;
+    assert!(next.db.local::<Value>(&checkpoint)?.is_none());
+    let replacement = review_offer(&next, &p, true)?;
+    finish_job(&next).await?;
+    let result = next.db.view(&p)?;
+    let c = &result.candidates[&key];
+    assert_eq!(c.reviews.len(), 1, "{:?}", next.state.lock().feed);
+    assert!(c.reviews.contains_key(&replacement));
+    assert!(!c.reviews.contains_key(&interrupted));
+    next.verify(&result, c)?;
+    println!(
+        "Replacement independently completed review, approved = {}",
+        c.reviews[&replacement].approve
+    );
+    let receipt = next.offer_status()?["summary"].clone();
+    assert_eq!(receipt["reviews"], 1);
+    assert!(receipt["transfer_bytes"].as_u64().unwrap() > 0);
+    next.end_offer("Completed review")?;
+    Ok(())
+}

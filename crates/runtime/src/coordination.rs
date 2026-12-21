@@ -118,6 +118,9 @@ impl Peers {
                 Gate::Tests => Operation::Validate {
                     candidate: c.id.clone(),
                 },
+                _ if v.needs_witness(c) => Operation::Reproduce {
+                    candidate: c.id.clone(),
+                },
                 _ => continue,
             };
             show(op, Some(&c.task), None);
@@ -181,6 +184,11 @@ fn capacity(v: &View, op: &Operation) -> Option<usize> {
                 .get(candidate)
                 .is_some_and(|c| c.gate(v.epoch, &v.spec) == Gate::Tests),
         )),
+        Operation::Reproduce { candidate } => Some(usize::from(
+            v.candidates
+                .get(candidate)
+                .is_some_and(|c| v.needs_witness(c)),
+        )),
         Operation::Assist { .. } | Operation::Discover { .. } => Some(1),
         _ => None,
     }
@@ -196,8 +204,24 @@ struct Seat {
 
 fn seat(v: &View, p: &Policy, op: &Operation, node: &str, hint: &ActivityHint) -> Option<Seat> {
     let g = p.execution_grant(node, now()).ok()?;
+    if let Operation::Validate { candidate } | Operation::Review { candidate } = op
+        && !v.candidates.get(candidate)?.independent(p, &v.agents, node)
+    {
+        return None;
+    }
     let mut weight = 0;
     let identity = match op {
+        Operation::Reproduce { candidate } => {
+            let c = v.candidates.get(candidate)?;
+            if !g.trusted
+                || hint.agent.is_some()
+                || !v.needs_witness(c)
+                || !c.independent_witness(p, &v.agents, node)
+            {
+                return None;
+            }
+            node.to_owned()
+        }
         Operation::Validate { candidate } => {
             if !g.trusted
                 || hint.agent.is_some()
@@ -248,10 +272,20 @@ fn seat(v: &View, p: &Policy, op: &Operation, node: &str, hint: &ActivityHint) -
             id.clone()
         }
     };
+    let tiebreak = digest(&(&hint.step, &identity));
+    let identity = if matches!(op, Operation::Review { .. }) {
+        p.public_reviews
+            .as_ref()
+            .and_then(|r| r.operators.get(node))
+            .cloned()
+            .unwrap_or(identity)
+    } else {
+        identity
+    };
     Some(Seat {
         waiting: !hint.started,
         merit: Reverse(weight),
-        tiebreak: digest(&(&hint.step, &identity)),
+        tiebreak,
         identity,
     })
 }
@@ -325,12 +359,12 @@ impl Runtime {
             .collect::<Vec<_>>();
         offered.sort_unstable();
         let mut distinct = BTreeSet::new();
-        let identity = hint.agent.as_deref().unwrap_or(&node);
+        let own = seat(&current, policy, &job.op, &node, &hint);
         let chosen = offered
             .iter()
             .filter(|s| distinct.insert(s.identity.as_str()))
             .take(slots)
-            .any(|s| s.identity == identity);
+            .any(|s| own.as_ref() == Some(s));
         if !chosen {
             // Defer locally and immediately release the slot. No inference,
             // evidence, signed vote or allowance reservation was created.

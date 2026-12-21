@@ -30,6 +30,9 @@ pub(super) fn check(
             );
         }
     }
+    #[cfg(windows)]
+    let source = kithrail_windows::read_private(backup)?;
+    #[cfg(unix)]
     let source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -41,7 +44,14 @@ pub(super) fn check(
         "expected a complete encrypted backup file"
     );
     if destination.is_file() {
+        #[cfg(windows)]
+        ensure!(
+            !same_file::is_same_file(backup, &destination)?,
+            "select an exported backup instead of the running database"
+        );
+        #[cfg(unix)]
         let current = destination.metadata()?;
+        #[cfg(unix)]
         ensure!(
             meta.dev() != current.dev() || meta.ino() != current.ino(),
             "select an exported backup instead of the running database"

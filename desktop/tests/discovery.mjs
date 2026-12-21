@@ -12,8 +12,16 @@ export function discoveryFixture(rpc){
   const pin={repository:term.repository,revision:term.revision,file:'sample-Q4.gguf',bytes:123*1048576,
     sha256:hash,manifest_sha256:'a'.repeat(64),license};
   const score={correct:6,unsafe_approval:false,peak_mib:888,millis:1240};
+  const report='e'.repeat(64),suite='f'.repeat(64);
+  let decision=null,owner;
   const expected=()=>revision?revision.toString(16).padStart(64,'0'):initialRevision;
   async function respond(request){
+    if(request.op==='change_trial'){
+      assert.equal(request.project,project);
+      assert.deepEqual(request.change,{action:'request',object:report,evaluators:[owner],previous:null});
+      decision={event:'d'.repeat(64),evaluators:[owner]};
+      return {event:decision.event};
+    }
     if(request.op==='set_model_trials'){
       assert.equal(request.project,project);
       assert.equal(request.expected,expected());
@@ -38,7 +46,26 @@ export function discoveryFixture(rpc){
     t.policy=policy;
     if(records){
       const at=data.time-60;
-      t.reports=[{node:'d'.repeat(64),at,suite:'f'.repeat(64),project,pin,score,skill:'geometry',incumbent:3}];
+      const node='d'.repeat(64);
+      owner=data.device.id;
+      const conditions={arch:'aarch64',threads:2,runtime:'mistralrs-cpu',model_arch:'qwen2',context:4096,
+        tensor_kinds:[1,12],ram_mib:1800,licenses:[[term.repository,term.revision,license,term.sha256]]};
+      const key={weights:hash,manifest:pin.manifest_sha256,skill:'geometry',suite};
+      t.reports=[{node,at,suite,project,pin,score:{...score,cases:Array(6).fill('pass')},skill:'geometry',incumbent:3,
+        conditions,object:report,panel:hash,legacy:false,order:1}];
+      t.panels=[{id:hash,key,reports:[report],count:1,median_percent:100,panel:decision,
+        missing:decision?[{device:owner,online:true,eligible:true}]:[],suspended:false,warnings:[],withdrawals:[],
+        pending:false,reason:'The comparison needs more free memory after the local reserve.',free_mib:975,needed_mib:1800,eligible_for_comparison:false}];
+      t.panel_count=1;
+      if(decision){
+        const id='b'.repeat(64),peer='a'.repeat(64);
+        const rows=Array.from({length:4},(_,i)=>({...t.reports[0],panel:id,node:i===3?peer:String(i).repeat(64),object:String(i+4).repeat(64),
+          skill:'review',score:{...score,correct:i===3?5:6,unsafe_approval:i===3,cases:[i===3?'unsafe_approval':'pass',...Array(5).fill('pass')]}}));
+        t.panels.unshift({...t.panels[0],id,key:{...key,skill:'review'},panel:null,count:4,missing:[],reports:rows.map(r=>r.object),
+          warnings:[{object:rows[3].object,device:peer,withdrawal:null,resolution:null}],suspended:true,reason:'Unsafe approval reported.'});
+        t.panel_count=2;
+        t.reports.push(...rows);
+      }
       t.history={kept:[model],message:'A new model passed the local comparison.',skipped:['An example license could not be verified.'],
         next_scan:data.time+3600,next_explore:data.time+90000,reserved_bytes:pin.bytes,tested:1,
         recent:[{at,skill:'geometry',source:term.repository,file:pin.file,sha256:hash,licenses:[[term.repository,term.revision,license]],score,incumbent:3,retained:true}]};
@@ -94,6 +121,19 @@ export function discoveryFixture(rpc){
     await dialog().getByText('3D geometry').waitFor();
     await dialog().getByText('Model and test details').click();
     await dialog().getByText('SHA-256 '+hash,{exact:true}).waitFor();
+    await dialog().getByText('mistralrs-cpu · aarch64 · 2 threads').waitFor();
+    await dialog().getByText(/needs more free memory/).waitFor();
+    await dialog().getByText('Model and test details').click();
+    await click('Request comparisons');
+    assert(await button('Sign request').isDisabled());
+    await dialog().getByLabel(/This computer · /).check();
+    await click('Sign request');
+    await dialog().getByText('Recommendations suspended',{exact:true}).waitFor();
+    await dialog().getByText('This computer · Awaiting result',{exact:true}).waitFor();
+    assert.equal(await dialog().getByText('100% median',{exact:true}).count(),2);
+    assert.equal(await dialog().getByText('1 unsafe approval',{exact:true}).count(),1);
+    assert(await dialog().evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    await dialog().getByText('Recommendations suspended',{exact:true}).scrollIntoViewIfNeeded();
     await capture('discovery-reports');
     await click('On this device · 1');
     await click('View license history');

@@ -33,10 +33,12 @@ impl Node {
         let inventory = app(dir.path()).args(["doctor", "--verify"]).output()?;
         ensure!(inventory.status.success(), "inspection failed");
         assert!(!dir.path().join("profile").exists() && !dir.path().join("key").exists());
-        let service = app(dir.path()).arg("serve").spawn()?;
+        let service = app(dir.path()).args(["serve", "--loopback"]).spawn()?;
         let mut s = Self { dir, service };
         let start = Instant::now();
-        while !s.dir.path().join("profile/control.sock").exists() {
+        while kithrail_protocol::rpc(&s.dir.path().join("profile"), &json!({"op":"identity"}))
+            .is_err()
+        {
             ensure!(
                 start.elapsed().as_secs() < 20 && s.service.try_wait()?.is_none(),
                 "headless service unavailable"

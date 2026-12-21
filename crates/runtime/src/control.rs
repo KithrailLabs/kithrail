@@ -4,14 +4,16 @@ use super::*;
 use kithrail_inference::Contribution;
 use kithrail_store::{Allowance, Exposure};
 use kithrail_sync::Address;
+#[cfg(unix)]
 use std::{
     fs,
     os::unix::fs::{FileTypeExt, PermissionsExt},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeServer as ControlStream;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream as ControlStream};
 
 // Evidence can be opened from a decision after the project has moved on.
 // Do not infer success from exit status or trust fields supplied by a guest.
@@ -74,6 +76,23 @@ pub struct BaselineSource {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
 pub enum Control {
+    Outcome {
+        project: Id,
+        objective: Option<Id>,
+        after: Option<Id>,
+    },
+    ChallengeFinding {
+        project: Id,
+        record: Id,
+        reason: String,
+    },
+    ResolveFinding {
+        project: Id,
+        record: Id,
+        challenge: Id,
+        uphold: bool,
+        reason: String,
+    },
     Contributions {
         project: Id,
         after: Option<Id>,
@@ -81,6 +100,11 @@ pub enum Control {
     Contribution {
         project: Id,
         candidate: Id,
+    },
+    AttestOutcome {
+        project: Id,
+        objective: Id,
+        challenge: Option<Id>,
     },
     Status {
         project: Option<Id>,
@@ -262,6 +286,23 @@ pub enum Control {
         paused: bool,
     },
     StopLocal,
+    PreviewCompute {
+        request: ComputeRequest,
+    },
+    OfferCompute {
+        request: ComputeRequest,
+        approval: Id,
+    },
+    EndOffer,
+    OfferStatus,
+    VerifyHoldings {
+        project: Id,
+    },
+    ReviewGroups {
+        project: Id,
+        proposal: Option<ReviewGroups>,
+        confirm: Option<Id>,
+    },
     Contribute {
         settings: Contribution,
         limits: Option<ResourceLimits>,
@@ -415,6 +456,10 @@ pub enum Control {
     },
     ModelTrials {
         project: Id,
+    },
+    ChangeTrial {
+        project: Id,
+        change: TrialAction,
     },
     TrialTerms {
         model: String,
@@ -804,6 +849,43 @@ impl Runtime {
     pub async fn control(self: &Arc<Self>, intent: Control) -> Result<Value> {
         use Control::*;
         match intent {
+            Outcome {
+                project,
+                objective,
+                after,
+            } => {
+                let rt = self.clone();
+                return tokio::task::spawn_blocking(move || {
+                    rt.outcome(&project, objective.as_deref(), after.as_deref())
+                })
+                .await?;
+            }
+            ChallengeFinding {
+                project,
+                record,
+                reason,
+            } => {
+                let event = self.event(&project, Action::ChallengeFinding { record, reason })?;
+                return Ok(json!({"challenge":event}));
+            }
+            ResolveFinding {
+                project,
+                record,
+                challenge,
+                uphold,
+                reason,
+            } => {
+                let event = self.event(
+                    &project,
+                    Action::ResolveFinding {
+                        record,
+                        challenge,
+                        uphold,
+                        reason,
+                    },
+                )?;
+                return Ok(json!({"resolution":event}));
+            }
             Contributions { project, after } => {
                 let view = self.access(&project)?;
                 let issuer = self.db.identity().id();
@@ -827,6 +909,12 @@ impl Runtime {
                     let proofs = candidate
                         .findings()
                         .map(|(f, _)| &f.proof)
+                        .chain(
+                            view.reproductions
+                                .get(id)
+                                .into_iter()
+                                .flat_map(|r| r.findings.iter().map(|f| &f.observation.proof)),
+                        )
                         .chain(std::iter::once(&candidate.artifact))
                         .collect::<std::collections::BTreeSet<_>>();
                     let missing = proofs.iter().filter(|id| !local.contains(**id)).count();
@@ -851,8 +939,19 @@ impl Runtime {
                     "next": next
                 }));
             }
+            AttestOutcome {
+                project,
+                objective,
+                challenge,
+            } => return self.attestation(&project, &objective, challenge),
             Contribution { project, candidate } => {
                 let view = self.access(&project)?;
+                self.verify_witness(
+                    &view,
+                    view.candidates
+                        .get(&candidate)
+                        .context("unknown candidate")?,
+                )?;
                 let identity = self.db.identity();
                 let statement = view.contribution(&identity.id(), &candidate)?;
                 let signed = identity.sign(CONTRIBUTION_DOMAIN, statement);
@@ -1254,6 +1353,29 @@ impl Runtime {
                 return Ok(json!({"projects":affected}));
             }
             StopLocal => self.stop_local()?,
+            ReviewGroups {
+                project,
+                proposal,
+                confirm,
+            } => return self.review_groups(&project, proposal, confirm),
+            PreviewCompute { request } => return self.preview_compute(request),
+            OfferCompute { request, approval } => return self.offer_compute(request, &approval),
+            EndOffer => self.end_offer("Ended by device owner")?,
+            OfferStatus => return self.offer_status(),
+            VerifyHoldings { project } => {
+                self.access(&project)?;
+                let token = self.state.lock().configuration.child_token();
+                let db = self.db.clone();
+                let stop = self.stop.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    kithrail_sync::verify_holdings(&db, &project, || {
+                        token.is_cancelled() || stop.is_cancelled()
+                    })
+                })
+                .await?;
+                self.bump("");
+                return Ok(json!(result?));
+            }
             Contribute {
                 settings,
                 limits,
@@ -1509,6 +1631,36 @@ impl Runtime {
                 }
                 let validation = if report.get("status").is_some() {
                     Some(inspect_receipt(&view, &object, &bytes)?)
+                } else if let Some((id, run)) = view
+                    .reproductions
+                    .iter()
+                    .find(|(_, r)| r.findings.iter().any(|f| f.observation.proof == object))
+                {
+                    let f = run
+                        .findings
+                        .iter()
+                        .find(|f| f.observation.proof == object)
+                        .context("missing witness")?;
+                    let problem = self
+                        .verify_witness(&view, &view.candidates[id])
+                        .err()
+                        .map(|e| e.to_string())
+                        .or_else(|| match f.observation.result {
+                            ObservationResult::Passed => None,
+                            ObservationResult::Failed(_) if f.matched() => {
+                                Some("Independent rerun confirmed the original failure.".into())
+                            }
+                            ObservationResult::Failed(_) => {
+                                Some("Independent rerun failed with different output.".into())
+                            }
+                            ObservationResult::Inconclusive => {
+                                Some("Independent rerun could not establish a cause.".into())
+                            }
+                        });
+                    return Ok(
+                        json!({"report":report["report"],"validation":{"witness":run.event,
+                        "original":report["original"],"problem":problem}}),
+                    );
                 } else {
                     None
                 };
@@ -1707,16 +1859,24 @@ impl Runtime {
                 expected,
                 policy,
             } => return self.set_trials(&project, &expected, policy),
+            ChangeTrial { project, change } => return self.change_trial(&project, change),
             ModelTrials { project } => {
                 return self.trial_report(&self.access(&project)?, &self.settings());
             }
             TrialTerms { model } => return self.trial_terms(&model),
+            #[cfg(windows)]
+            OllamaTerms { .. } | InspectOllama { .. } | ImportOllama { .. } => bail!(
+                "Ollama imports require an isolated inference worker on a Linux or macOS peer"
+            ),
+            #[cfg(unix)]
             OllamaTerms {
                 library,
                 reference,
                 expected,
             } => return self.ollama_terms(library, reference, expected).await,
+            #[cfg(unix)]
             InspectOllama { library } => return self.inspect_ollama(library).await,
+            #[cfg(unix)]
             ImportOllama {
                 library,
                 reference,
@@ -1877,7 +2037,8 @@ impl Runtime {
         Ok(json!({"ok":true}))
     }
 
-    async fn handle(self: &Arc<Self>, stream: &mut UnixStream) -> Result<Value> {
+    async fn handle(self: &Arc<Self>, stream: &mut ControlStream) -> Result<Value> {
+        #[cfg(unix)]
         ensure!(
             stream.peer_cred()?.uid() == unsafe { libc::geteuid() },
             "wrong local user"
@@ -1894,20 +2055,26 @@ impl Runtime {
     }
 
     pub async fn serve(self: Arc<Self>) -> Result<()> {
-        let path = self.home.join("control.sock");
-        if let Ok(md) = path.symlink_metadata() {
-            ensure!(
-                md.file_type().is_socket(),
-                "unexpected file at control socket"
-            );
-            ensure!(
-                std::os::unix::net::UnixStream::connect(&path).is_err(),
-                "daemon already running"
-            );
-            fs::remove_file(&path)?;
-        }
-        let listener = UnixListener::bind(&path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        #[cfg(windows)]
+        let mut listener = kithrail_protocol::pipe::Listener::bind(&self.home)?;
+        #[cfg(unix)]
+        let (listener, path) = {
+            let path = self.home.join("control.sock");
+            if let Ok(md) = path.symlink_metadata() {
+                ensure!(
+                    md.file_type().is_socket(),
+                    "unexpected file at control socket"
+                );
+                ensure!(
+                    std::os::unix::net::UnixStream::connect(&path).is_err(),
+                    "daemon already running"
+                );
+                fs::remove_file(&path)?;
+            }
+            let listener = UnixListener::bind(&path)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            (listener, path)
+        };
         let worker = tokio::spawn(self.clone().run());
         let clients = Arc::new(tokio::sync::Semaphore::new(32));
         let mut connections = tokio::task::JoinSet::new();
@@ -1927,7 +2094,12 @@ impl Runtime {
                         };
                         let buf=serde_json::to_vec(&response).unwrap_or_default();
                         let frame=kithrail_protocol::frame(&buf,kithrail_protocol::MAX_IPC).unwrap_or_else(|_|kithrail_protocol::frame(br#"{"error":"response is too large"}"#,1024).unwrap());
-                        let _=tokio::time::timeout(Duration::from_secs(15),stream.write_all(&frame)).await;
+                        let _=tokio::time::timeout(Duration::from_secs(15),async{
+                            stream.write_all(&frame).await?;
+                            #[cfg(windows)]
+                            stream.read_u8().await?;
+                            Ok::<(),std::io::Error>(())
+                        }).await;
                     });
                 }
             }
@@ -1937,6 +2109,7 @@ impl Runtime {
             while connections.join_next().await.is_some() {}
         })
         .await;
+        #[cfg(unix)]
         let _ = fs::remove_file(path);
         worker.await??;
         Ok(())

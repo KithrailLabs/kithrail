@@ -82,6 +82,38 @@ async fn explicit_approval_is_local_versioned_and_revocable() -> Result<()> {
 }
 
 #[tokio::test]
+async fn existing_consent_does_not_silently_expand_shared_fields() -> Result<()> {
+    let (_home, rt, p) = trial_node()?;
+    let v = rt.access(&p)?;
+    let s = rt.settings();
+    for sharing in [false, true] {
+        let policy = TrialPolicy {
+            share_reports: sharing,
+            ..policy()
+        };
+        let old = Grant {
+            policy: policy.clone(),
+            scope: scope(&v, &s),
+        };
+        rt.db
+            .set_local(GRANTS, &Map::from([(p.clone(), old.clone())]))?;
+        let summary = rt.trial_report(&v, &s)?;
+        assert_eq!(summary["stale"], sharing);
+        assert!(
+            rt.set_trials(
+                &p,
+                &digest(&(scope(&v, &s), Some(&old))),
+                Some(policy.clone())
+            )
+            .is_err()
+        );
+        let updated = rt.set_trials(&p, summary["expected"].as_str().unwrap(), Some(policy))?;
+        assert_eq!(updated["stale"], false);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn detaching_a_local_model_removes_unattended_download_consent() -> Result<()> {
     let (_home, rt, p) = trial_node()?;
     enable(&rt, &p)?;

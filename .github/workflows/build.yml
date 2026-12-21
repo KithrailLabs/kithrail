@@ -1,0 +1,94 @@
+name: Native builds
+
+on:
+  push:
+    branches: [main, ci/native-builds]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    if: github.event.repository.visibility == 'public'
+    name: ${{ matrix.os }} ${{ matrix.cpu }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: Windows
+            cpu: ARM64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            node: arm64
+          - os: Windows
+            cpu: x86-64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            node: x64
+          - os: macOS
+            cpu: ARM64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            node: arm64
+          - os: Linux
+            cpu: ARM64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            node: arm64
+          - os: Linux
+            cpu: x86-64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            node: x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install native Rust
+        run: rustup toolchain install stable-${{ matrix.target }} --profile minimal --no-self-update
+      - name: Check host architecture
+        shell: bash
+        run: |
+          rustc -vV
+          rustc -vV | tr -d '\r' | grep -Fx 'host: ${{ matrix.target }}'
+      - name: Install Tauri libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libdbus-1-dev libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          architecture: ${{ matrix.node }}
+          package-manager-cache: false
+      - name: Install locked dashboard dependencies
+        working-directory: desktop
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check dashboard
+        working-directory: desktop
+        run: npm run check
+      - name: Build dashboard
+        working-directory: desktop
+        run: npm run build
+      - name: Build daemon and desktop with embedded dashboard
+        run: cargo build --locked --target ${{ matrix.target }} -p kithraild -p kithrail-desktop
+      - name: Build native guest launcher
+        if: runner.os != 'Windows'
+        run: cargo build --locked --target ${{ matrix.target }} -p kithrail-isolation --bin kithrail-vm
+      - name: Run native tests
+        run: cargo test --locked --target ${{ matrix.target }} --lib -p kithrail-core -p kithrail-protocol -p kithrail-scheduler -p kithrail-avatar -p kithrail-windows
+      - name: Exercise encrypted recovery, contribution receipts and loopback peers
+        run: cargo test --locked --target ${{ matrix.target }} -p kithraild --test accounts --test contribution --test headless -- --test-threads=1

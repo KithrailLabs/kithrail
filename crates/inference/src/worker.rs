@@ -46,6 +46,10 @@ impl WorkerConfig {
 #[cfg(target_os = "macos")]
 mod snapshot;
 
+#[cfg(windows)]
+fn isolated(_: &Path, _: &Path, _: bool, _: Option<&Path>) -> Result<Command> {
+    bail!("No isolated inference backend installed on Windows")
+}
 #[cfg(target_os = "macos")]
 fn isolated(exe: &Path, path: &Path, gpu: bool, formatter: Option<&Path>) -> Result<Command> {
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
@@ -373,12 +377,10 @@ impl Worker {
         );
         let format_path = if let Some(format) = formatter {
             let file = empty.path().canonicalize()?.join("kithrail-format.json");
-            let mut output = tokio::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o400)
-                .open(&file)
-                .await?;
+            let mut options = tokio::fs::OpenOptions::new();
+            #[cfg(unix)]
+            options.mode(0o400);
+            let mut output = options.create_new(true).write(true).open(&file).await?;
             output.write_all(&format.local_config()).await?;
             output.flush().await?;
             Some(file)

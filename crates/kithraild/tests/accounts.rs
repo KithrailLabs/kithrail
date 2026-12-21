@@ -201,6 +201,15 @@ fn private_allowances_and_offline_restore() -> Result<()> {
     );
     rpc(&home, &json!({"op":"shutdown"}))?;
     ensure!(service.0.wait()?.success(), "unclean shutdown");
+    let reopened = app(root).arg("init").output()?;
+    ensure!(
+        reopened.status.success(),
+        "failed to reopen the encrypted profile"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reopened.stdout)?,
+        snapshot["device"]
+    );
     let restored = root.join("restored");
     let restore = || {
         Command::new(env!("CARGO_BIN_EXE_kithraild"))
@@ -270,10 +279,21 @@ fn corrupted_or_mismatched_backups_are_never_installed() -> Result<()> {
     };
     let mut bad = original.clone();
     bad[2048] ^= 1;
-    fs::write(root.join("bad"), bad)?;
-    fs::write(root.join("short"), &original[..original.len() - 4096])?;
-    fs::write(root.join("empty"), [])?;
+    for (name, bytes) in [
+        ("bad", &bad[..]),
+        ("short", &original[..original.len() - 4096]),
+        ("empty", &[][..]),
+    ] {
+        kithrail_store::save_private(&root.join(name), bytes)?;
+    }
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&volume, root.join("link"))?;
+    #[cfg(windows)]
+    {
+        // Hard links do not require developer mode or administrator rights.
+        kithrail_store::save_private(&root.join("second"), &original[..])?;
+        fs::hard_link(root.join("second"), root.join("link"))?;
+    }
     for cmd in ["verify-backup", "restore"] {
         for (key, name) in [
             ("other", "archive"),

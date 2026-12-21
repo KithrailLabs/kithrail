@@ -1,5 +1,6 @@
 //! Lifetime of dedicated, disposable worker processes. The owning daemon
 //! keeps the only reader of the output pipe until the worker has exited.
+#![cfg(unix)]
 use std::{
     fs::File,
     io,

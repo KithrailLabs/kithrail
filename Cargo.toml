@@ -11,6 +11,7 @@ rust-version = "1.95"
 publish = false
 
 [workspace.dependencies]
+kithrail-windows = { path = "crates/windows" }
 kithrail-core = { path = "crates/core" }
 kithrail-avatar = { path = "crates/avatar" }
 kithrail-identity = { path = "crates/identity" }
@@ -32,11 +33,11 @@ base64 = "0.22"
 blake3 = "1"
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
-ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+ed25519-dalek = "3"
 futures-lite = "2"
 futures-util = "0.3"
 hex = "0.4"
-hpke = { version = "0.11", default-features = false, features = ["std","x25519"] }
+hpke = { version = "0.15.3", default-features = false, features = ["alloc","x25519","chacha","hkdfsha2","getrandom"] }
 iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
 iroh-gossip = { version = "0.103", default-features = false, features = ["net"] }
 iroh-blobs = { version = "0.105", default-features = false, features = ["fs-store"] }

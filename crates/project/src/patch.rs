@@ -2,7 +2,10 @@
 //! data files named "before" and "after". No worktree, filters or host
 //! repository configuration participate in this operation.
 use super::*;
-use std::{os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+use std::time::Duration;
+#[cfg(unix)]
+use std::{os::unix::fs::PermissionsExt, process::Stdio};
+#[cfg(unix)]
 use tokio::{io::AsyncReadExt, process::Command};
 
 mod text;
@@ -35,6 +38,19 @@ async fn diff(change: &Change, old: Option<Vec<u8>>, budget: usize) -> Result<St
         ensure!(patch.len() <= budget, "patch exceeds preview limit");
         return Ok(patch);
     }
+    // Only the in-process text renderer is available without a verified Git executable.
+    #[cfg(windows)]
+    anyhow::bail!("This change requires a binary patch preview on a Linux or macOS peer");
+    #[cfg(unix)]
+    git_diff(change, old, new, budget).await
+}
+#[cfg(unix)]
+async fn git_diff(
+    change: &Change,
+    old: Option<Vec<u8>>,
+    new: Option<Vec<u8>>,
+    budget: usize,
+) -> Result<String> {
     let tmp = tempfile::tempdir()?;
     std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))?;
     let mut left = "/dev/null";

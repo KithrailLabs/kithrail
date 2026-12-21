@@ -340,7 +340,7 @@ def assemble(args, scratch):
         env["MISTRALRS_METAL_PRECOMPILE"]="0"
     worker = src/"workers/inference"
     from model_build import lookup_config
-    config = [] if args.stock_inference else lookup_config(worker, scratch, env, args.offline)
+    config = lookup_config(worker, scratch, env, args.offline, stock=args.stock_inference)
     run(cargo+config+["--jobs",str(args.model_jobs)]+(["--features",args.backend] if args.backend!="cpu" else []),
         cwd=worker,env=env)
     copy(cache/"model-target/release/kithrail-model",app_bin/"kithrail-model")
@@ -349,7 +349,7 @@ def assemble(args, scratch):
     (data/"local-backend").write_text(actual+"\n")
     add_model(args,app_bin,data,scratch)
     notices(src,data)
-    if config:
+    if not args.stock_inference:
         lookup_notices(worker,data)
     if args.linux_kit:
         worker=data/"linux-worker.tar.gz"

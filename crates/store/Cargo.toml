@@ -19,5 +19,8 @@ sha2.workspace = true
 zeroize.workspace = true
 tempfile.workspace = true
 
-[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+[target.'cfg(any(windows, all(target_os = "linux", target_env = "musl")))'.dependencies]
 rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
+
+[target.'cfg(windows)'.dependencies]
+kithrail-windows.workspace = true

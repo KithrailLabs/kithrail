@@ -40,7 +40,7 @@
   let confirm=$state(false);
   type Change={repo:string;path:string;data:string|null;before:string|null};
   type Evidence={version?:number;truncated?:boolean;summary?:string;changes?:Change[];screenshot?:string;stdout?:string;stderr?:string;status?:number;check?:string;accepted?:boolean;reason?:string;artifact?:string};
-  type Validation={problem:string|null;goal?:string|null;expected_stdout?:string|null;capture_after_stdout?:string|null;monitored?:boolean;historical?:boolean};
+  type Validation={problem:string|null;goal?:string|null;expected_stdout?:string|null;capture_after_stdout?:string|null;monitored?:boolean;historical?:boolean;witness?:string;original?:string};
   let report=$state.raw<Evidence|null>(null);
   let validation=$state.raw<Validation|null>(null);
   let failure=$state('');
@@ -143,6 +143,10 @@
       {@const passed=validation?.problem===null}
       <div class="line"><h3>{report.check}</h3><Badge value={passed?'passed':'failed'} text={(passed?'Passed':report.truncated?'Incomplete':'Failed')+' · exit '+report.status}/></div>
       {#if validation?.historical}<small>Checked against the project settings for the original proposal.</small>{/if}
+      {#if validation?.witness&&validation.original}
+        <small>Independent reproduction · {short(validation.witness)}</small>
+        <button class="text-btn" onclick={()=>ws.open('evidence',validation!.original!)}>Original failure · {short(validation.original)}</button>
+      {/if}
       {#if validation?.goal}<strong>{validation.goal}</strong>{/if}
       {#if validation?.problem}<p class="amber">{validation.problem}</p>{/if}
       {#if validation?.expected_stdout}<h4>Required standard output</h4><pre>{validation.expected_stdout}</pre>{/if}

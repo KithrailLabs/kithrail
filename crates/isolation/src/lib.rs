@@ -22,9 +22,21 @@ mod evidence;
 mod prop;
 mod studio;
 pub use evidence::*;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod emulated;
+#[cfg(unix)]
 mod lifecycle;
+#[cfg(windows)]
+mod lifecycle {
+    use super::*;
+    pub(crate) fn guard(_: &Path) -> Result<std::fs::File> {
+        bail!("No isolated guest backend installed on Windows")
+    }
+    pub fn recover(_: &Path) -> Result<usize> {
+        // Only a host which can create a guest can own its scratch space.
+        Ok(0)
+    }
+}
 mod meter;
 pub use meter::{TransferMeter, TransferStatus};
 mod requirements;
@@ -166,6 +178,11 @@ pub fn hash_path(path: &Path) -> Result<String> {
     }
     Ok(hex::encode(sha.finalize()))
 }
+#[cfg(windows)]
+pub fn free_mib(dir: &Path) -> Result<u64> {
+    Ok(kithrail_windows::available_bytes(dir)? / 1048576)
+}
+#[cfg(unix)]
 pub fn free_mib(dir: &Path) -> Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
@@ -180,6 +197,10 @@ impl Config {
     /// Inspect an installation before enrollment creates the writable guest
     /// directory. Boot always repeats this with full integrity verification.
     pub fn check_image(&self, verify: bool) -> Result<()> {
+        ensure!(
+            cfg!(any(target_os = "macos", target_os = "linux")),
+            "This node cannot host isolated guests. Connect a Linux or Apple Silicon execution peer."
+        );
         self.limits.check()?;
         let image: Manifest =
             serde_json::from_slice(&std::fs::read(self.image.join("image.json"))?)?;

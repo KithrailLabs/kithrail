@@ -92,7 +92,13 @@ pub(super) fn bindings(rt: &Runtime, project: &str, index: usize) -> Result<Map<
         kind.into(),
         Binding {
             id: kind.into(),
-            model: format!("fixture-{kind}"),
+            // Exercise the production included-model gate before replacing
+            // the transport. An invented ID is intentionally ineligible.
+            model: if kind == "cursor" {
+                "composer-2.5".into()
+            } else {
+                format!("fixture-{kind}")
+            },
             family: kind.into(),
             endpoint,
             payment,
@@ -137,6 +143,10 @@ pub(super) async fn check_admission(peers: &[Arc<Runtime>], project: &str) -> Re
         "first plan must use the metered account alone"
     );
     window(backup, 0)?;
+    for (peer, id) in [(&peers[1], "codex"), (&peers[2], "cursor")] {
+        exposure(&peer.db, &peer.settings().bindings[id], false)
+            .with_context(|| format!("{id} reviewer must have an eligible included route"))?;
+    }
     println!("first plan held for reconciliation, included planner available after fresh reading");
     Ok(())
 }

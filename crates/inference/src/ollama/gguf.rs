@@ -12,6 +12,7 @@ const MIB: u64 = 1 << 20;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Info {
+    pub tensor_kinds: BTreeSet<u32>,
     pub architecture: String,
     pub family: &'static str,
     pub license: Option<String>,
@@ -132,12 +133,13 @@ fn tensor_bytes(kind: u32, elements: u64) -> Result<u64> {
         .context("GGUF tensor size overflow")
 }
 
-fn tensors(h: &mut Header<'_>, count: u64, alignment: u64, bytes: u64) -> Result<()> {
+fn tensors(h: &mut Header<'_>, count: u64, alignment: u64, bytes: u64) -> Result<BTreeSet<u32>> {
     ensure!(
         (1..=4096).contains(&alignment) && alignment.is_power_of_two(),
         "Invalid GGUF alignment"
     );
     let mut spans = Vec::new();
+    let mut kinds = BTreeSet::new();
     let mut names = BTreeSet::new();
     for _ in 0..count {
         ensure!(names.insert(h.text(256)?), "Duplicate tensor in GGUF file");
@@ -154,7 +156,9 @@ fn tensors(h: &mut Header<'_>, count: u64, alignment: u64, bytes: u64) -> Result
                 .checked_mul(dim)
                 .context("GGUF dimensions overflow")?;
         }
-        let len = tensor_bytes(h.u32()?, elements)?;
+        let kind = h.u32()?;
+        let len = tensor_bytes(kind, elements)?;
+        kinds.insert(kind);
         let offset = h.u64()?;
         ensure!(
             offset.is_multiple_of(alignment),
@@ -181,7 +185,7 @@ fn tensors(h: &mut Header<'_>, count: u64, alignment: u64, bytes: u64) -> Result
         );
         previous = end;
     }
-    Ok(())
+    Ok(kinds)
 }
 
 pub(super) fn inspect(file: &File, bytes: u64) -> Result<Info> {
@@ -341,7 +345,7 @@ fn parse(file: &File, bytes: u64, local_format: bool) -> Result<Info> {
         "The model has less than 2,048 tokens of context. Choose a larger context for agent work."
     );
     let context = max.min(8192);
-    tensors(
+    let tensor_kinds = tensors(
         &mut h,
         count,
         numbers.get("general.alignment").copied().unwrap_or(32),
@@ -357,6 +361,7 @@ fn parse(file: &File, bytes: u64, local_format: bool) -> Result<Info> {
         numbers.get("tokenizer.ggml.eos_token_id").copied(),
     );
     Ok(Info {
+        tensor_kinds,
         architecture,
         family,
         license,

@@ -1,8 +1,8 @@
 """Prepare pinned, build-local CPU weight readers for mistral.rs and Candle.
 
 The upstream copy in Cargo's registry is never edited. An exact version and
-digest are required because this changes internal loader code. The dependency
-graph, GGUF files, dequantization kernels and Metal/CUDA lookup are unchanged.
+digest are required because this changes internal loader code. Every build,
+including a stock CPU comparison, uses the same locked ZIP update.
 """
 import hashlib
 import io
@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tarfile
 import sys
+import tempfile
 
 ENGINE = "mistralrs-core"
 VERSION = "0.8.1"
@@ -22,6 +23,7 @@ CANDLE = "candle-core"
 CANDLE_VERSION = "0.10.2"
 CANDLE_CHECKSUM = "6bd9895436c1ba5dc1037a19935d084b838db066ff4e15ef7dded020b7c12a4a"
 CANDLE_PACKAGE = CANDLE + "-" + CANDLE_VERSION
+ZIP = "9.10.0"
 
 # Apply only to the CPU embedding layer for the signed dense Qwen models.
 # For tied weights the full output matrix is already exactly the token table.
@@ -43,15 +45,22 @@ EDITS = (
 def read_engine(worker, env, offline, engine=ENGINE, version=VERSION, checksum=CHECKSUM):
     package = engine + "-" + version
     key = f'name = "{engine}"\nversion = "{version}"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{checksum}"'
-    if key not in (worker / "Cargo.lock").read_text():
+    lock = (worker / "Cargo.lock").read_text()
+    if engine == CANDLE:
+        # Cargo represents the build-local patched crate as a path dependency.
+        # The source checksum above remains mandatory before extraction.
+        key = f'name = "{CANDLE}"\nversion = "{CANDLE_VERSION}"\ndependencies = ['
+    if key not in lock:
         raise ValueError("Unexpected inference engine lock. Revalidate the CPU lookup before changing versions.")
     home = Path(env.get("CARGO_HOME", Path.home() / ".cargo"))
     cache = home / "registry/cache"
     pattern = "*/" + package + ".crate"
     if not any(cache.glob(pattern)) and not offline:
-        info = subprocess.check_output(["rustc", "-vV"], cwd=worker, env=env, text=True)
-        target = next(line.split(": ",1)[1] for line in info.splitlines() if line.startswith("host: "))
-        subprocess.run(["cargo", "fetch", "--locked", "--target", target], cwd=worker, env=env, check=True)
+        # Fetch a specific public source independently of Cargo's graph.
+        # The graph itself requires the prepared local Candle directory.
+        with tempfile.TemporaryDirectory() as cache:
+            subprocess.run(["cargo", "info", "--registry", "crates-io", engine + "@" + version],
+                           cwd=cache, env=env, stdout=subprocess.DEVNULL, check=True)
     for archive in sorted(cache.glob(pattern)):
         data = archive.read_bytes()
         if hashlib.sha256(data).hexdigest() == checksum:
@@ -98,8 +107,25 @@ def install_lookup(worker, build, archive):
     return folder
 
 
-def install_pages(worker, build, archive):
+def install_pages(worker, build, archive, *, pages=True):
     folder = unpack_verified(build, archive, CANDLE_PACKAGE, CANDLE_CHECKSUM)
+    edit_verified(folder / "Cargo.toml", (
+        ('[dependencies.zip]\nversion = "7.2.0"', f'[dependencies.zip]\nversion = "={ZIP}"'),
+    ))
+    # ZIP 9 validates names on access. Propagate every decoding error. These
+    # APIs compile as part of Candle even for a GGUF-only worker.
+    edit_verified(folder / "src/npy.rs", tuple(
+        (f"let name = {var}.name();",
+         f"let name = {var}.name()?;\n                let name = name.as_ref();")
+        for var in ("reader", "file")
+    ))
+    edit_verified(folder / "src/pickle.rs", (
+        (".file_names()\n        .map(|f| f.to_string())\n        .collect::<Vec<String>>();",
+         ".file_names()\n        .map(|f| f.map(|s| s.into_owned()))\n"
+         "        .collect::<std::result::Result<Vec<String>, _>>()?;"),
+    ))
+    if not pages:
+        return folder
     folder_gguf = folder / "src/quantized"
     edit_verified(folder_gguf / "gguf_file.rs", (
         ("use super::{GgmlDType, QTensor};",
@@ -118,13 +144,33 @@ def install_pages(worker, build, archive):
     return folder
 
 
-def lookup_config(worker, build, env=None, offline=False, *, mac=None):
+def lookup_config(worker, build, env=None, offline=False, *, mac=None, stock=False):
     env = os.environ if env is None else env
-    folders = [install_lookup(worker, build, read_engine(worker, env, offline))]
+    config = []
+    if not stock:
+        loader = install_lookup(worker, build, read_engine(worker, env, offline))
+        config += ["--config", "paths=" + json.dumps([str(loader.resolve())])]
     if mac is None:
         mac = sys.platform == "darwin"
-    if mac:
-        archive = read_engine(worker, env, offline, CANDLE, CANDLE_VERSION, CANDLE_CHECKSUM)
-        folders.append(install_pages(worker, build, archive))
-    # Paths are local to one Cargo invocation, including offline --locked builds.
-    return ["--config", "paths=" + json.dumps([str(f.resolve()) for f in folders])]
+    archive = read_engine(worker, env, offline, CANDLE, CANDLE_VERSION, CANDLE_CHECKSUM)
+    candle = install_pages(worker, build, archive, pages=mac and not stock)
+    # Changing a dependency requires a Cargo patch, not a paths override.
+    return config + ["--config", "patch.crates-io.candle-core.path=" + json.dumps(str(candle.resolve()))]
+
+
+def main():
+    """Run a locked worker build or test with the same graph as packaging."""
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stock", action="store_true", help="Disable CPU lookup and mmap optimizations")
+    parser.add_argument("command", choices=["build", "check", "test", "fetch", "tree", "clippy"])
+    parser.add_argument("options", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    worker = Path(__file__).resolve().parents[1] / "workers/inference"
+    with tempfile.TemporaryDirectory(prefix="kithrail-loader-") as root:
+        config = lookup_config(worker, Path(root), offline="--offline" in args.options, stock=args.stock)
+        subprocess.run(["cargo", args.command, "--locked", *config, *args.options], cwd=worker, check=True)
+
+
+if __name__ == "__main__":
+    main()

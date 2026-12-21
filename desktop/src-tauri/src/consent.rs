@@ -81,3 +81,27 @@ pub(super) async fn present(
         .map_err(|_| "Could not open the system confirmation")?;
     receive.await.map_err(|_| "System confirmation closed")?
 }
+
+#[cfg(windows)]
+fn confirm(window: &tauri::WebviewWindow, review: &Review) -> Result<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let hwnd = window.hwnd().context("A native window is required")?;
+    let message = format!("{}\n\nPress OK to {}.", review.detail, review.button);
+    ensure!(
+        !review.title.contains('\0') && !message.contains('\0'),
+        "Invalid approval detail"
+    );
+    let title: Vec<_> = review.title.encode_utf16().chain([0]).collect();
+    let text: Vec<_> = message.encode_utf16().chain([0]).collect();
+    // SAFETY: the parent and both NUL-terminated strings outlive this modal dialog.
+    let answer = unsafe {
+        MessageBoxW(
+            hwnd.0,
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING,
+        )
+    };
+    ensure!(answer != 0, "Could not open the native approval dialog");
+    Ok(answer == IDOK)
+}

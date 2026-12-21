@@ -2,7 +2,7 @@ use super::*;
 use kithrail_isolation::Report;
 use kithrail_project::{ChangeSet, DraftEdits, Edit, Proposal, Tree};
 
-fn numeric(spec: &ProjectSpec) -> GoalInput {
+pub(super) fn numeric(spec: &ProjectSpec) -> GoalInput {
     GoalInput {
         expected: digest(spec),
         persistent: true,
@@ -14,7 +14,7 @@ fn numeric(spec: &ProjectSpec) -> GoalInput {
     }
 }
 
-fn profile(db: &Store, project: &str, binding: &Binding) -> Result<Id> {
+pub(super) fn profile(db: &Store, project: &str, binding: &Binding) -> Result<Id> {
     let agent = prompts::agent(
         binding,
         &db.identity().id(),
@@ -29,7 +29,7 @@ fn profile(db: &Store, project: &str, binding: &Binding) -> Result<Id> {
     Ok(key)
 }
 
-fn plan(db: &Store, p: &str, key: &str, parallel: bool) -> Result<Id> {
+pub(super) fn plan(db: &Store, p: &str, key: &str, parallel: bool) -> Result<Id> {
     let view = db.view(p)?;
     let o = &view.objectives[key];
     let mut tasks = prompts::rule_plan(&o.title, &prompts::rules(&o.title), &view.spec)?;
@@ -72,7 +72,13 @@ fn fixture(dir: &Path, parallel: bool) -> Result<(Store, Id, Id, Id)> {
     Ok((db, p, task, agent))
 }
 
-fn start_attempt(db: &Store, p: &str, task: &str, agent: &str, attempt: &str) -> Result<()> {
+pub(super) fn start_attempt(
+    db: &Store,
+    p: &str,
+    task: &str,
+    agent: &str,
+    attempt: &str,
+) -> Result<()> {
     db.append(
         p,
         Action::Claim {
@@ -358,6 +364,7 @@ fn reopening_a_rejected_change_alone_cannot_spend_a_continuation() -> Result<()>
         Action::Validate {
             candidate: view.attempts["rejected"].result.clone().unwrap(),
             checks: vec![Finding {
+                failure: None,
                 check: view.spec.checks[0].name.clone(),
                 passed: false,
                 proof: digest("missed goal"),
@@ -440,6 +447,7 @@ async fn final_measurement_is_rechecked_even_with_a_passing_signed_verdict() -> 
         };
         r.verify(&v.spec, &artifact)?;
         Ok(Finding {
+            failure: None,
             check: check.name.clone(),
             proof: db.put(&p, &serde_json::to_vec(&r)?)?,
             passed: true,
@@ -663,7 +671,7 @@ fn health(rt: &Runtime) {
     };
 }
 
-async fn open(dir: &Path, who: Identity) -> Result<Arc<Runtime>> {
+pub(super) async fn open(dir: &Path, who: Identity) -> Result<Arc<Runtime>> {
     std::fs::create_dir_all(dir)?;
     let db = Store::open(dir.join("db"), who)?;
     let peer = Peer::loopback(db.clone(), 0).await?;
@@ -672,7 +680,7 @@ async fn open(dir: &Path, who: Identity) -> Result<Arc<Runtime>> {
     Ok(rt)
 }
 
-async fn sync(to: &Runtime, from: &Runtime, p: &str) -> Result<()> {
+pub(super) async fn sync(to: &Runtime, from: &Runtime, p: &str) -> Result<()> {
     to.sync_one(&from.peer.as_ref().unwrap().address(p)).await?;
     Ok(())
 }

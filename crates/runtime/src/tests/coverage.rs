@@ -193,6 +193,85 @@ async fn setup_counts_only_distinct_registered_and_authorized_roles_per_project(
 }
 
 #[tokio::test]
+async fn signing_an_operator_roster_updates_coverage_across_policy_changes() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let db = Store::open(home.path().join("node.db"), Identity::generate())?;
+    let rt = Runtime::new(db.clone(), home.path().into(), None)?;
+    let mut spec = project();
+    spec.allowed_providers.insert("codex".into());
+    let p = db.create(spec.clone())?;
+    let setup = Assignment::new(spec).with_validation();
+    let me = db.identity().id();
+    let peer = Identity::generate();
+    db.invite(
+        &p,
+        Grant {
+            device: peer.device(),
+            role: Role::Executor,
+            trusted: true,
+            expires: 0,
+        },
+        600,
+    )?;
+    let bindings = [
+        local(&p, &["draft", "assist", "plan"]),
+        included(&p, "first", &["review"]),
+        included(&p, "second", &["review"]),
+    ];
+    for b in &bindings {
+        register(&db, &p, &setup, b)?;
+    }
+    db.configure_allowance(
+        "shared",
+        kithrail_store::Allowance {
+            capacity: 100,
+            ..Default::default()
+        },
+    )?;
+    rt.configure(Settings {
+        projects: Map::from([(p.clone(), setup)]),
+        bindings: bindings.into_iter().map(|b| (b.id.clone(), b)).collect(),
+        ..Default::default()
+    })?;
+    let coverage =
+        || -> Result<Value> { Ok(rt.dashboard(Some(&p))?["projects"][0]["coverage"].clone()) };
+    assert_eq!(coverage()?["general"]["covered"], true);
+    db.append(&p, Action::Pause { paused: true })?;
+    let rotate = |groups: Vec<Vec<Id>>, exclude: Vec<Id>| -> Result<Value> {
+        let request = || ReviewGroups::Independent {
+            groups: groups.clone(),
+            exclude: exclude.clone(),
+        };
+        let preview = rt.review_groups(&p, Some(request()), None)?;
+        let approval = preview["approval"].as_str().unwrap().to_owned();
+        rt.review_groups(&p, Some(request()), Some(approval))?;
+        coverage()
+    };
+    let group = vec![vec![me.clone(), peer.id()]];
+    let shared = rotate(group.clone(), vec![])?;
+    assert_eq!(shared["operator_reviews"], true);
+    assert_eq!(shared["operator_missing"], false);
+    assert_eq!(shared["validation"], true);
+    for kind in ["directed", "general"] {
+        assert_eq!(shared[kind]["authors"], 1);
+        assert_eq!(shared[kind]["reviewers"], 2);
+        assert_eq!(shared[kind]["independent"], 0);
+        assert_eq!(shared[kind]["covered"], false);
+    }
+    let conflicted = rotate(group, vec![peer.id()])?;
+    assert_eq!(conflicted["validation"], false);
+    assert_eq!(conflicted["general"]["reviewers"], 0);
+    assert_eq!(conflicted["general"]["authors"], 1);
+    let unknown = rotate(vec![vec![peer.id()]], vec![])?;
+    assert_eq!(unknown["operator_missing"], true);
+    assert_eq!(unknown["general"]["planners"], 1);
+    for role in ["authors", "reviewers", "assistants"] {
+        assert_eq!(unknown["general"][role], 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn checking_the_reserved_allowance_never_spends_or_releases_it() -> Result<()> {
     let home = tempfile::tempdir()?;
     let db = Store::open(home.path().join("node.db"), Identity::generate())?;

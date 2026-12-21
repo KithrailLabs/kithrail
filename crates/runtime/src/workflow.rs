@@ -896,70 +896,76 @@ impl Runtime {
                     );
                 }
             }
-            for m in v.unanswered() {
-                let Channel::Assistance(ref task) = m.channel else {
-                    continue;
-                };
-                if matches!(v.state(&v.tasks[task], now()), State::Blocked) {
-                    continue;
-                }
-                for (id, b) in &pool {
-                    if m.agent.as_ref() == Some(id)
-                        || m.target.as_ref().is_some_and(|target| target != id)
-                        || !v.agents[id].capabilities.contains("assist")
-                        || exposure(&self.db, b.binding(), false).is_err()
-                    {
+            // Assistance replies count as coauthorship. Unassigned devices
+            // can still plan, but their work could never pass independent
+            // validation until an owner identifies the operator.
+            if policy.author_identified(&node) {
+                for m in v.unanswered() {
+                    let Channel::Assistance(ref task) = m.channel else {
+                        continue;
+                    };
+                    if matches!(v.state(&v.tasks[task], now()), State::Blocked) {
                         continue;
                     }
-                    add(
-                        task_rank(&v.tasks[task], WorkStep::Assist),
-                        format!("assist/{}", m.id),
-                        Some(task),
-                        Some(b),
-                        Operation::Assist {
-                            message: m.id.clone(),
-                        },
-                    );
+                    for (id, b) in &pool {
+                        if m.agent.as_ref() == Some(id)
+                            || m.target.as_ref().is_some_and(|target| target != id)
+                            || !v.agents[id].capabilities.contains("assist")
+                            || exposure(&self.db, b.binding(), false).is_err()
+                        {
+                            continue;
+                        }
+                        add(
+                            task_rank(&v.tasks[task], WorkStep::Assist),
+                            format!("assist/{}", m.id),
+                            Some(task),
+                            Some(b),
+                            Operation::Assist {
+                                message: m.id.clone(),
+                            },
+                        );
+                    }
                 }
-            }
-            for urgent in [true, false] {
-                let agents = pool
-                    .iter()
-                    .map(|(id, b)| {
-                        (
-                            v.agents[id].clone(),
-                            capacity(
-                                &self.db,
-                                &v,
-                                &settings,
-                                &h,
-                                b.binding(),
-                                urgent,
-                                guest_ready && compatible,
+                for urgent in [true, false] {
+                    let agents = pool
+                        .iter()
+                        .map(|(id, b)| {
+                            (
+                                v.agents[id].clone(),
+                                capacity(
+                                    &self.db,
+                                    &v,
+                                    &settings,
+                                    &h,
+                                    b.binding(),
+                                    urgent,
+                                    guest_ready && compatible,
+                                ),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    for bid in matched_queue(&v, &agents, ranked_at, v.attempts.len() as u64, &fit)
+                    {
+                        if directed(v.tasks[&bid.task].priority) != urgent
+                            || !inputs.task(&v, &v.tasks[&bid.task])
+                        {
+                            continue;
+                        }
+                        let tag = format!("work/{}", bid.task);
+                        add(
+                            task_rank(
+                                &v.tasks[&bid.task],
+                                WorkStep::Implement { score: bid.score },
                             ),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                for bid in matched_queue(&v, &agents, ranked_at, v.attempts.len() as u64, &fit) {
-                    if directed(v.tasks[&bid.task].priority) != urgent
-                        || !inputs.task(&v, &v.tasks[&bid.task])
-                    {
-                        continue;
+                            tag,
+                            Some(&bid.task),
+                            pool.get(&bid.agent),
+                            Operation::Implement {
+                                attempt: id(),
+                                score: bid.score,
+                            },
+                        );
                     }
-                    let tag = format!("work/{}", bid.task);
-                    add(
-                        task_rank(
-                            &v.tasks[&bid.task],
-                            WorkStep::Implement { score: bid.score },
-                        ),
-                        tag,
-                        Some(&bid.task),
-                        pool.get(&bid.agent),
-                        Operation::Implement {
-                            attempt: id(),
-                            score: bid.score,
-                        },
-                    );
                 }
             }
             for t in v.tasks.values() {

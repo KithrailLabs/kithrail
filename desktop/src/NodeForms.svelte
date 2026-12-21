@@ -204,6 +204,9 @@
           <strong>Find models for my team</strong>
           {#if plan}
             <small>{plan.peers} trusted {plan.peers===1?'peer':'peers'} online · {plan.reviewers} peer {plan.reviewers===1?'reviewer':'reviewers'} · {size(plan.memory_mib*1048576)} for a model here</small>
+            {#if d.policy?.public_reviews}
+              <p>Each independent operator counts once. Extra models here can help with other tasks, but a change written here needs three other operators for validation and review.</p>
+            {/if}
             {#if plan.peer_strengths.length}<small>Peers have a track record in {plan.peer_strengths.map(key=>trialSkill[key].toLowerCase()).join(', ')}.</small>{/if}
             <p>{planningOnly?'This computer can help with planning, classification and assistance. Compatible peers handle implementation and validation.':'Kithrail looks for coverage across the project, checks available licenses and prefers weights already here. The models can take turns using memory.'}</p>
           {:else}

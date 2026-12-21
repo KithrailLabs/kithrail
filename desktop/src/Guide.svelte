@@ -6,7 +6,7 @@
   import {ArrowUpRight, Check, ChevronRight, FileCheck2, Download, Copy, LoaderCircle, MonitorCheck, ShieldCheck, TriangleAlert} from '@lucide/svelte';
   import type {Desk} from './workspace.svelte';
   import {inFocus, label, request, size, type GuestTest, type InstallationReport, type ReleaseCheck} from './client';
-  import {roleSummary, roleNotes} from './team';
+  import {operatorSummary, roleSummary, roleNotes} from './team';
   import Badge from './Badge.svelte';
 
   let {ws}:Desk=$props();
@@ -48,6 +48,7 @@
   let excluded=$derived(d.project_focus&&!inFocus(d.project_focus.policy.projects,ws.project));
   let roleDetail=$derived.by(()=>{
     const c=coverage;
+    if(c?.operator_reviews)return [operatorSummary(c),roleNotes(c)].filter(Boolean).join(' · ');
     if(c?.enrolled&&(c.directed.agents||roleNotes(c))){
       const directed=c.directed.covered&&!c.general.covered;
       const note=directed?'Ready for human requests and critical work only':roleSummary(c.general);
@@ -116,7 +117,7 @@
           {#if coverage?.unfunded||coverage&&coverage.directed.agents>coverage.general.agents}
             {@render step('Review provider allowances','Review limits, reservations and reset times in Resources. Each request needs its own available allowance.',false,()=>ws.navigate('Resources'))}
           {/if}
-          {#if !remote&&d.enrolled&&!d.validation}
+          {#if !remote&&d.enrolled&&!d.validation&&!coverage?.operator_reviews}
             {@render step('Arrange candidate validation',trusted?'Enable candidate checks here or use a trusted peer. Each candidate needs its own evidence.':'Ask a trusted execution peer to enable candidate checks.',false,()=>trusted?ws.open('setup','environment'):ws.navigate('Control center'))}
           {/if}
           {@render step('Check contribution limits',d.blocked?'Local inference · '+d.blocked+'. Check power, activity and resource limits.':'Local work is enabled. Use Stop local to interrupt it while keeping synchronization on.',!d.blocked,()=>ws.open('settings'))}

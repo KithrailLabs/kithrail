@@ -29,6 +29,7 @@ export interface WorkerRoles {
 }
 export interface TeamCoverage {
   enrolled:boolean;validation:boolean;visual_checks:boolean;
+  operator_reviews?:boolean;operator_missing?:boolean;
   pending:number;restricted:number;delayed:number;unfunded:number;
   general:WorkerRoles;directed:WorkerRoles
 }

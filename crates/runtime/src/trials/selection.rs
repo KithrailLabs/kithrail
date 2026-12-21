@@ -172,7 +172,7 @@ impl Runtime {
                 .filter(|(_, a)| online.contains(&a.node))
                 .map(|(id, a)| (id.clone(), Fit::learned(&experience(view, a, None))))
                 .collect();
-            let group = team::Group::read(view, charter.current(), &links, &scores);
+            let group = team::Group::read(view, charter.current(), &links, &scores, &node);
             retained.extend(group.proven);
         }
         // Only treat geometry as a gap if there is relevant work. Weekly

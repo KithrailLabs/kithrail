@@ -52,7 +52,9 @@ kithraild review-groups PROJECT
 kithraild review-groups PROJECT --group LAPTOP,DESKTOP --group BUILDER --group REVIEW_A --group REVIEW_B
 ```
 
-Repeat the preview command with `--confirm APPROVAL` to apply the exact grouping. Unassigned or excluded devices cannot provide independent validation or reviews. A routine public change needs at least four distinct eligible operators across authorship, validation and two approvals. Disagreement, multiple authors and high-risk work may require more. This is an owner attestation. It cannot discover undisclosed common control.
+Repeat the preview command with `--confirm APPROVAL` to apply the exact grouping. A routine public change needs at least four distinct eligible operators across authorship, validation and two approvals. Disagreement, multiple authors and high-risk work may require more. This is an owner attestation. It cannot discover undisclosed common control.
+
+Unassigned devices can help plan. Automatic implementation and answers to task assistance requests wait for an operator assignment because both count as authorship. An excluded operator can author work but cannot validate or review it. **Organization → Local team coverage** reflects these rules. Recommendations count each eligible remote operator once and skip other devices you control when estimating independent review capacity. Adding more local models can improve specialist coverage but cannot supply another operator.
 
 ## Verify project copies
 

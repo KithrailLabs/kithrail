@@ -33,11 +33,15 @@
     <small>{candidate?'Evidence available':view.paused?'Paused':'Project enabled'}</small>
   </div>
   {#if !candidate}
-    <p>Connect at least three models for an author and two independent reviewers. Kithrail matches each step to an available agent. One example may use only part of the team.</p>
-    {#if needs.length}
-      <p>Still needed on this computer or a peer · {needs.join(', ')}.</p>
+    {#if data.policy?.public_reviews}
+      <p>Assign four distinct operators for the author, validator and two reviewers. More models on this computer share the same operator.</p>
     {:else}
-      <p>Local assignments cover a routine proposal. Each model must connect successfully and remain eligible when work starts.</p>
+      <p>Connect at least three models for an author and two independent reviewers. Kithrail matches each step to an available agent. One example may use only part of the team.</p>
+      {#if needs.length}
+        <p>Still needed on this computer or a peer · {needs.join(', ')}.</p>
+      {:else}
+        <p>Local assignments cover a routine proposal. Each model must connect successfully and remain eligible when work starts.</p>
+      {/if}
     {/if}
   {/if}
   <div class="routes">

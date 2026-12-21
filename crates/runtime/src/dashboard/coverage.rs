@@ -37,6 +37,18 @@ pub struct Roles {
 }
 
 impl Roles {
+    fn apply_operator_policy(&mut self, identified: bool) {
+        if !identified {
+            self.authors = 0;
+            self.assistants = 0;
+        }
+        // This inventory is local. Even disjoint agents on this computer
+        // share one operator. If any authorship is possible, a routine
+        // change made here needs both reviews from other operators.
+        self.independent = usize::from(self.authors == 0 && self.reviewers != 0);
+        self.covered = false;
+    }
+
     fn add(&mut self, agent: &Agent, trusted: bool, discover: bool) {
         let has = |role: &str| agent.capabilities.contains(role);
         // Count general authors only. Domain specialists can still handle
@@ -62,6 +74,8 @@ impl Roles {
 #[derive(Default, Serialize)]
 pub struct Coverage {
     enrolled: bool,
+    operator_reviews: bool,
+    operator_missing: bool,
     validation: bool,
     visual_checks: bool,
     pending: usize,
@@ -96,7 +110,10 @@ impl Inventory<'_> {
             return report;
         };
         report.enrolled = true;
-        report.validation = assignment.validation && grant.trusted;
+        report.operator_reviews = policy.public_reviews.is_some();
+        report.operator_missing = !policy.author_identified(self.node);
+        let reviewer = policy.evaluator(self.node, self.at).is_some();
+        report.validation = assignment.validation && reviewer;
         let mut counted = BTreeSet::new();
         for b in self
             .settings
@@ -129,15 +146,19 @@ impl Inventory<'_> {
                 continue;
             };
             if counted.insert(id) {
-                report
-                    .directed
-                    .add(agent, grant.trusted, assignment.discover);
+                report.directed.add(agent, reviewer, assignment.discover);
                 if budget.general {
-                    report
-                        .general
-                        .add(agent, grant.trusted, assignment.discover);
+                    report.general.add(agent, reviewer, assignment.discover);
                 }
             }
+        }
+        if report.operator_reviews {
+            report
+                .general
+                .apply_operator_policy(!report.operator_missing);
+            report
+                .directed
+                .apply_operator_policy(!report.operator_missing);
         }
         report
     }

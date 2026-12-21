@@ -96,6 +96,15 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// In operator mode the validator and every reviewer must be able to
+    /// distinguish their operator from all authors, including helpers.
+    /// A conflict excludes voting, but does not erase authorship.
+    pub fn author_identified(&self, node: &str) -> bool {
+        self.public_reviews
+            .as_ref()
+            .is_none_or(|roster| roster.operators.contains_key(node))
+    }
+
     pub fn grant(&self, id: &str, at: u64) -> Result<&Grant> {
         self.grants
             .get(id)

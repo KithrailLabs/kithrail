@@ -204,6 +204,11 @@ struct Seat {
 
 fn seat(v: &View, p: &Policy, op: &Operation, node: &str, hint: &ActivityHint) -> Option<Seat> {
     let g = p.execution_grant(node, now()).ok()?;
+    if matches!(op, Operation::Assist { .. } | Operation::Implement { .. })
+        && !p.author_identified(node)
+    {
+        return None;
+    }
     if let Operation::Validate { candidate } | Operation::Review { candidate } = op
         && !v.candidates.get(candidate)?.independent(p, &v.agents, node)
     {

@@ -21,6 +21,13 @@ export function roleNotes(c:TeamCoverage) {
   ].filter(Boolean).join(' · ');
 }
 
+export function operatorSummary(c:TeamCoverage) {
+  if(c.operator_missing)return 'Ask the owner to assign this device to an operator before contributing changes or reviews.';
+  if(c.directed.authors)return 'Work written here needs a validator and two reviewers from three other operators.';
+  if(c.directed.reviewers || c.validation)return 'This device can fill one independent seat on work by another operator.';
+  return 'Routine changes need four operators across authorship, validation and review.';
+}
+
 export function coverageSummary(p:Project,focus?:ProjectMode) {
   if(p.role==='contributor')return 'Contributor access';
   if(p.paused)return 'Project paused';
@@ -30,6 +37,7 @@ export function coverageSummary(p:Project,focus?:ProjectMode) {
   if(!c?.enrolled)return 'Review project access';
   if(c.pending&&!c.directed.agents)return 'Awaiting registration';
   if(c.unfunded&&!c.directed.agents)return 'Check the allowance';
+  if(c.operator_reviews)return operatorSummary(c);
   if(!c.general.covered&&c.directed.covered)return 'Ready for human requests and critical work';
   if(!c.directed.covered)return roleSummary(c.directed);
   if(!c.validation)return 'Candidate checks need a trusted validator';

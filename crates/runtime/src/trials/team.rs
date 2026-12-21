@@ -39,9 +39,17 @@ pub(super) fn online(links: &Map<Link>, view: &View, p: &Policy, now: u64) -> BT
 }
 
 impl Group {
-    pub(super) fn read(view: &View, policy: &Policy, links: &Map<Link>, scores: &Map<Fit>) -> Self {
+    pub(super) fn read(
+        view: &View,
+        policy: &Policy,
+        links: &Map<Link>,
+        scores: &Map<Fit>,
+        me: &str,
+    ) -> Self {
+        let at = now();
+        let mut operators = BTreeSet::new();
         let mut group = Self {
-            peers: online(links, view, policy, now()),
+            peers: online(links, view, policy, at),
             ..Self::default()
         };
         for (id, a) in &view.agents {
@@ -57,11 +65,31 @@ impl Group {
             if a.provider == "local" {
                 group.copies.insert(a.model.clone());
             }
-            group.reviewers += usize::from(a.capabilities.contains("review"));
+            // One remote operator can have many agents and devices. Never
+            // suggest that its own machines can independently review work
+            // produced here. Preserve agent-level seats on ordinary teams.
+            let seat = policy.evaluator(&a.node, at).filter(|group| {
+                policy
+                    .public_reviews
+                    .as_ref()
+                    .is_none_or(|r| r.operators.get(me).map(String::as_str) != Some(*group))
+            });
+            if a.capabilities.contains("review")
+                && let Some(group_id) = seat
+                && (policy.public_reviews.is_none() || operators.insert(group_id))
+            {
+                group.reviewers += 1;
+            }
             let Some(score) = scores.get(id) else {
                 continue;
             };
             for skill in probes::ALL {
+                if (skill == Skill::Review && seat.is_none())
+                    || (matches!(skill, Skill::Implement | Skill::Geometry | Skill::Assist)
+                        && !policy.author_identified(&a.node))
+                {
+                    continue;
+                }
                 let r = skill.rating(score);
                 if a.capabilities.contains(skill.access()) && r.observations >= 3 && r.score >= 5500
                 {
@@ -252,9 +280,10 @@ impl Runtime {
             models,
             compatible,
         } = input;
-        let group = Group::read(view, policy, links, fit);
         let me = self.db.identity().id();
-        let trusted = policy.execution_grant(&me, now()).is_ok_and(|g| g.trusted);
+        let group = Group::read(view, policy, links, fit, &me);
+        let reviewer = policy.evaluator(&me, now()).is_some();
+        let identified = policy.author_identified(&me);
         let peers = group.peers.len();
         let reviewers = group.reviewers;
         let peer_strengths = group.proven.clone();
@@ -266,18 +295,25 @@ impl Runtime {
             .unwrap_or_default()
             .saturating_sub(u64::from(vm.min_free_mib) + u64::from(vm.disk_mib))
             .saturating_mul(MIB);
-        let mut skills = vec![Skill::Plan, Skill::Assist, Skill::Classify];
+        let mut skills = vec![Skill::Plan, Skill::Classify];
+        if identified {
+            skills.insert(1, Skill::Assist);
+        }
         if compatible {
-            skills.insert(0, Skill::Implement);
-            if trusted {
+            if identified {
+                skills.insert(0, Skill::Implement);
+            }
+            if reviewer {
                 skills.push(Skill::Review);
             }
         }
+        let local = view.spec.allowed_providers.contains("local");
         let mut rows = vec![];
         let docs = view.spec.repos.is_empty();
         for model in models {
             let cached = installed.contains(&model.name);
-            if u64::from(model.ram_mib) > memory
+            if !local
+                || u64::from(model.ram_mib) > memory
                 || s.check_model(model, Some(&view.spec)).is_err()
                 || (!cached && !model.source.starts_with("https://"))
                 || s.bindings.values().any(|b| {
@@ -318,7 +354,9 @@ impl Runtime {
         // Retain a local fallback even if enough peers are online right now.
         // A fourth cached worker can break a split routine review without
         // requiring another download.
-        let goal = if compatible && trusted {
+        // On an operator roster, recommending more local downloads cannot
+        // cover the two missing independent review seats.
+        let goal = if compatible && reviewer && policy.public_reviews.is_none() {
             let extra = usize::from(rows.iter().filter(|r| r.cached).count() >= 4);
             (3 + extra).saturating_sub(reviewers.min(3)).max(1)
         } else {
@@ -328,7 +366,7 @@ impl Runtime {
         let bytes = picks.iter().map(|p| p.bytes).sum::<u64>();
         let problem = if health.total_mib == 0 {
             Some("Waiting for a memory reading")
-        } else if !view.spec.allowed_providers.contains("local") {
+        } else if !local {
             Some("The project does not allow local models")
         } else if picks.is_empty() {
             Some(
@@ -410,24 +448,116 @@ mod tests {
         let mut v = rt.db.view(&p)?;
         v.agents = agents;
         let ch = rt.db.charter(&p)?;
-        let g = Group::read(&v, ch.current(), &links, &scores);
+        let g = Group::read(&v, ch.current(), &links, &scores, &me);
         assert_eq!(g.reviewers, 2);
         assert!(g.proven.contains(&Skill::Implement));
         assert!(!g.proven.contains(&Skill::Review));
+        let mut assigned = ch.current().clone();
+        let group = digest(&"remote");
+        let mut roster = ReviewRoster {
+            operators: g
+                .peers
+                .iter()
+                .map(|id| (id.clone(), group.clone()))
+                .collect(),
+            excluded: BTreeSet::new(),
+        };
+        let mut count = |r: &ReviewRoster| {
+            assigned.public_reviews = Some(r.clone());
+            Group::read(&v, &assigned, &links, &scores, &me).reviewers
+        };
+        assert_eq!(count(&roster), 1);
+        roster.operators.insert(me.clone(), group.clone());
+        assert_eq!(count(&roster), 0);
+        roster.operators.insert(me.clone(), digest(&"local"));
+        roster.excluded.insert(group);
+        assert_eq!(count(&roster), 0);
+        roster.operators.clear();
+        roster.excluded.clear();
+        assert_eq!(count(&roster), 0);
         let revoked = g.peers.first().unwrap().clone();
         let link = links.get_mut(&revoked).unwrap();
         link.deferred = 1;
-        assert_eq!(Group::read(&v, ch.current(), &links, &scores).reviewers, 1);
+        assert_eq!(
+            Group::read(&v, ch.current(), &links, &scores, &me).reviewers,
+            1
+        );
         for link in links.values_mut() {
             link.last_sync = now() - 300;
         }
-        assert_eq!(Group::read(&v, ch.current(), &links, &scores).reviewers, 0);
+        assert_eq!(
+            Group::read(&v, ch.current(), &links, &scores, &me).reviewers,
+            0
+        );
         let e = trusted_history(&v, ch.current(), &history, &model, &me);
         assert_eq!(e.personal.attempts, 0);
         assert_eq!(e.version.attempts, 8);
         rt.db.revoke(&p, &revoked)?;
         let e = trusted_history(&v, rt.db.charter(&p)?.current(), &history, &model, &me);
         assert!(matches!(e.version.attempts, 3 | 5));
+        Ok(())
+    }
+
+    #[test]
+    fn recommendations_keep_cached_weights_within_device_and_project_limits() -> Result<()> {
+        let (_dir, rt, p) = super::super::tests::trial_node()?;
+        let mut v = rt.db.view(&p)?;
+        let mut policy = rt.db.charter(&p)?.current().clone();
+        let mut settings = rt.settings();
+        let catalog = kithrail_inference::catalog()?;
+        let model = catalog.iter().find(|m| m.name == "qwen3-0.6b-q8").unwrap();
+        let reserve = u64::from(settings.contribution.min_free_mib)
+            + u64::from(settings.limits().guest.memory_mib);
+        let minimum = reserve + u64::from(model.ram_mib);
+        let installed = vec![model.name.clone()];
+        let recommend = |view: &View, policy: &Policy, settings: &Settings, total_mib| {
+            rt.recommend_team(Recommendation {
+                view,
+                policy,
+                settings,
+                health: &Health {
+                    total_mib,
+                    ..Default::default()
+                },
+                links: &Map::new(),
+                fit: &Map::new(),
+                history: &Map::new(),
+                installed: &installed,
+                models: std::slice::from_ref(model),
+                compatible: true,
+            })
+        };
+        let blocked = |plan: Value| {
+            assert!(plan["problem"].is_string());
+            assert_eq!(plan["picks"], json!([]));
+            assert_eq!(plan["download_bytes"], 0);
+        };
+        blocked(recommend(&v, &policy, &settings, minimum - 1)?);
+        let plan = recommend(&v, &policy, &settings, minimum)?;
+        assert!(plan["problem"].is_null());
+        assert_eq!(plan["picks"][0]["model"], model.name);
+        assert_eq!(plan["download_bytes"], 0);
+        let mit = ModelLicenses([ModelLicense::Mit].into());
+        v.spec.allowed_model_licenses = Some(mit.clone());
+        blocked(recommend(&v, &policy, &settings, minimum)?);
+        v.spec.allowed_model_licenses = None;
+        settings.allowed_model_licenses = mit;
+        blocked(recommend(&v, &policy, &settings, minimum)?);
+        settings.allowed_model_licenses = ModelLicenses::default();
+        settings.bindings.get_mut("local").unwrap().disabled = true;
+        blocked(recommend(&v, &policy, &settings, minimum)?);
+        settings.bindings.get_mut("local").unwrap().disabled = false;
+        policy.public_reviews = Some(ReviewRoster {
+            operators: Map::new(),
+            excluded: BTreeSet::new(),
+        });
+        let plan = recommend(&v, &policy, &settings, minimum)?;
+        assert!(matches!(
+            plan["picks"][0]["strength"].as_str(),
+            Some("plan" | "classify")
+        ));
+        v.spec.allowed_providers.remove("local");
+        blocked(recommend(&v, &policy, &settings, minimum)?);
         Ok(())
     }
 

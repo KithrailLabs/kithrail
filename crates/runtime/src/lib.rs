@@ -688,13 +688,16 @@ impl Runtime {
                         }
                 }
                 Operation::Plan { .. } => roles.contains("plan") || roles.contains("classify"),
-                Operation::Implement { .. } => v
-                    .tasks
-                    .get(job.task_id()?)
-                    .is_some_and(|t| t.work.can_implement(&roles)),
+                Operation::Implement { .. } => {
+                    policy.author_identified(&self.db.identity().id())
+                        && v.tasks
+                            .get(job.task_id()?)
+                            .is_some_and(|t| t.work.can_implement(&roles))
+                }
                 Operation::Review { .. } => grant.trusted && roles.contains("review"),
                 Operation::Assist { message } => {
-                    roles.contains("assist")
+                    policy.author_identified(&self.db.identity().id())
+                        && roles.contains("assist")
                         && v.unanswered().into_iter().any(|m| {
                             &m.id == message
                                 && m.agent != job.agent

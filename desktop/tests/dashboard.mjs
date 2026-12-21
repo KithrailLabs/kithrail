@@ -401,8 +401,14 @@ try{
     assert.equal(changed.view.epoch,before.view.epoch+1);
     assert(changed.policy.public_reviews.operators[changed.device.id]);
     assert(!changed.policy.allow_publish&&changed.view.paused&&!changed.contribution.enabled);
+    const coverage=changed.projects.find(p=>p.id===project).coverage;
+    assert(coverage.operator_reviews&&!coverage.operator_missing&&!coverage.directed.covered);
     await click('Resume project');
     await button('Pause project').waitFor();
+    await navigate('Organization');
+    await page.getByText('Local team coverage',{exact:true}).click();
+    await page.getByText(/Models and devices controlled by one operator/).waitFor();
+    await page.getByText(/Routine changes need four operators/).first().waitFor();
     await fit();
     console.log('Verified encrypted inputs, scoped a 15 minute guest offer, stopped it and signed a paused operator policy.');
   }

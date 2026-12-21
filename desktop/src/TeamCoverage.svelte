@@ -45,6 +45,9 @@
         </div>
         <small class="muted">{coverageSummary(project,focus)}</small>
         {#if c?.enrolled}
+          {#if c.operator_reviews}
+            <small>Independent operators required. Models and devices controlled by one operator share one seat.</small>
+          {/if}
           {@render count(c.general)}
           {#if c.directed.agents!==c.general.agents}
             <small class="lilac">With reserved allowance for human requests and critical work</small>

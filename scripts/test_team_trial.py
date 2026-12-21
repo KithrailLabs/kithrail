@@ -64,6 +64,24 @@ class LinuxPeer(unittest.TestCase):
 
 
 class TeamScope(unittest.TestCase):
+    def test_parallel_notices_do_not_hide_prior_mixed_reviews(self):
+        from verify_parallel import verify_reviewed_sections
+        node = Mock()
+        node.rpc.return_value = dict(summary="Sunrise and Moonrise both run today.")
+        one = dict(task="first", reviews={}, artifact="failed")
+        merged = dict(task="guide", reviews={"reviewer": {}}, artifact="approved")
+        verify_reviewed_sections(node, "project", [one, merged], "first", "second")
+        node.rpc.assert_not_called()
+        for task in ["first", "second"]:
+            reviewed = dict(one, task=task, reviews={"reviewer": {"approve": False}})
+            with self.assertRaisesRegex(RuntimeError, "mixed before review"):
+                verify_reviewed_sections(node, "project", [reviewed, merged], "first", "second")
+        node.rpc.return_value = dict(summary="The Sunrise train runs from Alder to Birch. It ends in Cedar.")
+        with self.assertRaisesRegex(RuntimeError, "mixed before review"):
+            verify_reviewed_sections(node, "project", [dict(one, reviews={"a": {}})], "first", "second")
+        node.rpc.return_value = dict(summary="The Sunrise train runs from Alder to Birch.")
+        verify_reviewed_sections(node, "project", [dict(one, reviews={"a": {}})], "first", "second")
+
     def test_local_three_peer_rehearsals_require_loopback(self):
         from unittest.mock import Mock
         from verify_distributed_team import state

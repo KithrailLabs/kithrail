@@ -26,6 +26,18 @@ BROAD = ("Prepare passenger notices about two express services in the valley. Th
          "Keep it brief. Do not invent times, fares, or platform numbers.")
 
 
+def verify_reviewed_sections(node, project, candidates, first, second):
+    """Include earlier drafts even when a later correction was accepted."""
+    other = {first: ("moonrise", "cedar"), second: ("sunrise", "alder")}
+    for candidate in candidates:
+        excluded = other.get(candidate["task"])
+        if not excluded or not candidate["reviews"]:
+            continue
+        text = node.rpc("evidence", project=project, object=candidate["artifact"])["summary"]
+        if any(word in text.casefold() for word in excluded):
+            raise RuntimeError("Independent notices were mixed before review")
+
+
 def run(args,root,stack):
     binary=stage(args,root)/"kithraild"
     nodes=[]
@@ -119,6 +131,7 @@ def run(args,root,stack):
         time.sleep(.4)
     else:
         raise RuntimeError("Timed out. "+str([s["activity"][:3] for s in snapshots]))
+    verify_reviewed_sections(owner, project, view["candidates"].values(), a["id"], b["id"])
     before=[t["accepted"] for t in (a,b,c)]
     writers=set()
     approvals=0
@@ -154,8 +167,6 @@ def run(args,root,stack):
         if any(c.isdigit() for c in text) or any(token in lower for token in (
                 "a short station notice","combined passenger guide naming","midland","platform number","i will","write a ")):
             raise RuntimeError("Unverified details or assignment restated as a deliverable")
-        if task is a and "moonrise" in lower or task is b and "sunrise" in lower:
-            raise RuntimeError("Independent notices were mixed")
         if "alder" in lower and lower.index("alder")>lower.index("birch") or "cedar" in lower and lower.index("cedar")<lower.index("birch"):
             raise RuntimeError("Check direction of travel")
         for peer in nodes:

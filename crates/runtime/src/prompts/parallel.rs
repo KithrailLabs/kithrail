@@ -2,7 +2,14 @@
 //! of the provider's choice of titles and keys.
 use super::*;
 
-pub(super) fn check(title: &str, tasks: &[Work]) -> Result<()> {
+#[derive(PartialEq, Eq)]
+pub(super) enum Layout {
+    Unspecified,
+    Independent,
+    Combined,
+}
+
+pub(super) fn layout(title: &str) -> Layout {
     let lower = title.to_lowercase();
     let parallel = lower.split(['.', ';', '\n']).any(|s| {
         [
@@ -28,7 +35,7 @@ pub(super) fn check(title: &str, tasks: &[Work]) -> Result<()> {
             })
     });
     if !parallel {
-        return Ok(());
+        return Layout::Unspecified;
     }
     let merge = [
         "use both",
@@ -45,6 +52,18 @@ pub(super) fn check(title: &str, tasks: &[Work]) -> Result<()> {
     ]
     .iter()
     .any(|m| lower.contains(m));
+    if merge {
+        Layout::Combined
+    } else {
+        Layout::Independent
+    }
+}
+
+pub(super) fn check(title: &str, tasks: &[Work]) -> Result<()> {
+    let requested = layout(title);
+    if requested == Layout::Unspecified {
+        return Ok(());
+    }
     let mut ancestors = Map::<BTreeSet<String>>::new();
     let mut separate = false;
     let mut joined = false;
@@ -75,7 +94,7 @@ pub(super) fn check(title: &str, tasks: &[Work]) -> Result<()> {
         "give independent deliverables separate parallel tasks"
     );
     ensure!(
-        !merge || joined,
+        requested != Layout::Combined || joined,
         "make the integration task depend on each independent deliverable"
     );
     Ok(())

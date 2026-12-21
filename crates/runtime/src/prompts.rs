@@ -212,8 +212,21 @@ pub fn plan(data: &Value, max_tokens: u32) -> Prompt {
     let task = object(
         json!({"key":text(),"title":text(),"domain":text(),"criteria":many(text()),"depends":many(text()),"risk":options(&["routine","high","reserved"]),"difficulty":{"type":"integer","enum":[1,2,3,4,5]}}),
     );
+    let scope = match parallel::layout(data["objective"].as_str().unwrap_or_default()) {
+        parallel::Layout::Unspecified => {
+            "Use a single task for a small change. Split a broad change into independent, parallel deliverables and integration checks."
+        }
+        parallel::Layout::Independent => {
+            "Create a separate task for each independent deliverable. Keep its facts and acceptance criteria specific to that deliverable. Independent tasks must not depend on each other."
+        }
+        parallel::Layout::Combined => {
+            "List the independent tasks first with empty depends arrays. Give each only its own facts and acceptance criteria. Create a final task for the combined result. Put requirements for the whole result only on that task. Its depends array must list every input task key."
+        }
+    };
     make(
-        "Propose the smallest complete task graph delivering this objective. Use a single task for a small change. Split a broad change into independent, parallel deliverables and integration checks. Give each step a short alphanumeric key and domain, difficulty 1–5, specific measurable acceptance criteria, and earlier dependency keys. Avoid duplicate work. Explain the design briefly and list rejected alternatives.",
+        &format!(
+            "Propose the smallest complete task graph delivering this objective. {scope} Give each step a short alphanumeric key and domain, difficulty 1–5, specific measurable acceptance criteria, and earlier dependency keys. Avoid duplicate work. Explain the design briefly and list rejected alternatives."
+        ),
         data,
         max_tokens.min(3072),
         object(json!({"tasks":many(task),"reason":text(),"alternatives":many(text())})),
@@ -306,7 +319,7 @@ pub fn parse_plan(
             .all(|t| substantive(&t.title) && t.criteria.iter().any(|s| substantive(s))),
         "each step needs a deliverable and testable criteria"
     );
-    let tasks = draft
+    let mut tasks = draft
         .tasks
         .into_iter()
         .map(|step| work(step, c.risk, c.seconds, spec))
@@ -317,6 +330,11 @@ pub fn parse_plan(
         outline::follows(title, &tasks),
         "the graph omitted an explicit deliverable or dependency"
     );
+    if spec.repos.is_empty() && document::scope_plan(title, &mut tasks) {
+        draft.reason.push_str(" Each independent notice uses its own named facts. The full list belongs to the combined document.");
+        ensure!(draft.reason.len() <= 8192, "plan explanation too long");
+        check_plan(&tasks)?;
+    }
     Ok((tasks, draft.reason, draft.alternatives))
 }
 /// A project can supply a known decomposition for recurring work. Use it
@@ -910,6 +928,11 @@ mod tests {
         assert_eq!(tasks[0].domain, "docs");
         assert_eq!(tasks[1].depends, ["A"]);
         let title = "Produce independent sections. The final guide should use both.";
+        let system = |objective: &str| plan(&json!({"objective":objective}), 512).system;
+        assert!(system(title).contains("only its own facts"));
+        assert!(system(title).contains("every input task key"));
+        assert!(!system("Do not create independent sections.").contains("every input task key"));
+        assert!(!system("Produce independent sections.").contains("combined result"));
         assert!(parallel::check(title, &tasks).is_err());
         let mut branches = tasks.clone();
         branches[1].depends.clear();

@@ -604,11 +604,11 @@ impl Runtime {
                     if let Some(agent) = registered(&v, a, binding, &id) {
                         let learned = experience(&v, agent, None);
                         let score = self.fit(
-                            p,
+                            &v,
                             &id,
                             &learned,
                             Some(binding),
-                            v.spec.repos.is_empty(),
+                            settings.max_tokens,
                             usage.iter().filter(|row| row.agent == id),
                         )?;
                         fit.insert(id, score);

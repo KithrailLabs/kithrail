@@ -25,6 +25,14 @@ The recommendation starts with the signed catalog and verified imports on this d
 
 A fresh model can start with a small preference for a type of work. Successful assignments, validated outputs and regression history gradually matter more. A specialty never locks an agent into a job. Project access, provider terms, available resources, independent review and guest compatibility still decide eligibility. Existing restricted grants stay scoped until you explicitly update them. Proposing improvements while idle is a separate choice from looking for new models.
 
+## Check a local benchmark
+
+In **Intelligence**, use **Run benchmark** for classification, reasoning, code and tool choice. Use **Test review accuracy** to see how a model handles seven small changes, including four with defects. Each review requires a decision and a citation. Expand **Test conditions** to compare the weight digest, license, CPU or GPU setting, thread count, system, output limit and test suite. Imported license documents and prompt formats have their own digests when available.
+
+A model that approves even one known defect receives a negative adjustment to its local review ranking. The adjustment grows with the fraction of defects missed. A six-out-of-seven result with one false approval therefore ranks below the same result with one uncertain response, all else equal. As real reviews accumulate they carry more weight. A benchmark cannot give an agent permission to review a project or change its vote.
+
+The node only applies a report under matching conditions. Moving identical weights to a different cache keeps the match. Changing the file, terms, formatter, active test suite, thread count, CPU or GPU setting, system architecture or effective output limit requires a fresh test to inform that ranking. Prior name-only results stay private and no longer count. No test starts automatically because a measurement is missing.
+
 ## Compare outcomes with usage
 
 Open **Intelligence → Model usage on this node** for the selected project. Each entry shows one agent and activity on this device. Compare similar work. A long implementation can need many calls even when the first attempt succeeds.

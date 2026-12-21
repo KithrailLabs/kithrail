@@ -1,5 +1,6 @@
 <script lang="ts">
   import {elapsed, label, number, type ReviewBenchmark} from './client';
+  import BenchmarkEvidence from './BenchmarkEvidence.svelte';
   let {report,time}:{report:ReviewBenchmark;time:number}=$props();
   const samples:Record<string,[string,string]>={
     complete:['Both boarding conditions','A free seat and open doors are both required.'],
@@ -16,12 +17,16 @@
 
 <div class="review-measurement">
   <div class="line"><strong>Review accuracy</strong><small>{elapsed(report.at,time)}</small></div>
-  <p class:amber={report.false_approvals>0}>Approved {report.false_approvals} of {report.unsafe_cases} flawed changes</p>
+  <p class:amber={report.false_approvals>0}>Flawed changes approved · {report.false_approvals} of {report.unsafe_cases}</p>
+  {#if report.conditions && report.false_approvals>0}
+    <small>This result lowers the model’s local review ranking. Vote weights stay unchanged.</small>
+  {/if}
   <small>{report.correct} / {rows.length} correct decisions · {number(report.generated)} tokens · {(report.millis/1000).toFixed(1)} s</small>
+  {#if report.conditions}<BenchmarkEvidence conditions={report.conditions}/>{/if}
   <details>
     <summary>Inspect sample decisions</summary>
     <p>These examples include passing test summaries that can hide a defect. A correct decision requires a valid citation and an explicit approval or rejection.</p>
-    <small>Output limit per sample · {report.output_limit} tokens</small>
+    {#if !report.conditions}<small>Output limit per sample · {report.output_limit} tokens</small>{/if}
     {#each rows as row}
       <section>
         <strong>{samples[row.case]?.[0]??label(row.case)}</strong>

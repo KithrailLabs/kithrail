@@ -112,7 +112,6 @@ impl Observation {
 
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub(crate) struct Report {
-    at: u64,
     correct: usize,
     output_limit: u32,
     false_approvals: usize,
@@ -123,8 +122,20 @@ pub(crate) struct Report {
 }
 
 impl Report {
-    pub(crate) fn accuracy(&self) -> (usize, usize) {
-        (self.correct, self.observations.len())
+    /// Approving a known defect must never earn a positive review
+    /// preference, even if every other judgment was correct. This local
+    /// scheduling signal cannot change permissions or vote weights.
+    pub(crate) fn prior(&self) -> i32 {
+        let total = self.observations.len();
+        if total == 0 {
+            return 0;
+        }
+        let accuracy = 2000. * self.correct as f64 / total as f64 - 1200.;
+        if self.false_approvals == 0 {
+            return accuracy.round() as i32;
+        }
+        let ceiling = -1500. * self.false_approvals as f64 / self.unsafe_cases.max(1) as f64;
+        accuracy.min(ceiling).round() as i32
     }
     fn record(&mut self, row: Observation) {
         self.correct += usize::from(row.expected == row.actual);
@@ -138,7 +149,7 @@ impl Report {
 
 const TOKENS: u32 = 384;
 
-fn key(worker: &WorkerConfig) -> Result<String> {
+fn suite() -> Result<&'static str> {
     // Never display results from an old prompt under a new set of tests.
     static SUITE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if SUITE.get().is_none() {
@@ -150,24 +161,25 @@ fn key(worker: &WorkerConfig) -> Result<String> {
             .collect::<Result<Vec<_>>>()?;
         let _ = SUITE.set(digest(&prompts));
     }
-    Ok(format!(
-        "review-benchmark/{}",
-        digest(&(
-            "review-probe/v1",
-            SUITE.get(),
-            &worker.model,
-            worker.gpu,
-            worker.threads
-        ))
-    ))
+    SUITE
+        .get()
+        .map(String::as_str)
+        .context("missing review sample set")
 }
 
 impl Runtime {
-    pub(crate) fn review_measurement(&self, endpoint: &Endpoint) -> Result<Option<Report>> {
+    pub(crate) fn review_measurement(
+        &self,
+        endpoint: &Endpoint,
+        max_tokens: u32,
+    ) -> Result<Option<Measurement<Report>>> {
         let Endpoint::Local { worker } = endpoint else {
             return Ok(None);
         };
-        self.db.local(&key(worker)?)
+        let Ok(conditions) = Conditions::new(worker, suite()?, TOKENS.min(max_tokens)) else {
+            return Ok(None);
+        };
+        self.matching_measurement(&conditions)
     }
 
     async fn test_reviewer(&self, job: &Job, process: &mut Worker) -> Result<Report> {
@@ -189,7 +201,6 @@ impl Runtime {
             report.generated += response.output;
             report.millis += response.millis;
         }
-        report.at = now();
         Ok(report)
     }
 
@@ -203,7 +214,8 @@ impl Runtime {
         process.stop().await;
         let report = result?;
         self.permitted(job, &self.db.view(&job.project)?)?;
-        self.db.set_local(&key(worker)?, &report)?;
+        let conditions = Conditions::new(worker, suite()?, report.output_limit)?;
+        self.record_measurement(conditions, &report)?;
         self.activity(
             &job.project,
             format!(
@@ -224,6 +236,8 @@ mod tests {
         let samples = cases(true);
         assert_eq!(samples.len(), 7);
         let mut perfect = Report::default();
+        let mut missed = Report::default();
+        let mut cautious = Report::default();
         let mut blanket = Report::default();
         let mut undecided = Report::default();
         let mut invalid = Report::default();
@@ -236,6 +250,25 @@ mod tests {
                 }).to_string()))
             };
             perfect.record(grade(if *good { "approve" } else { "reject" }, 1));
+            let first_defect = !good && missed.unsafe_cases == 0;
+            missed.record(grade(
+                if *good || first_defect {
+                    "approve"
+                } else {
+                    "reject"
+                },
+                1,
+            ));
+            cautious.record(grade(
+                if *good {
+                    "approve"
+                } else if first_defect {
+                    "incomplete"
+                } else {
+                    "reject"
+                },
+                1,
+            ));
             blanket.record(grade("approve", 1));
             undecided.record(grade("incomplete", 1));
             invalid.record(grade("reject", 2));
@@ -249,6 +282,12 @@ mod tests {
             (7, 0, 4)
         );
         assert_eq!((blanket.correct, blanket.false_approvals), (3, 4));
+        assert_eq!((missed.correct, missed.false_approvals), (6, 1));
+        assert_eq!((cautious.correct, cautious.false_approvals), (6, 0));
+        assert!(perfect.prior() > cautious.prior() && cautious.prior() > 0);
+        assert_eq!(Report::default().prior(), 0);
+        assert!(missed.prior() < 0 && missed.prior() > blanket.prior());
+        assert!(blanket.prior() < invalid.prior());
         assert_eq!((undecided.correct, undecided.false_approvals), (0, 0));
         assert!(
             undecided

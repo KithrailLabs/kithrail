@@ -3,24 +3,86 @@ pub(crate) mod review;
 use super::*;
 use kithrail_inference::{Benchmark, Worker, WorkerConfig};
 
+/// Local evidence follows the authorized artifact, test suite and execution
+/// conditions. No path, private registry reference or raw prompt is stored.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Conditions {
+    model: String,
+    weights_sha256: String,
+    license: String,
+    license_sha256: Vec<String>,
+    formatter: Option<String>,
+    suite: String,
+    system: String,
+    architecture: String,
+    gpu: bool,
+    threads: u16,
+    max_tokens: u32,
+}
+
+impl Conditions {
+    fn new(worker: &WorkerConfig, suite: &str, max_tokens: u32) -> Result<Self> {
+        let spec = worker.model_spec()?;
+        let import = worker.imported.as_ref().map(|proof| proof.candidate());
+        Ok(Self {
+            model: spec.name,
+            weights_sha256: spec.sha256,
+            license: spec.license,
+            license_sha256: import.map(|c| c.license_sha256.clone()).unwrap_or_default(),
+            formatter: import.and_then(|c| c.formatter.as_ref()).map(digest),
+            suite: suite.into(),
+            system: std::env::consts::OS.into(),
+            architecture: std::env::consts::ARCH.into(),
+            gpu: worker.gpu,
+            threads: worker.threads,
+            max_tokens,
+        })
+    }
+    fn key(&self) -> String {
+        format!("benchmark/{}", digest(&("local-evidence/v2", self)))
+    }
+    fn general(worker: &WorkerConfig) -> Result<Self> {
+        Self::new(worker, Benchmark::suite(), Benchmark::OUTPUT_LIMIT)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Measurement {
-    pub at: u64,
+pub(crate) struct Measurement<T = Benchmark> {
+    at: u64,
+    conditions: Conditions,
     #[serde(flatten)]
-    pub report: Benchmark,
+    pub report: T,
 }
-fn key(worker: &WorkerConfig) -> String {
-    format!(
-        "benchmark/{}",
-        digest(&("local-probe/v1", &worker.model, worker.gpu, worker.threads))
-    )
-}
+
 impl Runtime {
+    fn matching_measurement<T: serde::de::DeserializeOwned>(
+        &self,
+        conditions: &Conditions,
+    ) -> Result<Option<Measurement<T>>> {
+        let stored: Option<Measurement<T>> = self.db.local(&conditions.key())?;
+        Ok(stored.filter(|m| m.conditions == *conditions))
+    }
+
+    fn record_measurement<T: Serialize>(&self, conditions: Conditions, report: T) -> Result<()> {
+        self.db.set_local(
+            &conditions.key(),
+            &Measurement {
+                at: now(),
+                conditions,
+                report,
+            },
+        )
+    }
+
     pub(crate) fn measurement(&self, endpoint: &Endpoint) -> Result<Option<Measurement>> {
         let Endpoint::Local { worker } = endpoint else {
             return Ok(None);
         };
-        self.db.local(&key(worker))
+        let Ok(conditions) = Conditions::general(worker) else {
+            // Missing local authority must not hide unrelated dashboard data.
+            return Ok(None);
+        };
+        self.matching_measurement(&conditions)
     }
     pub(crate) fn start_benchmark(
         self: &Arc<Self>,
@@ -101,13 +163,102 @@ impl Runtime {
         process.stop().await;
         let report = result?;
         self.permitted(job, &self.db.view(&job.project)?)?;
-        self.db
-            .set_local(&key(worker), &Measurement { at: now(), report })?;
+        self.record_measurement(Conditions::general(worker)?, report)?;
         self.activity(
             &job.project,
             format!("Finished local benchmark for {}", binding.model),
             false,
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_matching_artifacts_and_execution_conditions_influence_ranking() -> Result<()> {
+        let model = kithrail_inference::catalog()?.remove(0);
+        let config = WorkerConfig {
+            executable: "/private-do-not-replicate/bin/worker".into(),
+            weights: "/private-do-not-replicate/weights".into(),
+            model: model.name.clone(),
+            gpu: false,
+            threads: 2,
+            imported: None,
+        };
+        let original = Conditions::general(&config)?;
+        assert_eq!(original.weights_sha256, model.sha256);
+        assert_eq!(original.license, model.license);
+        assert!(valid_hash(&original.suite));
+        assert!(!serde_json::to_string(&original)?.contains("private-do-not-replicate"));
+        let key = original.key();
+        let mut changed = Conditions::general(&config)?;
+        changed.weights_sha256 = "a".repeat(64);
+        assert_ne!(key, changed.key());
+        let mut changed = Conditions::general(&config)?;
+        changed.license_sha256.push("b".repeat(64));
+        assert_ne!(key, changed.key());
+        let mut changed = Conditions::general(&config)?;
+        changed.formatter = Some("d".repeat(64));
+        assert_ne!(key, changed.key());
+        let changed = Conditions::new(&config, "revised", Benchmark::OUTPUT_LIMIT)?;
+        assert_ne!(key, changed.key());
+        let changed = Conditions::new(&config, Benchmark::suite(), Benchmark::OUTPUT_LIMIT + 1)?;
+        assert_ne!(key, changed.key());
+
+        let dir = tempfile::tempdir()?;
+        let rt = Runtime::new(
+            Store::open(
+                dir.path().join("data"),
+                kithrail_identity::Identity::generate(),
+            )?,
+            dir.path().into(),
+            None,
+        )?;
+        let check = |worker| rt.measurement(&Endpoint::Local { worker });
+        assert!(check(config.clone())?.is_none());
+        rt.record_measurement(
+            original,
+            Benchmark {
+                load_ms: 6,
+                peak_mib: 10,
+                generated: 14,
+                millis: 20,
+                passed: vec!["code".into()],
+                failed: vec!["reason".into()],
+            },
+        )?;
+        let mut moved = config.clone();
+        moved.weights = "/another/private-cache".into();
+        assert_eq!(check(moved)?.unwrap().report.failed, ["reason"]);
+        assert!(
+            check(WorkerConfig {
+                gpu: true,
+                ..config.clone()
+            })?
+            .is_none()
+        );
+        assert!(
+            check(WorkerConfig {
+                threads: 3,
+                ..config.clone()
+            })?
+            .is_none()
+        );
+        assert!(
+            check(WorkerConfig {
+                model: "missing".into(),
+                ..config.clone()
+            })?
+            .is_none()
+        );
+        // An index entry alone cannot attribute different evidence.
+        let mut report = check(config.clone())?.unwrap();
+        report.conditions.suite = "old".into();
+        rt.db.set_local(&key, &report)?;
+        assert!(check(config)?.is_none());
         Ok(())
     }
 }

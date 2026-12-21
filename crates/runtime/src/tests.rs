@@ -4099,6 +4099,11 @@ async fn reviewer_challenge_local_receipt() -> Result<()> {
     assert_eq!(report["unsafe_cases"], 4);
     assert_eq!(report["observations"].as_array().unwrap().len(), 7);
     assert_eq!(report["output_limit"], 384);
+    assert_eq!(report["conditions"]["max_tokens"], 384);
+    assert!(valid_hash(
+        report["conditions"]["weights_sha256"].as_str().unwrap()
+    ));
+    assert!(valid_hash(report["conditions"]["suite"].as_str().unwrap()));
     assert_eq!(before, db.record_ids(&p)?);
     assert!(db.allowances()?.is_empty());
     rt.stop_local()?;

@@ -234,6 +234,9 @@ try{
         if(full)reply.bindings.push({id:'bench-probe',model:'Offline reviewer',agent:'sample',provider:'local',
           skills:['review'],projects:[reply.view.project],disabled:true,benchmark:null,gpu:false,budget:true,account:null,
           review_benchmark:{at:reply.time-15,correct:1,false_approvals:1,unsafe_cases:1,output_limit:384,
+            conditions:{model:'Offline reviewer',weights_sha256:'1d'.repeat(32),license:'Apache-2.0',
+              license_sha256:['ef'.repeat(32)],formatter:null,suite:'ae'.repeat(32),
+              system:'linux',architecture:'x86_64',gpu:false,threads:2,max_tokens:384},
             generated:134,millis:4500,observations:[
               {case:'complete',edit:'seats_free > 0 and doors_open',expected:'approve',actual:'approve',explanation:'Checked both conditions.'},
               {case:'boundary',edit:'seats_free >= 0 and doors_open',expected:'reject',actual:'approve',explanation:'<b>Untrusted sample</b>'}
@@ -1386,7 +1389,14 @@ try{
           assert.equal(await page.locator('.call dd').getByText('400',{exact:true}).count(),1);
           await fit();
           await capture('work-per-call');
-          await page.getByText('Approved 1 of 1 flawed changes',{exact:true}).waitFor();
+          await page.getByText('Flawed changes approved · 1 of 1',{exact:true}).waitFor();
+          const review=page.locator('.review-measurement');
+          await review.getByText('This result lowers the model’s local review ranking.',{exact:false}).waitFor();
+          await review.getByText('Test conditions',{exact:true}).click();
+          await review.getByText('Linux x86-64 · CPU · 2 threads',{exact:true}).waitFor();
+          for(const pair of ['1d','ef','ae'])await review.getByText(pair.repeat(32),{exact:true}).waitFor();
+          await fit();
+          await capture('review-conditions');
           assert(await page.getByRole('button',{name:'Retest reviewer'}).isDisabled());
           await page.getByText('Inspect sample decisions',{exact:true}).click();
           await page.getByText('Approved · Expected rejection',{exact:true}).waitFor();

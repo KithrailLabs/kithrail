@@ -103,11 +103,11 @@ impl Runtime {
 
     pub(super) fn fit<'a>(
         &self,
-        project: &str,
+        view: &View,
         agent: &str,
         history: &Experience,
         binding: Option<&Binding>,
-        documents: bool,
+        max_tokens: u32,
         usage: impl Iterator<Item = &'a ModelUsage>,
     ) -> Result<Fit> {
         let mut fit = Fit::learned(history);
@@ -117,7 +117,7 @@ impl Runtime {
             // An unrecognized model gets no catalog bonus. License checks
             // and the worker's own verification are independent of scores.
             if let Ok(model) = worker.model_spec() {
-                seed(&mut fit, &model, documents);
+                seed(&mut fit, &model, view.spec.repos.is_empty());
                 self.apply_trial_scores(&model.sha256, &mut fit)?;
             }
             if let Some(test) = self.measurement(&binding.endpoint)? {
@@ -134,12 +134,8 @@ impl Runtime {
                     }
                 }
             }
-            if let Some(test) = self.review_measurement(&binding.endpoint)? {
-                let (correct, total) = test.accuracy();
-                if total > 0 {
-                    fit.review
-                        .prior((2000. * correct as f64 / total as f64 - 1200.).round() as i32);
-                }
+            if let Some(test) = self.review_measurement(&binding.endpoint, max_tokens)? {
+                fit.review.prior(test.report.prior());
             }
         }
         for row in usage {
@@ -155,7 +151,7 @@ impl Runtime {
             rating.reliability(row.calls, row.failures, row.interruptions);
         }
         if binding.is_some()
-            && let Ok(Some(checks)) = self.db.local::<Checks>(&key(project, agent))
+            && let Ok(Some(checks)) = self.db.local::<Checks>(&key(&view.project, agent))
         {
             for (rating, counts) in [
                 (&mut fit.classify, checks.classify),

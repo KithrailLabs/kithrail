@@ -5,6 +5,7 @@
   import ReviewGroups from './ReviewGroups.svelte';
   import AccountUsage from './AccountUsage.svelte';
   import ReviewMeasurement from './ReviewMeasurement.svelte';
+  import BenchmarkEvidence from './BenchmarkEvidence.svelte';
   import { Laptop, CircleStop, Pause, Play, UserRoundPlus, KeyRound, Network, Cpu, Activity, HardDrive,
     Radio, ShieldCheck, RefreshCw, Gauge, ArrowRight, Fingerprint, Link2, Clock3, LockKeyhole, CircleAlert } from '@lucide/svelte';
   import {agentProviders, elapsed, idleDuration, short, label, number, size, ratio, rate} from './client';
@@ -130,6 +131,7 @@
                   <dt>Peak process memory</dt><dd>{size(report.peak_mib*mib)}</dd>
                 </dl>
                 {#if report.failed.length}<p class="amber">Missed · {report.failed.map(label).join(' · ')}</p>{/if}
+                {#if report.conditions}<BenchmarkEvidence conditions={report.conditions}/>{/if}
               {/if}
               <button class="text-btn" disabled={unavailable||!!d.model_licenses?.blocked[model.model]}
                 onclick={()=>ws.act('benchmark_model',{project:ws.project,binding:model.id},'Started local benchmark')}>

@@ -441,11 +441,11 @@ impl Runtime {
                 fit.insert(
                     id.clone(),
                     self.fit(
-                        &v.project,
+                        v,
                         id,
                         &history,
                         binding,
-                        v.spec.repos.is_empty(),
+                        settings.max_tokens,
                         model_usage.iter().filter(|u| u.agent == *id),
                     )?,
                 );
@@ -711,7 +711,7 @@ impl Runtime {
             let retry_at = retry.get(&format!("provider/{id}")).filter(|t| **t > now());
             bindings.push(json!({"retry_at":retry_at,"retry_threads":retry_threads,"id":id,"agent":agent,"registered":registered,"provider":b.endpoint.kind(),"model":b.model,"family":b.family,"context":b.context,
                 "personal_blocked":personal_blocked,"funding_hold":funding_hold,"skills":local_roles,"benchmark":self.measurement(&b.endpoint)?,
-                "review_benchmark":self.review_measurement(&b.endpoint)?,"gpu":matches!(&b.endpoint,Endpoint::Local{worker} if worker.gpu),"disabled":b.disabled,"account":b.payment.account(),"budget":budget.general,"directed_budget":budget.directed,
+                "review_benchmark":self.review_measurement(&b.endpoint,settings.max_tokens)?,"gpu":matches!(&b.endpoint,Endpoint::Local{worker} if worker.gpu),"disabled":b.disabled,"account":b.payment.account(),"budget":budget.general,"directed_budget":budget.directed,
                 "load_ms":workers.get(id).map(|(_,millis)|*millis),"available":available.get(id),"projects":b.projects}));
         }
         let mut account_usage = Map::new();

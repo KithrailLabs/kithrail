@@ -120,11 +120,11 @@ impl Runtime {
             let model = worker.model_spec()?;
             let history = experience(view, agent, None);
             let fit = self.fit(
-                &view.project,
+                view,
                 &id,
                 &history,
                 Some(b),
-                view.spec.repos.is_empty(),
+                s.max_tokens,
                 usage.iter().filter(|m| m.agent == id),
             )?;
             let scores = self

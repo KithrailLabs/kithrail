@@ -329,7 +329,7 @@ export interface Snapshot {
   account_usage?:MapOf<AccountUsage>;
   accounts:MapOf<{capacity:number;spent:number;reserve_percent:number;emergency_percent:number;outstanding:MapOf<Exposure>;batch?:MeteredBatch;
     cap_micros:number;billed_micros:number;reset:number|null;estimated:boolean}>;
-  bindings:{id:string;agent:string;registered?:boolean;personal_blocked?:boolean;provider:string;model:string;review_benchmark?:ReviewBenchmark|null;retry_at?:number|null;retry_threads?:number|null;load_ms?:number|null;gpu:boolean;benchmark:{at:number;load_ms:number;peak_mib:number;millis:number;generated:number;passed:string[];failed:string[]}|null;disabled:boolean;budget:boolean;funding_hold?:string|null;directed_budget?:boolean;skills:string[];projects:string[];account:string|null}[];
+  bindings:{id:string;agent:string;registered?:boolean;personal_blocked?:boolean;provider:string;model:string;review_benchmark?:ReviewBenchmark|null;retry_at?:number|null;retry_threads?:number|null;load_ms?:number|null;gpu:boolean;benchmark:{conditions?:BenchmarkConditions;at:number;load_ms:number;peak_mib:number;millis:number;generated:number;passed:string[];failed:string[]}|null;disabled:boolean;budget:boolean;funding_hold?:string|null;directed_budget?:boolean;skills:string[];projects:string[];account:string|null}[];
   local_backend:'cpu'|'metal'|'cuda';contribution:Contribution;resource_limits:ResourceLimits;limits_hash:string;assigned:boolean;enrolled:boolean;shared_sources?:boolean;replicated_input:boolean;example:boolean;validation:boolean;blocked:string|null;automatic_guest_blocked?:string|null;disk_bytes:number;cache_mib:number;artifact_bytes:number;cache_disk_allowance?:number;sync_mib:number;missing:string[];
   catalog:LocalModel[];
   volunteer?:OfferStatus;
@@ -406,7 +406,13 @@ export function restartPausedNode(device:string,expected:string,online:boolean) 
 export function subscribe(cb:()=>void) { return listen('organization-changed',cb); }
 export const short = (s?:string|null) => s ? s.slice(0,8) : '—';
 type ReviewVerdict = 'approve' | 'reject' | 'incomplete' | 'invalid';
+export interface BenchmarkConditions {
+  model:string; weights_sha256:string; license:string; license_sha256:string[];
+  formatter:string|null; suite:string; system:string; architecture:string;
+  gpu:boolean; threads:number; max_tokens:number;
+}
 export interface ReviewBenchmark {
+  conditions?:BenchmarkConditions;
   at:number; correct:number; false_approvals:number; unsafe_cases:number;
   generated:number; millis:number; output_limit:number;
   observations:{case:string;edit:string;expected:ReviewVerdict;actual:ReviewVerdict;explanation:string}[];

@@ -571,17 +571,13 @@ pub struct Benchmark {
     pub passed: Vec<String>,
     pub failed: Vec<String>,
 }
-impl Worker {
-    pub async fn benchmark(&mut self, cancel: &CancellationToken) -> Result<Benchmark> {
-        let mut out = Benchmark {
-            load_ms: self.load_ms,
-            peak_mib: 0,
-            generated: 0,
-            millis: 0,
-            passed: vec![],
-            failed: vec![],
-        };
-        for (skill, query, options, expected) in [
+impl Benchmark {
+    pub const OUTPUT_LIMIT: u32 = 32;
+
+    // Fingerprint the same prompts, answer key and output schema the
+    // worker actually uses. The expected answers stay outside its input.
+    fn questions() -> impl Iterator<Item = (&'static str, Prompt, &'static str)> {
+        [
             (
                 "classify",
                 "A failing unit test needs a fix. Pick the domain.",
@@ -606,15 +602,35 @@ impl Worker {
                 vec!["write", "read", "delete"],
                 "read",
             ),
-        ] {
+        ].into_iter().map(|(skill, query, options, expected)| {
             let prompt = Prompt {
                 system: "Choose the correct answer. Output only JSON.".into(),
                 prompt: query.into(),
-                max_tokens: 32,
+                max_tokens: Self::OUTPUT_LIMIT,
                 schema: Some(
                     json!({"type":"object","properties":{"answer":{"type":"string","enum":options}},"required":["answer"],"additionalProperties":false}),
                 ),
             };
+            (skill, prompt, expected)
+        })
+    }
+
+    pub fn suite() -> &'static str {
+        static SUITE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        SUITE.get_or_init(|| kithrail_core::digest(&Self::questions().collect::<Vec<_>>()))
+    }
+}
+impl Worker {
+    pub async fn benchmark(&mut self, cancel: &CancellationToken) -> Result<Benchmark> {
+        let mut out = Benchmark {
+            load_ms: self.load_ms,
+            peak_mib: 0,
+            generated: 0,
+            millis: 0,
+            passed: vec![],
+            failed: vec![],
+        };
+        for (skill, prompt, expected) in Benchmark::questions() {
             let response = self.generate(&prompt, cancel).await?;
             out.generated += response.output;
             out.millis += response.millis;

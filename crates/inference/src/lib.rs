@@ -241,7 +241,14 @@ impl Model {
 
 pub const CATALOG_KEY: &str = "73bbf571c4cc5b585ccbf9e6c406c37672591f66acdb6715fffefd7957a95963";
 pub fn catalog() -> Result<Vec<Model>> {
-    verify_catalog(include_bytes!("../catalog.json"), CATALOG_KEY)
+    // The compiled catalog and pinned signer cannot change until the
+    // process restarts. Callers receive their own copy after verification.
+    static VERIFIED: std::sync::OnceLock<Vec<Model>> = std::sync::OnceLock::new();
+    if let Some(models) = VERIFIED.get() {
+        return Ok(models.clone());
+    }
+    let models = verify_catalog(include_bytes!("../catalog.json"), CATALOG_KEY)?;
+    Ok(VERIFIED.get_or_init(|| models).clone())
 }
 pub mod ollama;
 mod worker;

@@ -378,6 +378,10 @@ Search matches the title and body using the words you enter. Use project terms a
 
 The author stores each generated plan and integration with its explanation in one local transaction. Peers can receive the signed records separately. An explanation arriving first waits for its parent. After reconnection, use **Copy digest** to compare each device’s set of decisions.
 
+### Keep a signed contribution record
+
+Use `kithraild contribution list PROJECT` to find candidates and check whether their proof files are present locally. The [receipt guide](contributions.md) covers private export, offline verification and comparing a historical result with the current project. These commands require no wallet or settlement service.
+
 ### Read performance history
 
 In **Intelligence**, first-pass acceptance counts integrated work with no recorded failed attempt, rejected candidate or reopened result on that task. A parallel submission on a peer with a different clock does not by itself count as a correction. Earlier conclusive failures still contribute to performance history after a project update. Unfinished or superseded attempts without an evaluation do not. Reviewer accuracy compares votes on integrated changes with subsequent reopenings, so it can change as defects are discovered. Treat these figures as estimates based on the outcomes the team actually observed.

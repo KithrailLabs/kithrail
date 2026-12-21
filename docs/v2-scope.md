@@ -82,7 +82,9 @@ Start with verifiable contributions. Keep ordinary collaboration available witho
 3. **Test the incentives without money.** Track contribution history by project and skill. Exercise self-review, duplicate submissions, fake identities, reciprocal approval rings, reverted work and contested attribution. Avoid rewarding raw tokens, hours online or unverified output.
 4. **Explore an opt-in crypto pilot.** Test reward settlement with assets that have no monetary value first. Keep wallet keys separate from account and device keys. Show the recipient, amount, fees and finality before authorization. Reconcile ambiguous payments before retrying. Agents cannot move funds or increase spending authority on their own.
 
-No chain, currency, token issuance, exchange rate, custody model or live payout is selected. Before any real-value pilot, settle funding, abuse controls, privacy, disputes, security review and applicable legal and distribution requirements. Earning credit never confers project authority.
+The first implementation includes [signed, wallet-free contribution receipts](contributions.md). A separate Rust workspace, **Kithrail Network**, exercises permissioned consensus, private report commitments, test bounties, challenges and recovery using zero-value test units. Linking a project is optional. App receipts carry no payment authority.
+
+No production chain, currency, token issuance, exchange rate, custody model or live payout is selected. Before any real-value pilot, settle funding, abuse controls, privacy, disputes, security review and applicable legal and distribution requirements. Earning credit never confers project authority.
 
 ## Proposed rollout and acceptance checks
 

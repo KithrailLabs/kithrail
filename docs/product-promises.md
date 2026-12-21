@@ -202,6 +202,8 @@ The first five promises address [25 problems with AI tools](research/ai-tool-fri
 
 ### Contributing across projects
 
+The [signed contribution receipt](contributions.md) is the first portable record for these checks. Kithrail Network exercises the settlement cases separately with zero-value units. A receipt can travel between the two systems without connecting the app to a ledger. Independent reviewers still need the original evidence.
+
 The next five promises address [25 problems with blockchain and reward systems](research/blockchain-friction.md). Run the overnight objective with a volunteer, a disputed review and a settlement outage. Compare it with the same run without payments.
 
 | Promise | Findings | What to measure |

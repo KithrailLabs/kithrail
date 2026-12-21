@@ -42,6 +42,7 @@ class PublicSource(unittest.TestCase):
                      "node/Codex-Login/session", "node/Introductions/pending.hold",
                      "profile.sqlite3-wal", "profile.db-journal", "secrets.json", "auth.json", "wallet.kdbx", "private.backup-4", ".kube/config",
                      "mac/Kithrail.app/Contents/Info.plist", "work.PRIVATE.toml", "linux-worker.json",
+                     "private/work.receipt", "work.RECEIPT.json",
                      ".kithrail-cache/notes", "model.gguf.part", "provider.Credentials.json"]:
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "local or generated"):
                 check_file(name, b"100644", b"sample", ())

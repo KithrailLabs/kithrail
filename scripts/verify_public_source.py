@@ -30,12 +30,12 @@ BLOCKED_SUFFIXES = {".log", ".sock", ".patch", ".db", ".key", ".pem", ".p12", ".
                     ".backup", ".dmg", ".sqlite", ".sqlite3", ".kithrail-db", ".zip", ".tar", ".gz",
                     ".tgz", ".zst", ".bin", ".onnx", ".ggml", ".qcow2", ".secrets", ".recovery",
                     ".age", ".mobileprovision", ".keystore", ".keychain-db", ".profdata", ".profraw",
-                    ".jks", ".kdbx", ".recovery-key"}
+                    ".jks", ".kdbx", ".recovery-key", ".receipt"}
 BLOCKED_NAMES = {".ds_store", "tools.lock", "pilot.json", "game-preview.json", "linux-worker.json",
                  ".claude.json",
                  ".netrc", ".npmrc", ".pypirc", ".git-credentials", "credentials", "credentials.toml",
                  "secrets.json", "secrets.toml", "auth.json"}
-BLOCKED_ENDINGS = (".preview.json", ".private.json", ".private.toml", ".local.json",
+BLOCKED_ENDINGS = (".preview.json", ".private.json", ".private.toml", ".local.json", ".receipt.json",
                    "credentials.json", ".db-journal", ".db-shm", ".db-wal")
 SENSITIVE_PATH = re.compile(rb"(?i)(?:/(?:Users|home|Volumes)/[^/\s]+/|[a-z]:\\users\\[^\\]+\\|/private[/]tmp/[^/\s]+/)")
 PERSONAL_EMAIL = re.compile(rb"(?i)\b[\w.+-]+@(?:gmail|icloud|hotmail|outlook|yahoo|protonmail)\.[a-z]+\b")

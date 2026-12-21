@@ -3,6 +3,7 @@
 mod accounts;
 mod concurrency;
 mod connect;
+mod contribution;
 mod enrollment;
 mod focus;
 mod intake;
@@ -277,6 +278,11 @@ impl OllamaAction {
 }
 #[derive(Subcommand)]
 enum Commands {
+    /// Export or verify a signed observation of project work without a wallet.
+    Contribution {
+        #[command(subcommand)]
+        action: contribution::Action,
+    },
     /// Generate a device identity and create an encrypted empty organization store.
     Init,
     /// Stay in the foreground. Dashboard clients can detach and reconnect.
@@ -665,6 +671,7 @@ async fn main() -> Result<()> {
     let dir = absolute(&args.home.unwrap_or_else(home))?;
     let key = args.key_file.as_deref();
     let request = match args.command {
+        Commands::Contribution { action } => return print_json(&action.execute(&dir)?),
         Commands::ExportWorker { output } => {
             return print_json(&kithrail_runtime::export_worker(&absolute(&output)?)?);
         }

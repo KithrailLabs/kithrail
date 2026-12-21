@@ -74,6 +74,14 @@ pub struct BaselineSource {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
 pub enum Control {
+    Contributions {
+        project: Id,
+        after: Option<Id>,
+    },
+    Contribution {
+        project: Id,
+        candidate: Id,
+    },
     Status {
         project: Option<Id>,
         focus: Option<Id>,
@@ -796,6 +804,64 @@ impl Runtime {
     pub async fn control(self: &Arc<Self>, intent: Control) -> Result<Value> {
         use Control::*;
         match intent {
+            Contributions { project, after } => {
+                let view = self.access(&project)?;
+                let issuer = self.db.identity().id();
+                let local = self
+                    .db
+                    .object_ids(&project)?
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>();
+                let mut candidates = Vec::new();
+                let mut next: Option<Id> = None;
+                let mut last = None;
+                for (id, candidate) in &view.candidates {
+                    if after.as_ref().is_some_and(|cursor| id <= cursor) {
+                        continue;
+                    }
+                    if candidates.len() == 50 {
+                        next = last;
+                        break;
+                    }
+                    let statement = view.contribution(&issuer, id)?;
+                    let proofs = candidate
+                        .findings()
+                        .map(|(f, _)| &f.proof)
+                        .chain(std::iter::once(&candidate.artifact))
+                        .collect::<std::collections::BTreeSet<_>>();
+                    let missing = proofs.iter().filter(|id| !local.contains(**id)).count();
+                    let contributions: Vec<_> =
+                        statement.parts.iter().map(|part| part.kind).collect();
+                    candidates.push(json!({
+                        "candidate": id,
+                        "task": candidate.task,
+                        "gate": statement.gate,
+                        "current": statement.current,
+                        "repository_receipts": statement.repository_receipts,
+                        "contributions": contributions,
+                        "referenced_objects": proofs.len(),
+                        "missing_locally": missing
+                    }));
+                    last = Some(id.clone());
+                }
+                return Ok(json!({
+                    "issuer": issuer,
+                    "scope": view.contribution_scope(),
+                    "candidates": candidates,
+                    "next": next
+                }));
+            }
+            Contribution { project, candidate } => {
+                let view = self.access(&project)?;
+                let identity = self.db.identity();
+                let statement = view.contribution(&identity.id(), &candidate)?;
+                let signed = identity.sign(CONTRIBUTION_DOMAIN, statement);
+                ensure!(
+                    serde_json::to_vec(&signed)?.len() <= CONTRIBUTION_LIMIT,
+                    "receipt too large"
+                );
+                return Ok(serde_json::to_value(signed)?);
+            }
             Status { project, focus } => {
                 return self.dashboard_focused(project.as_deref(), focus.as_deref());
             }

@@ -88,6 +88,8 @@ credentials.toml
 *.jks
 *.kdbx
 *.recovery-key
+*.receipt
+*.receipt.json
 secrets/
 secrets.json
 secrets.toml

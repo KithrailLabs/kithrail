@@ -82,6 +82,7 @@ def verify_documents(node, status, routes):
     require(len(tasks) == len(routes) and {t["objective"] for t in tasks} == set(routes),
             "Missing or duplicate task")
     approvals = 0
+    completed_text = {}
     for task in tasks:
         candidate = view["candidates"][task["accepted"]]
         require(candidate["id"] == task["accepted"] and candidate["task"] == task["id"]
@@ -95,6 +96,16 @@ def verify_documents(node, status, routes):
             artifact=candidate["artifact"], task=task["id"]), "Invalid check evidence")
         text = node.rpc("evidence", project=project, object=candidate["artifact"])["summary"]
         approvals += check_notice(routes[task["objective"]], text, candidate)
+        completed_text[text.strip().casefold()] = task["id"]
+    # Every route in this fixture is distinct. A later correction must not
+    # hide reviews spent approving a copy of a different task's notice.
+    for candidate in view["candidates"].values():
+        task = candidate["task"]
+        if candidate["id"] == view["tasks"][task]["accepted"] or not candidate["reviews"]:
+            continue
+        text = node.rpc("evidence", project=project, object=candidate["artifact"])["summary"]
+        origin = completed_text.get(text.strip().casefold())
+        require(origin is None or origin == task, "A copy from another objective reached review")
     return approvals
 
 

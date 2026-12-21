@@ -72,7 +72,7 @@ jobs:
       - name: Verify installed guides, licenses, peer trials and guest workspaces
         if: runner.os == 'Linux'
         working-directory: scripts
-        run: python3 -B -m unittest test_package_guides test_fleet test_self_workspaces
+        run: python3 -B -m unittest test_package_guides test_fleet test_self_workspaces test_backlog
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
@@ -120,6 +120,7 @@ jobs:
           cargo test --locked --target ${{ matrix.target }} --workspace --lib -- --test-threads=2
           tests::coverage:: independence:: trials::team:: trials::reports:: network::tests:: outcomes::tests::
           dashboard::efficiency:: tests::review_retry:: benchmark::tests:: benchmark::review::tests::
+          prompts::document::tests::
           notifications_are_scoped_and_coalesced_until_read
           a_silent_first_handshake_refreshes_the_enrolled_contact
           tests::weight_licenses::restricting_this_computer tests::volunteers::offers_never_grant_membership

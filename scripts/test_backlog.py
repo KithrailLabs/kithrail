@@ -99,3 +99,28 @@ class BacklogEvidence(unittest.TestCase):
         status["view"]["tasks"]["copy"] = task
         with self.assertRaisesRegex(RuntimeError, "Missing or duplicate"):
             verify_documents(node, status, route)
+
+    def test_correction_cannot_hide_review_of_a_different_assignment(self):
+        finished = dict(id="notice", objective="job", accepted="winner")
+        sibling = dict(id="second", objective="next", accepted="other")
+        other = deepcopy(self.candidate)
+        other.update(id="other", task="second", artifact="other-body")
+        text = "Moonrise runs from Birch to Cedar."
+        for vote in other["reviews"].values():
+            vote["evidence"] = f"Checked the other route.\n\n“{text}”"
+        copy = dict(other, id="discarded", artifact="copy")
+        status = dict(spec_hash="pin", view=dict(project="rail", tasks=dict(notice=finished, second=sibling),
+            candidates=dict(winner=self.candidate, other=other, discarded=copy)))
+        routes = dict(job=self.route, next=("Moonrise", "Birch", "Cedar"))
+        node = Mock()
+        def evidence():
+            for task, artifact, body in [("notice","body",self.text), ("second","other-body",text)]:
+                yield dict(accepted=True, check="scope", spec="pin", artifact=artifact, task=task)
+                yield dict(summary=body)
+            yield dict(summary=self.text.upper())
+        node.rpc.side_effect = evidence()
+        with self.assertRaisesRegex(RuntimeError, "different|another objective"):
+            verify_documents(node, status, routes)
+        copy["reviews"] = {}
+        node.rpc.side_effect = evidence()
+        self.assertEqual(verify_documents(node, status, routes), 4)

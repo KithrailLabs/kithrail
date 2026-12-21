@@ -118,17 +118,83 @@ fn siblings(v: &View, t: &Task) -> BTreeSet<String> {
             .map(|o| &o.work),
     )
 }
+/// Treat an explicit source restriction as a boundary for both the
+/// writer and reviewers. A search hit for a similar assignment is often
+/// the finished answer to an entirely different request.
+fn supplied_only(v: &View, t: &Task) -> bool {
+    let request = v.objectives[&t.objective].title.to_lowercase();
+    t.work.depends.is_empty()
+        && factual(&t.work.title)
+        && !verbatim(&request)
+        && !verbatim(&t.work.title.to_lowercase())
+        && ["only the supplied facts", "only the provided facts"]
+            .iter()
+            .any(|limit| request.contains(limit))
+}
+
+fn related(t: &Task, note: &Note) -> bool {
+    note.links.contains(&t.id) || note.links.contains(&t.objective)
+}
+
+/// Catch an exact reuse of a finished notice when the named facts differ.
+/// Shared boilerplate, a paraphrase, and the same request from two people
+/// are all legitimate. Avoid inferring failure from similarity alone.
+fn copied_notice(v: &View, t: &Task, body: &str) -> bool {
+    let words = |text: &str| {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+            .collect::<BTreeSet<_>>()
+    };
+    let names = |text: &str| {
+        text.split_terminator(['.', '?', '!', '\n'])
+            .flat_map(|sentence| sentence.split_whitespace().skip(1))
+            .flat_map(|word| word.split(|c: char| !c.is_alphanumeric()))
+            .filter(|w| w.starts_with(char::is_uppercase) && w.chars().count() >= 3)
+            .map(str::to_lowercase)
+            .collect::<BTreeSet<_>>()
+    };
+    let answer = words(body);
+    let request = &v.objectives[&t.objective].title;
+    if names(request).is_subset(&answer) {
+        return false;
+    }
+    let mut supplied = words(request);
+    for source in std::iter::once(&t.work.title).chain(&t.work.criteria) {
+        supplied.extend(words(source));
+    }
+    v.knowledge.values().any(|note| {
+        !related(t, note)
+            && note.text.trim().eq_ignore_ascii_case(body.trim())
+            && note
+                .links
+                .iter()
+                .filter_map(|k| v.tasks.get(k))
+                .any(|prior| {
+                    prior
+                        .accepted
+                        .as_ref()
+                        .is_some_and(|id| note.links.contains(id))
+                        && factual(&prior.work.title)
+                        && names(&prior.work.title)
+                            .difference(&supplied)
+                            .any(|name| answer.contains(name))
+                })
+    })
+}
+
 pub fn prepare_document(v: &View, t: &Task, data: &mut Value) {
-    // The decomposer's plan note names the other authors' assignments.
-    // Exclude that note while retaining relevant project decisions.
+    let restricted = supplied_only(v, t);
     if let Some(notes) = data["memory"].as_array_mut() {
         notes.retain(|item| {
-            !item["id"]
-                .as_str()
-                .and_then(|id| v.knowledge.get(id))
-                .is_some_and(|note| {
-                    note.title.starts_with("Plan for ") && note.links.contains(&t.id)
-                })
+            let Some(note) = item["id"].as_str().and_then(|id| v.knowledge.get(id)) else {
+                return !restricted;
+            };
+            // A plan may enumerate every sibling assignment.
+            if note.title.starts_with("Plan for ") && note.links.contains(&t.id) {
+                return false;
+            }
+            !restricted || related(t, note)
         });
     }
     if !siblings(v, t).is_empty() {
@@ -138,6 +204,11 @@ pub fn prepare_document(v: &View, t: &Task, data: &mut Value) {
 pub fn submitted_problem(v: &View, t: &Task, body: &str) -> Option<&'static str> {
     if let Some(reason) = document_problem(&t.work, &v.objectives[&t.objective].title, body) {
         return Some(reason);
+    }
+    if supplied_only(v, t) && copied_notice(v, t, body) {
+        return Some(
+            "This repeats an earlier notice with different named facts. Use the names and details in the current request.",
+        );
     }
     let prohibited = siblings(v, t);
     if !prohibited.is_empty()
@@ -516,6 +587,112 @@ pub fn review_document(data: &Value, max: u32) -> Result<Readings> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn supplied_facts_stay_with_their_assignment_for_writing_and_review() -> Result<()> {
+        let mut v = View::default();
+        let mut add = |id: &str, route: &str, accepted: Option<Id>| {
+            let title = format!("Write a notice for the {route}. Use only the supplied facts.");
+            let objective = format!("request-{id}");
+            v.objectives.insert(
+                objective.clone(),
+                Objective {
+                    id: objective.clone(),
+                    title: title.clone(),
+                    priority: Priority::Directed,
+                    revision: 1,
+                    created: 1,
+                    planned: true,
+                },
+            );
+            let task = Task {
+                id: id.into(),
+                objective,
+                revision: 1,
+                priority: Priority::Directed,
+                created: 1,
+                round: 1,
+                work: Work {
+                    key: id.into(),
+                    title,
+                    criteria: vec![],
+                    domain: "docs".into(),
+                    depends: vec![],
+                    risk: Risk::Routine,
+                    needs: Needs::default(),
+                },
+                accepted,
+                question: None,
+                cancelled: false,
+            };
+            v.tasks.insert(id.into(), task.clone());
+            task
+        };
+        let first = add(
+            "earlier",
+            "Moonrise express from Birch to Cedar",
+            Some("approved".into()),
+        );
+        let mut current = add("next", "Sunrise express from Alder to Birch", None);
+        let repeat = add("again", "Moonrise express from Birch to Cedar", None);
+        let old = "The Moonrise express departs from Birch for Cedar.";
+        let new = "The Sunrise express departs from Alder for Birch.";
+        let mut memory = vec![];
+        for (id, text, links) in [
+            ("old", old, vec![first.id, "approved".into()]),
+            ("plan", "Plan for both trains", vec![current.id.clone()]),
+            (
+                "here",
+                "Address passengers directly.",
+                vec![current.id.clone()],
+            ),
+            (
+                "request",
+                "Use plain text.",
+                vec![current.objective.clone()],
+            ),
+        ] {
+            let title = if id == "plan" {
+                "Plan for notices"
+            } else {
+                "Decision"
+            };
+            v.knowledge.insert(
+                id.into(),
+                Note {
+                    title: title.into(),
+                    text: text.into(),
+                    links,
+                    evidence: vec![],
+                    alternatives: vec![],
+                },
+            );
+            memory.push(json!({"id":id,"text":text}));
+        }
+        memory.push(json!({"id":"unknown","text":"No source."}));
+        let mut data = json!({"task":current.work,"objective":current.work.title,"memory":memory,"change":new});
+        prepare_document(&v, &current, &mut data);
+        for p in [
+            draft(&data, 512, true),
+            draft(&data, 512, false),
+            review_document(&data, 512)?.prompt,
+        ] {
+            assert!(p.prompt.contains("Alder") && p.prompt.contains("plain text"));
+            assert!(p.prompt.contains("Address passengers"));
+            assert!(!p.prompt.contains("Moonrise") && !p.prompt.contains("Cedar"));
+            assert!(!p.prompt.contains("both trains") && !p.prompt.contains("No source"));
+        }
+        assert!(submitted_problem(&v, &current, old).is_some());
+        assert!(submitted_problem(&v, &current, new).is_none());
+        assert!(submitted_problem(&v, &repeat, old).is_none());
+        // A combined guide still needs the approved documents.
+        current.work.depends.push("earlier".into());
+        data["memory"] = json!(memory);
+        prepare_document(&v, &current, &mut data);
+        assert!(draft(&data, 512, true).prompt.contains("Moonrise"));
+        assert!(submitted_problem(&v, &current, old).is_none());
+        Ok(())
+    }
+
     #[test]
     fn short_local_notices_preserve_the_request_without_repeating_instructions() {
         let text = "Write a short notice for a museum closure.";

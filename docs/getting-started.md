@@ -39,6 +39,8 @@ For commits made outside Kithrail, open **Projects → Compare local commits**. 
 
 For planning and writing, start with a document project. A small local model can organize simple objectives and draft documents. It cannot independently review its own work. The local team option adds distinct reviewers. You can save a currently accepted document as plain text in **Reviews**. Expect stronger models or additional peers to be necessary for challenging objectives.
 
+For separate factual notices, put the facts for each notice in its own objective and add “Use only the supplied facts.” The writer and reviewers see decisions linked to that assignment. A similar past assignment stays searchable in Memory. The scope check flags an exact copy of an earlier accepted notice that substitutes a different named subject. It cannot verify arbitrary claims. If you need a combined guide, make the approved notices prerequisites.
+
 To [work on Kithrail itself](operations.md#use-kithrail-on-its-own-source), open **Create project → Import ProjectSpec → Kithrail source**. Choose **Read-only checks**, **Propose a test** or **Improve scheduling**. Pick the checkout, review permissions and choose **Preview commits and access → Connect project**. [Scheduling changes](operations.md#test-core-and-scheduler-together) require an approved registry inside the private guest. The installed version remains unchanged until a separate upgrade.
 
 For [continuous development](continuous-work.md), start with **Develop Kithrail** or **Develop runtime**. Submit several requests in **Projects → Continuous work**. The team can also pick up selected public GitHub issues and small improvements suggested by reviewers. Each source has its own queue limit. Changes start as proposals.

@@ -182,6 +182,62 @@ async fn only_changed_inventory_pages_are_requested() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn owner_leaving_the_old_topic_prompts_a_membership_check() -> Result<()> {
+    use tokio::time::{Duration, timeout};
+    let dir = tempdir()?;
+    let owner = Store::open(dir.path().join("owner"), Identity::generate())?;
+    let member = Store::open(dir.path().join("member"), Identity::generate())?;
+    let project = owner.create(ProjectSpec::observe(
+        "Membership",
+        "Notice policy rotations",
+    ))?;
+    let invitation = owner.invite(
+        &project,
+        Grant {
+            device: member.identity().device(),
+            role: Role::Contributor,
+            trusted: false,
+            expires: 0,
+        },
+        600,
+    )?;
+    member.join(&owner.identity().id(), &invitation)?;
+    let publisher = Peer::loopback(owner.clone(), 0).await?;
+    let recipient = Peer::loopback(member.clone(), 0).await?;
+    recipient.pull(&publisher.address(&project)).await?;
+    let changed = || timeout(Duration::from_secs(4), recipient.notified_contacts());
+    // Drain the initial pairing, then observe the live topic connection.
+    assert_eq!(changed().await?.len(), 1);
+    publisher.subscribe(&project).await?;
+    recipient.subscribe(&project).await?;
+    assert_eq!(changed().await?.len(), 1);
+    owner.revoke(&project, &member.identity().id())?;
+    publisher.subscribe(&project).await?;
+    assert!(publisher.contacts(&project)?.is_empty());
+    let checks = changed().await?;
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].addr.id, publisher.addr().id);
+    // A dropped connection is only a hint. Require a signed removal.
+    assert!(
+        member
+            .charter(&project)?
+            .current()
+            .grants
+            .contains_key(&member.identity().id())
+    );
+    assert!(recipient.pull(&checks[0]).await.is_err());
+    assert!(
+        !member
+            .charter(&project)?
+            .current()
+            .grants
+            .contains_key(&member.identity().id())
+    );
+    recipient.close().await?;
+    publisher.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn notifications_query_only_the_current_sending_member() -> Result<()> {
     use std::time::Duration;
     use tokio::time::timeout;

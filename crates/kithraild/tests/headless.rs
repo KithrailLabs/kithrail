@@ -72,6 +72,46 @@ impl Node {
     fn run(&self, args: &[&str]) -> Result<Value> {
         self.invoke(args, None)
     }
+    fn wait_for_scope(&self, project: &str) -> Result<Value> {
+        // The daemon can accept a signed invitation before the first hardware
+        // sample or inventory arrives. Poll its local socket directly so a CLI
+        // error is never mistaken for a pending first sync.
+        let started = Instant::now();
+        let profile = self.dir.path().join("profile");
+        let request = json!({"op": "status", "project": project});
+        loop {
+            let status = kithrail_protocol::rpc(&profile, &request)?;
+            let metadata = status["view"]["spec"]["name"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty());
+            let hardware = status["health"]["arch"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty());
+            if metadata && hardware {
+                let scope = self.run(&["scope", project])?;
+                ensure!(
+                    scope["architecture"] == std::env::consts::ARCH,
+                    "wrong architecture in scope"
+                );
+                return Ok(scope);
+            }
+            if started.elapsed() >= Duration::from_secs(25) {
+                let link = status["links"]
+                    .as_object()
+                    .and_then(|links| links.values().find(|link| link["project"] == project));
+                anyhow::bail!(
+                    "onboarding timed out: project metadata ready={metadata}, hardware ready={hardware}, link={:?}",
+                    link.map(|l| (
+                        &l["online"],
+                        &l["pulling_since"],
+                        &l["last_pull_ms"],
+                        &l["error"]
+                    ))
+                );
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 #[test]
@@ -125,24 +165,7 @@ fn checked_join_and_explicit_headless_authorization() -> Result<()> {
     assert!(accept(&broken).is_err());
     assert_eq!(peer.run(&["status"])?["projects"], json!([]));
     assert_eq!(accept(&offer)?["project"], p);
-    let start = Instant::now();
-    let scope = loop {
-        // The control socket and project can be ready before the first
-        // hardware sample. Team selection needs that sample before it can
-        // estimate the download allowance this test exercises.
-        if let Ok(value) = peer.run(&["scope", p])
-            && value["architecture"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-        {
-            break value;
-        }
-        ensure!(
-            start.elapsed().as_secs() < 25,
-            "project or initial hardware reading did not become available"
-        );
-        thread::sleep(Duration::from_millis(200));
-    };
+    let scope = peer.wait_for_scope(p)?;
     assert_eq!(scope["spec"]["name"], "Hub");
     assert_eq!(scope["membership"]["role"], "executor");
     assert_eq!(scope["membership"]["trusted"], true);

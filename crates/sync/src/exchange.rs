@@ -154,11 +154,20 @@ impl Peer {
             "peer is not a different enrolled device"
         );
         self.server.validate_address(&a.addr)?;
-        let conn = timed(
+        let connecting = timed(
             "connect",
             self.router.endpoint().connect(a.addr.clone(), ALPN),
-        )
-        .await?;
+        );
+        // A stale ticket can accept UDP packets without ever completing a
+        // handshake. Apply the initial idle limit here too, so inventory can
+        // recheck membership and resolve a fresher contact within the same
+        // session. Auth failures still return immediately, without a retry.
+        let conn = match idle {
+            Some(limit) => timeout(limit, connecting)
+                .await
+                .map_err(|_| Retry::Stalled)??,
+            None => connecting.await?,
+        };
         let current = db.charter(p)?;
         current.current().grant(&db.identity().id(), now())?;
         ensure!(member(&current, &endpoint), "peer grant expired");

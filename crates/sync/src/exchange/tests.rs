@@ -228,6 +228,46 @@ async fn exercise(fault: Fault) -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_silent_first_handshake_refreshes_the_enrolled_contact() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Store::open(dir.path().join("owner"), Identity::generate())?;
+    let member = Store::open(dir.path().join("member"), Identity::generate())?;
+    let project = owner.create(ProjectSpec::observe("Onboarding", "Find the owner again"))?;
+    let offer = owner.invite(
+        &project,
+        Grant {
+            device: member.identity().device(),
+            role: Role::Contributor,
+            trusted: false,
+            expires: 0,
+        },
+        600,
+    )?;
+    member.join(&owner.identity().id(), &offer)?;
+    let server = Peer::loopback(owner, 0).await?;
+    let good = server.address(&project);
+    let first = Peer::loopback(member.clone(), 0).await?;
+    first.pair(&good)?;
+    first.close().await?;
+    drop(first);
+    let client = Peer::loopback(member.clone(), 0).await?;
+    // Simulate a stale queued address. The port exists but never answers a
+    // QUIC handshake. Only the saved address of the same owner can succeed.
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let stale = Address {
+        project: project.clone(),
+        addr: EndpointAddr::new(good.addr.id).with_ip_addr(silent.local_addr()?),
+    };
+    let progress = timeout(Duration::from_secs(5), client.pull_inner(&stale, 4096, GAP))
+        .await
+        .context("initial handshake blocked the refreshed ticket")??;
+    assert!(progress.reconnected && progress.changed);
+    assert_eq!(member.view(&project)?.spec.name, "Onboarding");
+    client.close().await?;
+    server.close().await
+}
+
+#[tokio::test]
 async fn occupied_peer_retries_once_without_sending_artifact_requests() -> Result<()> {
     for stage in [Fault::Busy, Fault::BusyTwice] {
         timeout(Duration::from_secs(8), exercise(stage)).await??;

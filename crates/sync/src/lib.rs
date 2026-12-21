@@ -604,6 +604,14 @@ impl Peer {
             "dev.kithrail/gossip/v1",
             keys.last().unwrap(),
         ));
+        let owner: EndpointId = ch
+            .current()
+            .grants
+            .get(&ch.current().owner)
+            .context("missing project owner")?
+            .device
+            .endpoint
+            .parse()?;
         let (tx, mut rx) = self.gossip.subscribe(topic, peer_ids).await?.split();
         let wake = self.server.wake.clone();
         let project = p.to_owned();
@@ -614,6 +622,10 @@ impl Peer {
                 match hint {
                     Hint::Lagged => wake.signal(&project),
                     Hint::NeighborUp(peer) => wake.signal_peer(&project, peer),
+                    // Key rotation retires the old topic. Ask the known
+                    // owner for the signed update, without treating a dropped
+                    // connection as a revocation or polling every member.
+                    Hint::NeighborDown(peer) if peer == owner => wake.signal_peer(&project, peer),
                     Hint::Received(m) if m.content.len() == 32 => {
                         wake.signal_peer(&project, m.delivered_from)
                     }

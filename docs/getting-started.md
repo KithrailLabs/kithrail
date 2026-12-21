@@ -111,7 +111,7 @@ To look for a stable release, open **Setup guide → Installation checks → Che
 
 **Using 0.1.1?** Update the app and guest on each validation node before using the new [scene capture setting](operations.md#capture-a-specific-scene). Version 0.1.2 applies the idle preference to automatic development and test guests even on nodes without a local model. Existing grants stay in place. Check **Control center** before resuming work.
 
-**Upgrading from 0.1.0?** Before you open the new app, use **Control center → Save backup…** in the old app. Store the recovery key separately and verify the pair. When upgrading a 0.1.0 profile, 0.1.9 saves an encrypted copy before updating the database. Leave room for a full copy. Earlier builds cannot open the updated database. See [upgrade and recovery](operations.md#upgrade-an-existing-node).
+**Upgrading to 0.1.14?** Before you open the new app, use **Control center → Save backup…** in the old app. Store the recovery key separately and verify the pair. On first opening an earlier profile, 0.1.14 saves an encrypted copy before rebuilding project state from signed history. Leave room for a full copy. Earlier builds cannot open the updated database. See [upgrade and recovery](operations.md#upgrade-an-existing-node).
 
 ## Run and maintain
 

@@ -337,10 +337,20 @@ def verify(package, scratch, check_desktop, with_draft, with_baseline, with_gues
             start()
             current=rpc("status",project=project)
             verify_history("upgrade")
-            if output([old,"--version"]).strip()=="kithraild 0.1.0" and current.get("release")!="0.1.0":
+            prior = output([old,"--version"]).strip().removeprefix("kithraild ")
+            # The pre-0.1.1 profile predates schema 4. Upgrading directly
+            # to 0.1.14 or later must still make only one rollback copy.
+            def schema(release):
+                parts = tuple(map(int, release.split(".")))
+                return 5 if parts >= (0, 1, 14) else 4 if parts >= (0, 1, 1) else 3
+            target = schema(current["release"])
+            if schema(prior) < target:
                 copy=current.get("upgrade_backup")
-                files=list(home.glob("before-v4-*.kithrail-db"))
-                if not copy or len(files)!=1 or files[0].name!=copy["name"] or copy["previous_schema"]>=4:
+                files=list(home.glob("before-v*-*.kithrail-db"))
+                if (not copy or len(files)!=1 or files[0].name!=copy["name"]
+                        or not copy["name"].startswith(f"before-v{target}-")
+                        or not 0 < copy["previous_schema"] < target
+                        or (schema(prior)==4 and copy["previous_schema"]!=4)):
                     raise RuntimeError("The migration did not create one pre-upgrade backup")
                 if copy["bytes"]!=files[0].stat().st_size or files[0].stat().st_mode&0o077:
                     raise RuntimeError("Unsafe pre-upgrade backup")
@@ -413,7 +423,7 @@ def verify(package, scratch, check_desktop, with_draft, with_baseline, with_gues
         start()
         recovered=rpc("status",project=project)
         verify_history("backup restore")
-        if recovered.get("upgrade_backup") or list(home.glob("before-v4-*.kithrail-db")):
+        if recovered.get("upgrade_backup") or list(home.glob("before-v*-*.kithrail-db")):
             raise RuntimeError("Restore must not create or advertise a migration copy")
         if (recovered["network"] or recovered["jobs"] or recovered["contribution"]["enabled"]
                 or recovered["bindings"] or recovered["vm"] or recovered["accounts"]):

@@ -26,6 +26,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+// A v4 writer would silently drop the last project and organization control
+// IDs when it next serialized a view. Keep it out of migrated profiles.
+const SCHEMA: i64 = 5;
+
 fn private_temp(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     #[cfg(windows)]
     return tempfile::Builder::new().make_in(parent, kithrail_windows::create_file);
@@ -180,13 +184,13 @@ impl Store {
         let version: i64 = db
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .context("incorrect device key or damaged database")?;
-        ensure!((0..=4).contains(&version), "newer database format");
+        ensure!((0..=SCHEMA).contains(&version), "newer database format");
         if recovering {
             ensure!(version >= 1, "uninitialized backup");
             let expected:i64=db.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('projects','events','objects','local')",[],|r|r.get(0))?;
             ensure!(expected == 4, "incomplete Kithrail backup");
         }
-        let old = if !recovering && (1..4).contains(&version) {
+        let old = if !recovering && (1..SCHEMA).contains(&version) {
             Some(backup::before_upgrade(&db, &path, &who, version)?)
         } else {
             None
@@ -201,22 +205,37 @@ impl Store {
             disk_floor: Arc::new(AtomicU64::new(0)),
             writing: Arc::new(AtomicUsize::new(0)),
         };
-        if version == 1 {
-            for project in store.projects()? {
-                store.rebuild(&project)?;
-            }
-        }
-        if version < 4 {
-            // Older readers don't know how to hide partially staged snapshots.
+        if version < SCHEMA {
+            // A v4 view contains flags but no IDs, even after a resume. Recover
+            // the accepted events from the signed log. Change the projections,
+            // schema marker and rollback reference in the same transaction.
+            let projects = store.projects()?;
             let mut db = store.db()?;
             let tx = db.transaction()?;
+            for project in projects {
+                let before = (version == 4)
+                    .then(|| read_view(&tx, &project))
+                    .transpose()?
+                    .map(|v| (v.paused, v.project_paused, v.organization_paused));
+                store.rebuild_checked(&tx, &project)?;
+                if let Some((paused, project_paused, organization_paused)) = before {
+                    let after = read_view(&tx, &project)?;
+                    ensure!(
+                        (!paused || after.paused)
+                            && (!project_paused || after.project_paused)
+                            && (!organization_paused || after.organization_paused),
+                        "cannot verify the saved pause from signed history"
+                    );
+                }
+            }
+            tx.execute("DELETE FROM local WHERE id=?1", [backup::OLD_UPGRADE_KEY])?;
             if let Some(old) = old {
                 tx.execute(
                     "INSERT OR REPLACE INTO local(id,data) VALUES(?1,?2)",
                     params![backup::UPGRADE_KEY, bytes(&old)?],
                 )?;
             }
-            tx.pragma_update(None, "user_version", 4)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }
         store.discard_staged(None)?;
@@ -718,12 +737,17 @@ impl Store {
         tx.commit()?;
         Ok(changed.len())
     }
+    fn rebuild_checked(&self, db: &Connection, project: &str) -> Result<()> {
+        let ch = read_charter(db, project)?;
+        let initial = &ch.chain.first().context("empty project charter")?.value;
+        ensure!(initial.project == project, "project identity changed");
+        ch.verify_recipient(&initial.owner, Some(&self.who.id()))?;
+        replay::rebuild(db, &ch)
+    }
     pub fn rebuild(&self, project: &str) -> Result<()> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        let ch = read_charter(&tx, project)?;
-        ch.verify_recipient(&ch.current().owner, Some(&self.who.id()))?;
-        replay::rebuild(&tx, &ch)?;
+        self.rebuild_checked(&tx, project)?;
         tx.commit()?;
         Ok(())
     }

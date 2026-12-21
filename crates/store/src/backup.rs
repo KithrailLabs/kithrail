@@ -7,7 +7,8 @@ use rusqlite::{
     backup::{Backup, StepResult},
 };
 
-pub(super) const UPGRADE_KEY: &str = "upgrade-backup/v4";
+pub(super) const OLD_UPGRADE_KEY: &str = "upgrade-backup/v4";
+pub(super) const UPGRADE_KEY: &str = "upgrade-backup/v5";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpgradeBackup {
@@ -120,7 +121,7 @@ pub(super) fn before_upgrade(
     who: &Identity,
     previous_schema: i64,
 ) -> Result<UpgradeBackup> {
-    let name = format!("before-v4-{}.kithrail-db", id());
+    let name = format!("before-v{SCHEMA}-{}.kithrail-db", id());
     let dest = parent(path).join(&name);
     let bytes=snapshot(db,who,&dest).context("could not save the encrypted pre-upgrade backup. Check profile space and permissions. The old schema is unchanged")?;
     Ok(UpgradeBackup {
@@ -139,7 +140,7 @@ impl Store {
         let name = Path::new(&info.name);
         ensure!(
             name.file_name() == Some(name.as_os_str())
-                && info.name.starts_with("before-v4-")
+                && info.name.starts_with(&format!("before-v{SCHEMA}-"))
                 && info.name.ends_with(".kithrail-db"),
             "invalid upgrade backup name"
         );
@@ -184,6 +185,93 @@ mod tests {
     }
 
     #[test]
+    fn v4_replays_the_last_pause_and_resume_without_signing_anything() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("organization.sqlite");
+        let who = Identity::generate();
+        let first = Store::open(&path, who.clone())?;
+        let project = first.create(ProjectSpec::observe("First", "Remember two controls"))?;
+        let other = first.create(ProjectSpec::observe("Second", "Remember resumes"))?;
+        first.append(&project, Action::Pause { paused: true })?;
+        first.pause_owned(true)?;
+        first.pause_owned(false)?;
+        let before = [first.view(&project)?, first.view(&other)?];
+        assert!(before[0].paused && !before[1].paused);
+        assert!(before[0].project_control.is_some() && before[1].organization_control.is_some());
+        let frontier = heads(&*first.db()?, &project)?;
+        {
+            let db = first.db()?;
+            for view in &before {
+                let mut legacy = view.clone();
+                legacy.project_control = None;
+                legacy.organization_control = None;
+                db.execute(
+                    "UPDATE projects SET view=?1 WHERE id=?2",
+                    params![bytes(&legacy)?, &view.project],
+                )?;
+            }
+            db.pragma_update(None, "user_version", 4)?;
+        }
+        drop(first);
+        let upgraded = Store::open(&path, who.clone())?;
+        let copy = upgraded.upgrade_backup()?.unwrap();
+        assert_eq!(copy.previous_schema, 4);
+        let saved = Connection::open_with_flags(
+            dir.path().join(&copy.name),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        unlock(&saved, &who)?;
+        assert_eq!(
+            saved.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+            4
+        );
+        for view in &before {
+            assert!(
+                read_view(&saved, &view.project)?
+                    .organization_control
+                    .is_none()
+            );
+            assert_eq!(digest(&upgraded.view(&view.project)?), digest(view));
+        }
+        assert_eq!(heads(&*upgraded.db()?, &project)?, frontier);
+        drop(upgraded);
+        assert_eq!(
+            Store::open(&path, who)?.upgrade_backup()?.unwrap().name,
+            copy.name
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v4_inconsistent_pause_leaves_the_old_database_unchanged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("organization.sqlite");
+        let who = Identity::generate();
+        let store = Store::open(&path, who.clone())?;
+        let project = store.create(ProjectSpec::observe("Pause", "Retain a signed hold"))?;
+        let mut damaged = store.view(&project)?;
+        damaged.paused = true;
+        damaged.project_paused = true;
+        store
+            .db()?
+            .execute("UPDATE projects SET view=?1", [bytes(&damaged)?])?;
+        store.db()?.pragma_update(None, "user_version", 4)?;
+        drop(store);
+        let error = Store::open(&path, who.clone())
+            .err()
+            .expect("migration must stop");
+        assert!(error.to_string().contains("saved pause"));
+        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        unlock(&db, &who)?;
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+            4
+        );
+        assert_eq!(digest(&read_view(&db, &project)?), digest(&damaged));
+        Ok(())
+    }
+
+    #[test]
     fn encrypted_pre_upgrade_file_opens_as_the_old_schema_exactly_once() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("organization.sqlite");
@@ -198,7 +286,7 @@ mod tests {
             fs::read_dir(dir.path())
                 .unwrap()
                 .flatten()
-                .filter(|f| f.file_name().to_string_lossy().starts_with("before-v4-"))
+                .filter(|f| f.file_name().to_string_lossy().starts_with("before-v5-"))
                 .count()
         };
         assert!(Store::open(&path, Identity::generate()).is_err());

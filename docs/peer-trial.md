@@ -16,6 +16,16 @@ python3 -B scripts/fleet_soak.py local --binary "$BIN/kithraild" --seconds 120 -
 
 On Linux the default is `BIN="$HOME/.local/opt/kithrail/bin"`. The first command rehearses the public card and sealed invitation exchange. The second creates three simultaneous writers on the loopback interface and compares their restored histories. Use the owner and peer commands for a real network trial.
 
+### Rehearse a rolling upgrade
+
+Use two trusted local binaries on macOS or Linux. Point `OLD_BIN` at the directory containing a 0.1.13 daemon and `BIN` at 0.1.14. The test creates three new identities under the system temporary directory. It never opens an installed profile.
+
+```sh
+python3 -B scripts/verify_peer_upgrade.py --previous "$OLD_BIN/kithraild" --current "$BIN/kithraild"
+```
+
+All three peers pause before the first upgrade. Each changes versions in turn while both versions exchange signed decisions. The older daemon verifies its encrypted rollback copy. The rehearsal checks both pause scopes, signed confirmations in every direction, operator policy rotation while paused and recovery after abruptly stopping all three peers. A second project remains visible only on the owner.
+
 ### Check simultaneous restarts
 
 For a short local test of stale connections, run the following command from the same directory.

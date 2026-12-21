@@ -382,7 +382,9 @@ impl Runtime {
                 .is_some_and(|a| a.replicated_input)
                 && !inputs.snapshot(v);
             let executing = self.state.lock().dispatch_settings();
+            let holds = ReviewHolds::read(&self.db, &v.project)?;
             let reviews = review::ReviewContext {
+                holds: &holds,
                 dispatch_hold,
                 compatible,
                 inputs: &inputs,

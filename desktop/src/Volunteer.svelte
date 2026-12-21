@@ -10,16 +10,16 @@
   let cores=$state(1);
   let review=$state(false);
   let preview=$state.raw<ComputePreview>();
+  let local=$derived(d.bindings.some(b=>b.provider==='local'&&!b.gpu&&!b.account&&b.registered
+    &&b.projects.includes(ws.project)&&b.skills.includes('review')&&!b.disabled));
   let current=$derived(preview?.request.minutes===minutes&&preview?.request.cores===cores
-    &&preview?.request.review===review&&preview?.request.project===ws.project
+    &&preview?.request.review===(local&&review)&&preview?.request.project===ws.project
     &&preview?.epoch===ws.view?.epoch&&preview?.spec===d.spec_hash);
-  let local=$derived(d.bindings.some(b=>b.provider==='local'&&b.registered&&b.projects.includes(ws.project)
-    &&b.skills.includes('review')&&!b.disabled));
   const mib=1048576;
   function inspect(e:SubmitEvent) {
     e.preventDefault();
     preview=undefined;
-    void ws.act<ComputePreview>('preview_compute',{request:{project:ws.project,minutes,cores,review}},'',r=>preview=r);
+    void ws.act<ComputePreview>('preview_compute',{request:{project:ws.project,minutes,cores,review:local&&review}},'',r=>preview=r);
   }
   function start() {
     if(!current||!preview)return;
@@ -53,7 +53,9 @@
     {/if}
     {#if !offer.active && ws.execute}
       <p>Lend a private guest to <strong>{ws.current?.name}</strong> for a fixed time. The guest can run required checks on the shared project. No wallet, subscription, publishing or host checkout access.</p>
-      {#if d.contribution.enabled}
+      {#if ws.view?.paused}
+        <small>Resume this project before offering compute.</small>
+      {:else if d.contribution.enabled}
         <small>Stop regular work on this computer before offering a single guest.</small>
       {:else if !d.enrolled || !d.replicated_input}
         <small>Use a trusted execution invitation and the owner’s shared snapshot. Save the environment with replicated inputs first.</small>

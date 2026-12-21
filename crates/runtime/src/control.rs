@@ -298,6 +298,12 @@ pub enum Control {
     VerifyHoldings {
         project: Id,
     },
+    RetryReview {
+        project: Id,
+        candidate: Id,
+        agent: Id,
+        expected: Id,
+    },
     ReviewGroups {
         project: Id,
         proposal: Option<ReviewGroups>,
@@ -1353,6 +1359,12 @@ impl Runtime {
                 return Ok(json!({"projects":affected}));
             }
             StopLocal => self.stop_local()?,
+            RetryReview {
+                project,
+                candidate,
+                agent,
+                expected,
+            } => self.retry_review(&project, &candidate, &agent, &expected)?,
             ReviewGroups {
                 project,
                 proposal,

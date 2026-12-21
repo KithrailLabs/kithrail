@@ -26,6 +26,7 @@ struct LocalReview {
     agent: Id,
     reason: String,
     retry_at: Option<u64>,
+    hold: Option<Id>,
 }
 
 pub(super) struct ReviewContext<'a> {
@@ -39,6 +40,7 @@ pub(super) struct ReviewContext<'a> {
     pub links: &'a Map<Link>,
     pub health: &'a Health,
     pub db: &'a Store,
+    pub holds: &'a ReviewHolds,
     pub pending: bool,
     pub dispatch_hold: Option<&'static str>,
     pub inputs: &'a workflow::Inputs,
@@ -163,6 +165,14 @@ impl ReviewContext<'_> {
         {
             return None;
         }
+        if let Some(hold) = self.holds.get(&c.id, agent) {
+            return Some(LocalReview {
+                agent: agent.into(),
+                reason: "No independent evidence after the allowed prompts. Waiting for another reviewer.".into(),
+                retry_at: None,
+                hold: Some(hold.clone()),
+            });
+        }
         let key = format!("{}/review/{}/{agent}", v.project, c.id);
         let limited = self.retry.get(&format!("provider/{}", b.id));
         let retry_at = self
@@ -221,6 +231,7 @@ impl ReviewContext<'_> {
             agent: agent.into(),
             reason: reason.into(),
             retry_at,
+            hold: None,
         })
     }
 
@@ -253,10 +264,14 @@ impl ReviewContext<'_> {
                 let Some(row) = self.local(c, id) else {
                     continue;
                 };
+                let held = row.hold.is_some();
+                local.push(row);
+                if held {
+                    continue;
+                }
                 if let Some(r) = &self.policy.public_reviews {
                     operators.insert(&r.operators[&a.node]);
                 }
-                local.push(row);
             } else {
                 if let Some(r) = &self.policy.public_reviews {
                     operators.insert(&r.operators[&a.node]);
@@ -273,8 +288,9 @@ impl ReviewContext<'_> {
         let eligible = if self.policy.public_reviews.is_some() {
             operators.len()
         } else {
-            remote + local.len()
+            remote + local.iter().filter(|r| r.hold.is_none()).count()
         };
+        local.sort_by_key(|r| r.hold.is_none());
         local.truncate(8);
         ReviewQueue {
             remaining,

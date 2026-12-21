@@ -327,6 +327,14 @@ enum Commands {
     VerifyHoldings {
         project: String,
     },
+    /// Allow another review attempt under existing grants, using the hold from review_queue.
+    RetryReview {
+        project: String,
+        candidate: String,
+        agent: String,
+        #[arg(long)]
+        expected: String,
+    },
     /// Inspect or update the owner-attested independent reviewer policy.
     ReviewGroups {
         project: String,
@@ -763,6 +771,14 @@ async fn main() -> Result<()> {
     let dir = absolute(&args.home.unwrap_or_else(home))?;
     let key = args.key_file.as_deref();
     let request = match args.command {
+        Commands::RetryReview {
+            project,
+            candidate,
+            agent,
+            expected,
+        } => {
+            json!({"op":"retry_review","project":project,"candidate":candidate,"agent":agent,"expected":expected})
+        }
         Commands::VerifyHoldings { project } => json!({"op":"verify_holdings","project":project}),
         Commands::Outcome {
             project,

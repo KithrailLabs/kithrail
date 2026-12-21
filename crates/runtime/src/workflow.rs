@@ -709,6 +709,7 @@ impl Runtime {
             let publishing = v.publishing();
             let mut pool = Map::new();
             let mut roster = Roster::default();
+            let holds = ReviewHolds::read(&self.db, p)?;
             let mut connections = vec![];
             for provider in providers.values() {
                 let b = provider.binding();
@@ -803,6 +804,7 @@ impl Runtime {
                         for (id, provider) in &pool {
                             let b = provider.binding();
                             if can_review(c, &v.agents[id])
+                                && holds.get(&c.id, id).is_none()
                                 && b.skills.contains("review")
                                 && exposure(&self.db, b, directed(task.priority)).is_ok()
                             {

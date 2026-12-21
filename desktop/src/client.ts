@@ -302,7 +302,7 @@ export interface Snapshot {
   suggested_objective?:string|null;
   validation_queue?:MapOf<{reason:string;needs_another_device:boolean;remote:number;remote_online:number}>;
   review_queue:MapOf<{remaining:number;eligible:number;remote:number;remote_online:number;need_family:boolean;split:boolean;
-    local:{agent:string;reason:string;retry_at:number|null}[]}>;
+    local:{agent:string;reason:string;retry_at:number|null;hold?:string|null}[]}>;
   metrics:MapOf<number>;waiting:MapOf<string[]>;bids:{task:string;agent:string;score:number;probability:number;exploring:boolean;continuing?:boolean;estimated_tokens:number;estimated_seconds:number;first_pass:number;review_effort:number;funding:{route:'local'|'included'|'metered';scarcity:number}}[];
   model_usage:{agent:string;model:string;provider:string;activity:string;calls:number;failures:number;interruptions:number;
     input:number;output:number;unreported:number;millis:number;peak_mib:number;updated:number}[];
@@ -363,7 +363,7 @@ export interface ReleaseCheck {
 }
 type Intent = 'model_trials' | 'set_model_trials' | 'trial_terms' | 'inspect_intake' | 'enable_intake' | 'check_intake' | 'disable_intake' | 'intake_status' | 'dismiss_intake' | 'doctor' | 'check_release' | 'relocate' | 'check_guest' | 'local_template' | 'preview_checkouts' | 'connect_checkouts' | 'game_template' | 'kithrail_template' | 'create_example' | 'create_team_example' | 'inspect_repository' | 'inspect_revisions' | 'update_revisions' | 'preview_repository' | 'import_repository' | 'status' | 'portrait' | 'create' | 'update_project' | 'objective' | 'steer' | 'plan' | 'audience' | 'announce' | 'message' | 'mention' | 'respond'
   | 'note' | 'answer' | 'reopen' | 'cancel' | 'permit' | 'pause' | 'stop_local' | 'contribute' | 'account' | 'billing_history' | 'withdraw' | 'thread' | 'decisions' | 'decision' | 'search'
-  | 'preview_compute' | 'offer_compute' | 'end_offer' | 'verify_holdings' | 'review_groups'
+  | 'preview_compute' | 'offer_compute' | 'end_offer' | 'verify_holdings' | 'review_groups' | 'retry_review'
   | 'outcome' | 'challenge_finding' | 'resolve_finding' | 'change_trial'
   | 'withdraw_publisher' | 'symbols' | 'evidence' | 'visual_assessment' | 'patch' | 'invite' | 'join' | 'revoke' | 'ticket' | 'pair' | 'profile' | 'refresh' | 'setup_environment' | 'setup_local' | 'setup_team' | 'project_focus' | 'set_project_focus' | 'model_licenses' | 'set_model_licenses' | 'inspect_ollama' | 'ollama_terms' | 'import_ollama' | 'test_ollama' | 'inspect_cargo' | 'prepare_cargo' | 'remove_cargo' | 'cancel_install' | 'detach' | 'baseline' | 'benchmark_model' | 'adoption' | 'preview_share' | 'share' | 'provider_models' | 'codex_login' | 'codex_logout' | 'cancel_login' | 'setup_provider';
 

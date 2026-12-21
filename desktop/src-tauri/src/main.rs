@@ -73,6 +73,7 @@ enum Intent {
     ChallengeFinding,
     ResolveFinding,
     ReviewGroups,
+    RetryReview,
     Contribute,
     Account,
     BillingHistory,

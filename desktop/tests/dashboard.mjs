@@ -335,6 +335,7 @@ try{
   await page.waitForFunction(()=>document.querySelectorAll('canvas').length===3&&[...document.querySelectorAll('canvas')].every(c=>c.getContext('2d').getImageData(12,12,1,1).data[3]===255));
   if(providers)await providers.check({page,dialog,button,click,save,heading,navigate,capture,fit});
   else if(discovery)await discovery.check({page,dialog,button,click,save,heading,navigate,capture,fit,field});
+  else if(process.env.KITHRAIL_TEST_CONTROL==='1')await projectControls();
   else if(process.env.KITHRAIL_TEST_GOALS==='1')await persistentGoals();
   else if(process.env.KITHRAIL_TEST_CONNECT==='1')await connectProjects();
   else if(process.env.KITHRAIL_TEST_FOCUS==='1')await projectFocus();
@@ -344,6 +345,68 @@ try{
   else if(live)await liveSample();
   else await dashboard(device);
   assert.deepEqual(errors,[]);
+  // Requires the installed private guest helper and image. No model,
+  // publisher, membership changes on a live project or external API.
+  async function projectControls(){
+    await click('Create project');
+    await dialog().getByText('Try the coding example',{exact:true}).click();
+    await save('Create example');
+    await page.getByText('Boarding rule exercise',{exact:true}).waitFor();
+    const project=(await rpc({op:'status'})).projects.find(p=>p.name==='Valley Express').id;
+    const state=()=>rpc({op:'status',project});
+    const before=await state();
+    assert(!before.contribution.enabled&&!before.bindings.length&&before.referenced_files>0);
+    await rpc({op:'setup_environment',project,approved_spec:before.spec_hash,validation:false,replicated:true});
+    await navigate('Control center');
+    await click('Verify local files');
+    await page.getByText(/Local check passed/).waitFor();
+    assert((await state()).integrity.bytes>0);
+    await click('Preview access and limits');
+    await button('Offer for 60 min').waitFor();
+    await page.getByLabel('Minutes',{exact:true}).fill('15');
+    assert.equal(await button('Offer for 60 min').count(),0);
+    await click('Preview access and limits');
+    await button('Offer for 15 min').waitFor();
+    await fit();
+    await capture('offer');
+    await click('Offer for 15 min');
+    await button('End offer now').waitFor();
+    const offered=await state();
+    assert(offered.volunteer.active&&!offered.contribution.enabled);
+    assert.deepEqual(offered.volunteer.scope.request,{project,cores:1,minutes:15,review:false});
+    await click('End offer now');
+    await button('End offer now').waitFor({state:'hidden'});
+    const closed=await state();
+    assert(!closed.volunteer.active&&!closed.contribution.enabled&&!closed.jobs.length);
+    assert.equal(closed.volunteer.summary.checks,0);
+    await click('Pause project');
+    await button('Resume project').waitFor();
+    await page.getByText('Resume this project before offering compute.').waitFor();
+    await page.getByText(/Review independence · Agent level/).click();
+    await page.getByLabel('Require independent operators').check();
+    assert(await button('Preview policy change').isDisabled());
+    await page.getByRole('combobox',{name:/Operator for/}).selectOption('1');
+    await click('Preview policy change');
+    await button('Sign policy and rotate keys').waitFor();
+    await page.getByText(/This roster cannot complete routine work yet/).waitFor();
+    const exclude=page.getByLabel(/Exclude operator 1/);
+    await exclude.check();
+    assert.equal(await button('Sign policy and rotate keys').count(),0);
+    await exclude.uncheck();
+    await fit();
+    await capture('operator-policy');
+    await click('Sign policy and rotate keys');
+    await page.getByText(/Review independence · One seat per operator/).waitFor();
+    const changed=await state();
+    assert.equal(changed.view.epoch,before.view.epoch+1);
+    assert(changed.policy.public_reviews.operators[changed.device.id]);
+    assert(!changed.policy.allow_publish&&changed.view.paused&&!changed.contribution.enabled);
+    await click('Resume project');
+    await button('Pause project').waitFor();
+    await fit();
+    console.log('Verified encrypted inputs, scoped a 15 minute guest offer, stopped it and signed a paused operator policy.');
+  }
+
   async function persistentGoals(){
     await click('Create project');
     await dialog().getByText('Try the coding example',{exact:true}).click();

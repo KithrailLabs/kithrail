@@ -1618,6 +1618,12 @@ impl Runtime {
         Ok(())
     }
     async fn review(self: &Arc<Self>, job: &Job, v: &View, c: &Candidate) -> Result<()> {
+        ensure!(
+            ReviewHolds::read(&self.db, &job.project)?
+                .get(&c.id, job.worker()?)
+                .is_none(),
+            "this reviewer already exhausted the evidence prompts"
+        );
         self.verify(v, c)?;
         let tree = self.tree(v).await?;
         let cs = self.load_change(v, c)?;
@@ -1758,7 +1764,11 @@ impl Runtime {
                         "Explain your own observation. Identify a specific changed line, behavior or omission and its effect. Do not repeat the request, criteria or author summary."
                     );
                 }
-                let vote = observation.context("review did not add independent evidence")?;
+                let Some(vote) = observation else {
+                    self.hold_review(job, &c.id)?;
+                    slot.clear(&self.db);
+                    bail!("review did not add independent evidence. Waiting for another reviewer")
+                };
                 approve &= vote.approve;
                 blocking |= vote.blocking;
                 suggestion = suggestion.or(vote.suggestion);

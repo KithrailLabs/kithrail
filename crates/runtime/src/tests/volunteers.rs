@@ -482,6 +482,11 @@ async fn return_during_streamed_review_hands_off_without_partial_vote() -> Resul
         started.elapsed()
     );
     let checkpoint = format!("review-checkpoint/{}", digest(&(&p, &interrupted)));
+    assert!(
+        ReviewHolds::read(&first.db, &p)?
+            .get(&key, &interrupted)
+            .is_none()
+    );
     let saved = first
         .db
         .local::<Value>(&checkpoint)?
@@ -515,5 +520,143 @@ async fn return_during_streamed_review_hands_off_without_partial_vote() -> Resul
     assert_eq!(receipt["reviews"], 1);
     assert!(receipt["transfer_bytes"].as_u64().unwrap() > 0);
     next.end_offer("Completed review")?;
+    Ok(())
+}
+
+struct ReviewProbe {
+    binding: Binding,
+    calls: AtomicU64,
+    grounded: bool,
+}
+
+#[async_trait]
+impl Provider for ReviewProbe {
+    fn binding(&self) -> &Binding {
+        &self.binding
+    }
+    async fn generate(&self, p: &Prompt, _: &CancellationToken, _: Stream) -> Result<Completion> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        ensure!(
+            p.prompt.contains("boarding.py"),
+            "expected a blind code review"
+        );
+        let text = if self.grounded {
+            json!({"verdict":"approve","source_line":1,"evidence":
+                "The return expression now checks for an open door and available capacity before letting a waiting passenger board a stopped train at that station."})
+        } else {
+            json!({"verdict":"approve","source_line":0,"evidence":"looks good"})
+        };
+        Ok(Completion {
+            text: text.to_string(),
+            input: 44,
+            output: 42,
+            millis: 30,
+            peak_mib: 0,
+        })
+    }
+}
+
+fn probe(rt: &Runtime, name: &str, grounded: bool) -> Arc<ReviewProbe> {
+    let provider = Arc::new(ReviewProbe {
+        binding: rt.settings().bindings[name].clone(),
+        calls: AtomicU64::new(0),
+        grounded,
+    });
+    rt.state
+        .lock()
+        .adapters
+        .insert(name.into(), provider.clone());
+    provider
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "private Linux checks, two approved local model bindings and scripted review replies"]
+async fn missing_evidence_yields_to_another_model_even_after_restart() -> Result<()> {
+    let Scenario {
+        first,
+        next,
+        project: p,
+        key,
+        _root,
+        ..
+    } = scenario().await?;
+    offer(&next, &p)?;
+    finish_job(&next).await?;
+    next.end_offer("Validated")?;
+    sync(&next, &first, &p)?;
+    let agent = review_offer(&first, &p, false)?;
+    let weak = probe(&first, "local", false);
+    finish_job(&first).await?;
+    let token = |rt: &Runtime| -> Result<Id> {
+        let queue = &rt.dashboard(Some(&p))?["review_queue"][&key];
+        assert_eq!(queue["eligible"], 0, "{queue}");
+        Ok(queue["local"][0]["hold"]
+            .as_str()
+            .context("missing local hold")?
+            .to_string())
+    };
+    assert_eq!(
+        weak.calls.load(Ordering::SeqCst),
+        2,
+        "{:?}",
+        first.state.lock().feed
+    );
+    let hold = token(&first)?;
+    let retry = |expected: &str| Control::RetryReview {
+        project: p.clone(),
+        candidate: key.clone(),
+        agent: agent.clone(),
+        expected: expected.into(),
+    };
+    assert!(first.control(retry("unrelated")).await.is_err());
+    first.control(retry(&hold)).await?;
+    finish_job(&first).await?;
+    let again = token(&first)?;
+    assert_ne!(hold, again);
+    assert!(first.control(retry(&hold)).await.is_err());
+    assert_eq!(weak.calls.load(Ordering::SeqCst), 4);
+    assert!(first.db.view(&p)?.candidates[&key].reviews.is_empty());
+    first.end_offer("Restarting")?;
+    let who = first.db.identity().clone();
+    let home = first.home.clone();
+    drop(first);
+    let rt = Runtime::new(Store::open(home.join("data"), who)?, home, None)?;
+    assert_eq!(token(&rt)?, again);
+    let mut settings = rt.settings();
+    let mut b = settings.bindings["local"].clone();
+    b.id = "second".into();
+    b.model = "qwen3-1.7b-q8".into();
+    if let Endpoint::Local { worker } = &mut b.endpoint {
+        worker.model = b.model.clone();
+        worker.weights = std::env::var("KITHRAIL_PLANNER")?.into();
+    }
+    let second = persistence::profile(&rt.db, &p, &b)?;
+    settings.bindings.insert(b.id.clone(), b);
+    rt.configure(settings)?;
+    rt.pressure(reading(900));
+    let req = ComputeRequest {
+        review: true,
+        ..request(&p)
+    };
+    let preview = rt.preview_compute(req.clone())?;
+    rt.offer_compute(req, preview["approval"].as_str().unwrap())?;
+    let held = probe(&rt, "local", false);
+    let good = probe(&rt, "second", true);
+    finish_job(&rt).await?;
+    let v = rt.db.view(&p)?;
+    let candidate = &v.candidates[&key];
+    assert_eq!(held.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        good.calls.load(Ordering::SeqCst),
+        1,
+        "{:?}",
+        rt.state.lock().feed
+    );
+    assert!(candidate.reviews[&second].approve);
+    assert!(!candidate.reviews.contains_key(&agent));
+    rt.verify(&v, candidate)?;
+    sync(&rt, &next, &p)?;
+    assert!(ReviewHolds::read(&next.db, &p)?.get(&key, &agent).is_none());
+    rt.end_offer("Finished")?;
     Ok(())
 }

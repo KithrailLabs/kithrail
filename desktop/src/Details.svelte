@@ -27,6 +27,7 @@
     return revision.filter(t=>t.id!==id&&!t.cancelled&&found.has(t.id));
   });
   let reviewQueue=$derived(d.review_queue?.[id]);
+  let retryHold=$state('');
   const initial=untrack(()=>ws.view?.tasks[id]);
   const round=initial?.round;
   let changed=$derived(task?.round!==round || task?.question!==initial?.question || task?.accepted!==initial?.accepted || task?.cancelled!==initial?.cancelled);
@@ -336,6 +337,17 @@
             <div class="line info"><span>{ws.name(reviewer.agent)}</span>
               <small>{reviewer.reason}{reviewer.retry_at&&reviewer.retry_at>d.time?' · retry in '+(reviewer.retry_at-d.time)+'s':''}</small>
             </div>
+            {#if reviewer.hold}
+              {#if retryHold===reviewer.hold}
+                <p>This model may use more of its authorized allowance. All checks and spending limits still apply.</p>
+                <div class="row">
+                  <button disabled={ws.working} onclick={()=>retryHold=''}>Keep waiting</button>
+                  <button disabled={ws.working} onclick={()=>ws.act('retry_review',{project,candidate:id,agent:reviewer.agent,expected:reviewer.hold},'Allowed another attempt')}>Allow another attempt</button>
+                </div>
+              {:else}
+                <button class="text-btn" disabled={ws.working} onclick={()=>retryHold=reviewer.hold!}>Retry with {ws.name(reviewer.agent)}</button>
+              {/if}
+            {/if}
           {/each}
           {#if reviewQueue.remote}
             <small>{reviewQueue.remote} registered on other devices · {reviewQueue.remote_online} on recently connected devices. Availability is decided on each device.</small>

@@ -187,7 +187,7 @@
             {#if queue.need_family}<small class="amber">Reviewer from another model family needed</small>
             {:else if queue.eligible<queue.remaining}<small class="amber">{queue.remaining-queue.eligible} more independent {queue.remaining-queue.eligible===1?'reviewer':'reviewers'} needed</small>
             {:else if queue.split}<small class="amber">Split vote · awaiting a third assessment</small>
-            {:else if queue.local[0]}<small>{queue.local[0].reason}</small>
+            {:else if queue.local.length}<small>{(queue.local.find(r=>!r.hold)??queue.local[0]).reason}</small>
             {:else if !queue.remote_online}<small>Waiting for reviewer devices to reconnect</small>{/if}
           {/if}
           <div class="line"><small>{c.authors.map(id=>ws.name(id)).join(', ')} · {elapsed(c.created,d.time)}</small><ChevronRight size={16}/></div>

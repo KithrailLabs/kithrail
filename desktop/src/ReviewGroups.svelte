@@ -46,7 +46,12 @@
     {#if !ws.view?.paused || ws.data?.policy?.allow_publish}
       <p>Pause the project and disable publisher authority before changing this policy.</p>
     {:else if preview&&key===approved}
-      {#if preview.eligible_operators!==null}<p>{preview.eligible_operators} trusted operator groups before author exclusions. A routine public change needs an author, a separate validator and two independent reviewers.</p>{/if}
+      {#if preview.eligible_operators!==null}
+        <p>{preview.eligible_operators} trusted {preview.eligible_operators===1?'operator group':'operator groups'} before author exclusions. A routine public change needs an author, a separate validator and two independent reviewers.</p>
+        {#if preview.eligible_operators<4}
+          <p class="amber">This roster cannot complete routine work yet. Verify more independent operators before resuming.</p>
+        {/if}
+      {/if}
       <p class="amber">{preview.effect}</p>
       {#if preview.ready}
         <button disabled={ws.working} onclick={()=>ws.act('review_groups',{project:ws.project,proposal,confirm:preview?.approval},'Review policy signed')}>Sign policy and rotate keys</button>

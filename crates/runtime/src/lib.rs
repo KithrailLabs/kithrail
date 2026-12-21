@@ -62,10 +62,12 @@ mod routing;
 mod snapshot;
 mod volunteer;
 pub use volunteer::ComputeRequest;
+mod review_holds;
 mod source;
 mod workflow;
 pub use control::*;
 pub use dashboard::*;
+use review_holds::ReviewHolds;
 use workflow::{Job, Operation};
 
 #[derive(Serialize, Clone, Debug, Default)]

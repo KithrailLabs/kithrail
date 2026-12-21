@@ -317,6 +317,7 @@ export interface Snapshot {
     local:{agent:string;reason:string;retry_at:number|null;hold?:string|null}[]}>;
   metrics:MapOf<number>;waiting:MapOf<string[]>;bids:{task:string;agent:string;score:number;probability:number;exploring:boolean;continuing?:boolean;estimated_tokens:number;estimated_seconds:number;first_pass:number;review_effort:number;funding:{route:'local'|'included'|'metered';scarcity:number}}[];
   model_usage:{agent:string;model:string;provider:string;activity:string;calls:number;failures:number;interruptions:number;
+    outcomes?:{kind:'implementation'|'review';successful:number;assessed:number;per_100_calls:number|null;tokens_per_success:number|null};
     input:number;output:number;unreported:number;millis:number;peak_mib:number;updated:number}[];
   peer_work?:{node:string;agent:string|null;label:string;objective:string|null;task:string|null}[];
   jobs:{key:string;project:string;task:string|null;agent:string|null;started:number;label:string;provider?:string|null;

@@ -140,6 +140,66 @@ fn earlier_peer_clocks_are_not_a_failed_first_attempt() {
 }
 
 #[test]
+fn confirmed_guest_failures_earn_credit_without_training_model_priors() {
+    let (mut v, a) = recorded();
+    let mut reviewer = a.clone();
+    reviewer.node = "d".repeat(64);
+    let id = reviewer.id();
+    v.agents.insert(id.clone(), reviewer.clone());
+    let c = v.candidates.get_mut("c").unwrap();
+    c.checks[0].passed = true;
+    c.reviews.insert(
+        id.clone(),
+        Vote {
+            reviewer: id.clone(),
+            reruns: vec![Finding {
+                check: "order".into(),
+                passed: false,
+                proof: "original".into(),
+                failure: Some("tie".into()),
+            }],
+            ..vote(true)
+        },
+    );
+    let before = experience(&v, &reviewer, None);
+    assert_eq!(before.personal.confirmed_rejections, 0);
+    v.reproductions.insert(
+        "c".into(),
+        Reproduction {
+            event: "report".into(),
+            device: "witness".into(),
+            findings: vec![RecordedFinding {
+                id: "tie-order".into(),
+                check: "order".into(),
+                finder: id.clone(),
+                finder_device: reviewer.node.clone(),
+                failure: "tie".into(),
+                observation: Observation {
+                    original: "original".into(),
+                    proof: "independent".into(),
+                    result: ObservationResult::Failed("tie".into()),
+                },
+                duplicate_of: None,
+                challenge: None,
+            }],
+        },
+    );
+    let after = experience(&v, &reviewer, None);
+    assert_eq!(after.personal.confirmed_rejections, 1);
+    assert_eq!((after.personal.accurate, after.personal.reviews), (0, 0));
+    let another = experience(&v, &a, None);
+    assert_eq!((another.version.accurate, another.version.reviews), (0, 0));
+    assert_eq!(v.review_accuracy(&v.candidates["c"], &id), Some(true));
+    v.reproductions.get_mut("c").unwrap().findings[0].duplicate_of = Some("previous".into());
+    assert_eq!(
+        experience(&v, &reviewer, None)
+            .personal
+            .confirmed_rejections,
+        0
+    );
+}
+
+#[test]
 fn delayed_regression_recomputes_review_records_and_prediction() {
     let (mut v, a) = recorded();
     let mut reviewer = a.clone();

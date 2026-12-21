@@ -2,10 +2,41 @@ import unittest
 from copy import deepcopy
 from unittest.mock import Mock
 
-from verify_backlog import check_notice, verify_documents
+from verify_backlog import check_notice, describe_hold, verify_call_records, verify_documents
 
 
 class BacklogEvidence(unittest.TestCase):
+    def test_diagnostics_stay_with_the_objective_and_escape_model_text(self):
+        view = dict(attempts={"a":dict(task="n", failure=None, suspended=True)},
+                    agents={"agent":dict(model="reviewer")},
+                    candidates={"one":dict(task="n", checks=[], reviews={"agent":dict(
+                        blocking=True, approve=False, evidence="error\n" + "Z" * 400 + "trailing")}),
+                                "two":dict(task="elsewhere", checks=[], reviews={})})
+        report = describe_hold(view, dict(id="n", work=dict(title="Notice"), question="check"))
+        self.assertIn('"interruptions": 1', report)
+        self.assertIn("reviewer", report)
+        self.assertNotIn("\n", report)
+        self.assertNotIn("trailing", report)
+        self.assertNotIn("elsewhere", report)
+
+    def test_outcomes_are_bound_to_role_totals_and_complete_telemetry(self):
+        author = dict(activity="Implementing", calls=4, unreported=1, input=12, output=8,
+                      outcomes=dict(kind="implementation", successful=1, assessed=1,
+                                    per_100_calls=25, tokens_per_success=None))
+        reader = dict(activity="Reviewing", calls=5, unreported=0, input=12, output=8,
+                      outcomes=dict(kind="review", successful=2, assessed=2,
+                                    per_100_calls=40, tokens_per_success=10))
+        status = dict(model_usage=[author, reader, dict(activity="Planning")])
+        verify_call_records(status, 1, 2)
+        for key, changed in [("per_100_calls", 100), ("successful", 2),
+                             ("tokens_per_success", 20), ("kind", "review")]:
+            bad = deepcopy(status)
+            bad["model_usage"][0]["outcomes"][key] = changed
+            with self.subTest(change=key), self.assertRaises(RuntimeError):
+                verify_call_records(bad, 1, 2)
+        with self.assertRaises(RuntimeError):
+            verify_call_records(status, 2, 1)
+
     route = ("Sunrise", "Alder", "Birch")
     text = "The Sunrise express train leaves Alder station for Birch station."
 

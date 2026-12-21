@@ -6,6 +6,7 @@ login, model download, clock override or extra execution grant is needed.
 """
 import argparse
 import json
+import math
 import re
 import tempfile
 import time
@@ -97,6 +98,53 @@ def verify_documents(node, status, routes):
     return approvals
 
 
+def verify_call_records(status, completed, approvals):
+    """Compare the device's measurements to the independently counted results."""
+    counts = {"implementation": 0, "review": 0}
+    for row in status["model_usage"]:
+        kind = {"Implementing": "implementation", "Reviewing": "review"}.get(row["activity"])
+        outcome = row.get("outcomes")
+        if not kind:
+            require(outcome is None, "Setup or planning received outcome credit")
+            continue
+        require(outcome and outcome["kind"] == kind, "No outcome record for this activity")
+        success, assessed = outcome["successful"], outcome["assessed"]
+        require(0 <= success <= assessed <= row["calls"], "Work exceeds recorded calls")
+        counts[kind] += success
+        rate = outcome["per_100_calls"]
+        require((rate is None and not assessed) or
+                (assessed and rate is not None and math.isclose(rate, 100 * success / row["calls"])),
+                "Incorrect rate per 100 calls")
+        tokens = outcome["tokens_per_success"]
+        if success and not row["unreported"]:
+            require(tokens is not None and math.isclose(tokens, (row["input"] + row["output"]) / success),
+                    "Incorrect token cost")
+        else:
+            require(tokens is None, "Estimated missing token usage")
+    require(counts == dict(implementation=completed, review=approvals),
+            "Call measurements disagree with the evidence")
+
+
+def describe_hold(view, task):
+    # This fixture creates its own synthetic notices. Preserve the reason
+    # before its temporary profile is removed. Never print an unrelated task.
+    attempts = [a for a in view["attempts"].values() if a["task"] == task["id"]]
+    proposals = []
+    for candidate in view["candidates"].values():
+        if candidate["task"] != task["id"]:
+            continue
+        proposals.append({
+            "checks_failed": [c["check"] for c in candidate["checks"] if not c["passed"]],
+            "reviews": [dict(model=view["agents"][key]["model"], blocking=v["blocking"],
+                             approved=v["approve"], evidence=v["evidence"][:384])
+                        for key, v in candidate["reviews"].items()],
+        })
+    return json.dumps(dict(question=task["question"], title=task["work"]["title"],
+                           failures=sum(bool(a["failure"]) for a in attempts),
+                           interruptions=sum(a["suspended"] for a in attempts),
+                           proposals=proposals))
+
+
 def run(node, args):
     started = time.monotonic()
     limits = node.rpc("status")["contribution"]
@@ -127,7 +175,7 @@ def run(node, args):
                     print("Recovery", item["message"][:240], flush=True)
             for task in view["tasks"].values():
                 if task["question"]:
-                    raise RuntimeError(f'{task["work"]["title"]} — {task["question"]}')
+                    raise RuntimeError(describe_hold(view, task))
         require(paused["view"]["paused"] and not paused["view"]["tasks"]
                 and len(paused["view"]["objectives"]) == 2 and not paused["model_usage"],
                 "A paused project ran")
@@ -151,6 +199,7 @@ def run(node, args):
     else:
         raise RuntimeError(f"Timed out before all eligible objectives completed. Last state {last}")
     before = verify_documents(node, work, routes)
+    verify_call_records(work, done, before)
     node.stop(crash=True)
     node.start()
     for p, previous in zip(projects, snapshots, strict=True):
@@ -159,6 +208,7 @@ def run(node, args):
                 "Restart changed a project or lost a result")
         if p == active:
             require(verify_documents(node, restored, routes) == before, "Review receipts changed")
+            verify_call_records(restored, done, before)
     node.rpc("stop_local")
     print(json.dumps(dict(result="passed", elapsed=round(time.monotonic() - started, 2),
                           completed=done, awaiting_review=1, paused=2, approvals=before,

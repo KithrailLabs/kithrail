@@ -201,6 +201,10 @@ impl Job {
     }
 }
 impl Operation {
+    // Stable activity keys in device-local model_usage records.
+    pub(crate) const IMPLEMENTING: &'static str = "Implementing";
+    pub(crate) const REVIEWING: &'static str = "Reviewing";
+
     pub(crate) fn label(&self) -> &'static str {
         match self {
             Operation::Baseline => "Testing pinned inputs",
@@ -208,10 +212,10 @@ impl Operation {
             Operation::Benchmark { review: true } => "Testing review accuracy",
             Operation::Connect => "Connecting",
             Operation::Plan { .. } => "Planning",
-            Operation::Implement { .. } => "Implementing",
+            Operation::Implement { .. } => Self::IMPLEMENTING,
             Operation::Validate { .. } => "Validating",
             Operation::Reproduce { .. } => "Reproducing a failure",
-            Operation::Review { .. } => "Reviewing",
+            Operation::Review { .. } => Self::REVIEWING,
             Operation::Publish { .. } => "Integrating",
             Operation::Assist { .. } => "Assisting",
             Operation::Discover { .. } => "Inspecting project",

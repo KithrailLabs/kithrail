@@ -3,6 +3,7 @@
 //! or unredacted third-party errors.
 use super::*;
 mod coverage;
+mod efficiency;
 mod review;
 use crate::workflow::{capacity, identity};
 use kithrail_inference::Contribution;
@@ -31,6 +32,8 @@ pub struct Outcomes {
     pub duration_ms: u64,
     pub review_count: u64,
     pub accurate_reviews: u64,
+    #[serde(default)]
+    pub confirmed_rejections: u64,
     pub recovered: u64,
     pub disk_mib: u64,
 }
@@ -55,6 +58,7 @@ impl Outcomes {
             out.regressions += s.reopened;
             out.review_count += s.reviews;
             out.accurate_reviews += s.accurate;
+            out.confirmed_rejections += s.confirmed_rejections;
         }
         for t in v.tasks.values() {
             let mut results = 0u64;
@@ -876,6 +880,7 @@ impl Runtime {
             view.evaluation_panels.clear();
             view.reproductions.clear();
         }
+        let model_usage = efficiency::report(&node, &model_usage, &stats);
         let mut dashboard = json!({
             "compact":compact,"focus":focus,"project_focus":project_focus,"passed_checks":passed,
             "publication":publication,"validation_queue":validation_queue,"review_queue":review_queue,"pending_evidence":pending_evidence,"version":1,"release":env!("CARGO_PKG_VERSION"),"revision":self.revision(),"time":now(),"device":self.db.identity().device(),"network":self.peer.is_some(),

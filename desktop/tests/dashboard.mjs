@@ -221,6 +221,16 @@ try{
       reply.artifact_bytes=0;
       if(hostProbe){
         const full=transferProbe==='disk';
+        if(full){
+          const sample={agent:'sample',model:'Offline reviewer',provider:'local',calls:8,
+            input:600,output:200,millis:800,peak_mib:500,failures:1,interruptions:2,unreported:0,updated:reply.time};
+          reply.model_usage=[
+            {...sample,activity:'Implementing',outcomes:{kind:'implementation',successful:2,assessed:4,
+              per_100_calls:25,tokens_per_success:400}},
+            {...sample,activity:'Reviewing',unreported:1,outcomes:{kind:'review',successful:1,assessed:3,
+              per_100_calls:12.5,tokens_per_success:null}}
+          ];
+        }
         if(full)reply.bindings.push({id:'bench-probe',model:'Offline reviewer',agent:'sample',provider:'local',
           skills:['review'],projects:[reply.view.project],disabled:true,benchmark:null,gpu:false,budget:true,account:null,
           review_benchmark:{at:reply.time-15,correct:1,false_approvals:1,unsafe_cases:1,output_limit:384,
@@ -1367,6 +1377,15 @@ try{
         await capture('disk-pressure');
         if(hostProbe){
           await navigate('Intelligence');
+          await page.getByText('25 acceptances per 100 calls',{exact:true}).click();
+          await page.getByText('12.5 correct reviews per 100 calls',{exact:true}).click();
+          await page.getByText('Accepted / assessed attempts',{exact:true}).waitFor();
+          await page.getByText('Correct / assessed reviews',{exact:true}).waitFor();
+          await page.getByText('Some calls lack token counts.',{exact:false}).waitFor();
+          assert.equal(await page.getByText('Tokens per correct review',{exact:true}).count(),0);
+          assert.equal(await page.locator('.call dd').getByText('400',{exact:true}).count(),1);
+          await fit();
+          await capture('work-per-call');
           await page.getByText('Approved 1 of 1 flawed changes',{exact:true}).waitFor();
           assert(await page.getByRole('button',{name:'Retest reviewer'}).isDisabled());
           await page.getByText('Inspect sample decisions',{exact:true}).click();

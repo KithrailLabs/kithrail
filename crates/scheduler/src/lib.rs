@@ -26,6 +26,10 @@ pub struct Stats {
     pub tools: u64,
     pub reviews: u64,
     pub accurate: u64,
+    /// Independently confirmed rejections made by protected guest checks.
+    /// These earn credit even though the model never received a prompt.
+    #[serde(default)]
+    pub confirmed_rejections: u64,
     pub difficulty: u64,
 }
 impl Stats {
@@ -124,7 +128,7 @@ pub fn experience(view: &View, agent: &Agent, domain: Option<&str>) -> Experienc
         }
     }
     for c in view.candidates.values().filter(|c| relevant(&c.task)) {
-        for key in c.reviews.keys() {
+        for (key, vote) in &c.reviews {
             let Some(accurate) = view.review_accuracy(c, key) else {
                 continue;
             };
@@ -132,6 +136,13 @@ pub fn experience(view: &View, agent: &Agent, domain: Option<&str>) -> Experienc
                 continue;
             };
             if let Some(stats) = exp.group(agent, &id, key, other) {
+                // The runtime terminates a review before prompting on a
+                // failed mandatory rerun. Preserve the signed agent credit
+                // without training the model's success estimate on that run.
+                if vote.reruns.iter().any(|r| !r.passed) {
+                    stats.confirmed_rejections += u64::from(accurate);
+                    continue;
+                }
                 stats.reviews += 1;
                 if accurate {
                     stats.accurate += 1;

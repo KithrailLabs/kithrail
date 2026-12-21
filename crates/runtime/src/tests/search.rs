@@ -404,6 +404,30 @@ async fn exercise(exchange: Option<&Path>) -> Result<()> {
     assert!(record.credited());
     assert_eq!(record.finder, agents[1]);
     assert_eq!(run.device, witness.db.identity().id());
+    // The first review stopped at the failing guest check. The model was
+    // never prompted. Keep recognition for the agent separate from the
+    // model's measured decisions and from device-local usage.
+    let finder_credit = || -> Result<u64> {
+        let dashboard = owner.dashboard(Some(&p))?;
+        let personal = &dashboard["experience"][&agents[1]]["personal"];
+        assert_eq!(personal["reviews"], 0);
+        assert_eq!(personal["accurate"], 0);
+        assert_eq!(
+            personal["confirmed_rejections"],
+            dashboard["metrics"]["confirmed_rejections"]
+        );
+        assert!(
+            dashboard["model_usage"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|call| call["agent"] != agents[1])
+        );
+        personal["confirmed_rejections"]
+            .as_u64()
+            .context("missing reviewer credit")
+    };
+    assert_eq!(finder_credit()?, 1);
     let domain = &v.tasks[&task].work.domain;
     assert!(v.review_weight(&agents[1], domain) > 1000);
     owner.verify_witness(&v, &v.candidates[&bad])?;
@@ -556,6 +580,7 @@ async fn exercise(exchange: Option<&Path>) -> Result<()> {
     let disputed = owner.db.view(&p)?;
     assert!(attested(&owner).is_err());
     assert!(!disputed.reproductions[&bad].findings[0].credited());
+    assert_eq!(finder_credit()?, 0);
     assert_eq!(disputed.review_weight(&agents[1], domain), 1000);
     assert!(owner.db.decisions(&disputed, "station0", 800)?.is_empty());
     assert!(
@@ -583,6 +608,7 @@ async fn exercise(exchange: Option<&Path>) -> Result<()> {
     assert!(owner.control(resolve(case)).await.is_err());
     let resolved = owner.db.view(&p)?;
     assert!(resolved.reproductions[&bad].findings[0].credited());
+    assert_eq!(finder_credit()?, 1);
     assert_eq!(
         resolved.candidates[&bad].gate(resolved.epoch, &resolved.spec),
         Gate::Rejected

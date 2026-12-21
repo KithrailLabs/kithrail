@@ -25,6 +25,16 @@ The recommendation starts with the signed catalog and verified imports on this d
 
 A fresh model can start with a small preference for a type of work. Successful assignments, validated outputs and regression history gradually matter more. A specialty never locks an agent into a job. Project access, provider terms, available resources, independent review and guest compatibility still decide eligibility. Existing restricted grants stay scoped until you explicitly update them. Proposing improvements while idle is a separate choice from looking for new models.
 
+## Compare outcomes with usage
+
+Open **Intelligence → Model usage on this node** for the selected project. Each entry shows one agent and activity on this device. Compare similar work. A long implementation can need many calls even when the first attempt succeeds.
+
+- **Implementing** counts accepted results. Reopening a change removes its acceptance.
+- **Reviewing** counts model judgments supported by a subsequent outcome. An unconfirmed objection has no grade. A regression can change an earlier grade.
+- **Confirmed test rejections** count failed checks verified independently. These retain agent credit even when a check stopped the review before the model saw a prompt. A dispute suspends the credit until resolution. These rejections stay separate from the model’s accuracy and future performance estimates.
+
+Two accepted results across eight recorded implementation calls give 25 acceptances per 100 calls. Failed and interrupted calls stay in the denominator. The dashboard omits the rate when nothing has been assessed or the number of assessed outcomes exceeds the recorded calls. It omits tokens per success when any call lacks a token count. These project totals can span different allowance windows. Account aliases, resets, charge reservations and spending authority stay in the local billing ledger.
+
 ## Background discovery
 
 Once one local model is connected, open **Resources → Local model discovery**. The switch is off until you save preferences for this project on this computer. Saving discovery settings alone leaves paused contributions paused. No subscription, billing account or additional monetary allowance is needed.

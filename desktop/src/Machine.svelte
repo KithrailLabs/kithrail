@@ -28,7 +28,7 @@
 </script>
 {#if ws.page==='Intelligence'}
   <div class="metrics">
-    {#each [['First-pass acceptance',rate(m.first_pass,m.accepted)],['Escaped defects',number(m.regressions)],['Reviewer accuracy',rate(m.accurate_reviews,m.review_count)],['Tokens per acceptance',m.accepted?number(Math.round(m.tokens/m.accepted)):'—']] as [title,value]}
+    {#each [['First-pass acceptance',rate(m.first_pass,m.accepted)],['Escaped defects',number(m.regressions)],['Reviewer accuracy',rate(m.accurate_reviews,m.review_count)],['Author tokens per acceptance',m.accepted?number(Math.round(m.tokens/m.accepted)):'—']] as [title,value]}
       <div class="stat panel"><b>{title}</b><strong>{value}</strong></div>
     {/each}
   </div>
@@ -39,7 +39,9 @@
         {#each ws.agents as [id,a]}
           {@const stats=d.experience[id]?.personal}
           <button class="list-item bare" onclick={()=>ws.open('agent',id)}>
-            <div class="grow"><strong>{ws.name(id)}</strong><small>{a.family} · {a.model}</small></div>
+            <div class="grow"><strong>{ws.name(id)}</strong><small>{a.family} · {a.model}</small>
+              {#if stats?.confirmed_rejections}<small>Confirmed by independent rerun · {number(stats.confirmed_rejections)}</small>{/if}
+            </div>
             <span>{stats.accepted} / {stats.attempts} accepted</span><Badge value="score" text={rate(stats.accepted,stats.attempts)} dot={false}/>
           </button>
         {:else}<p>Recorded attempts, reviews and later defects inform future assignments.</p>{/each}
@@ -71,11 +73,34 @@
       <section class="panel">
         <div class="panel-title"><h2>Model usage on this node</h2><Cpu size={17} class="muted"/></div>
         <p>{number(tokens)} reported tokens across {number(calls.reduce((s,c)=>s+c.calls,0))} calls for this project.</p>
-        {#if unknown}<small>{unknown} calls have no token count. Billing is tracked separately.</small>{/if}
+        {#if unknown}<small>{number(unknown)} {unknown===1?'call has':'calls have'} no token count. Billing is tracked separately.</small>{/if}
+        {#if calls.some(c=>c.outcomes)}
+          <small>Rates include failed and interrupted calls in each activity. They compare this project’s history on this device. Subscription limits apply separately.</small>
+        {/if}
         {#each calls as call}
+          {@const outcome=call.outcomes}
+          {@const writing=outcome?.kind==='implementation'}
           <details class="call">
-            <summary><strong>{call.activity} · {ws.name(call.agent)}</strong><small>{call.calls} calls · {number(call.input+call.output)} tokens</small></summary>
+            <summary><strong>{call.activity} · {ws.name(call.agent)}</strong><small>{number(call.calls)} {call.calls===1?'call':'calls'} · {number(call.input+call.output)} tokens</small>
+              {#if outcome && outcome.per_100_calls!==null}
+                <small class="mint">{outcome.per_100_calls.toLocaleString(undefined,{maximumFractionDigits:1})} {writing?'acceptances':'correct reviews'} per 100 calls</small>
+              {/if}
+            </summary>
             <p>{call.provider} · {call.model}</p>
+            {#if outcome}
+              <dl>
+                <dt>{writing?'Accepted / assessed attempts':'Correct / assessed reviews'}</dt>
+                <dd>{number(outcome.successful)} / {number(outcome.assessed)}</dd>
+                {#if outcome.tokens_per_success!==null}
+                  <dt>{writing?'Tokens per acceptance':'Tokens per correct review'}</dt>
+                  <dd>{number(Math.round(outcome.tokens_per_success))}</dd>
+                {/if}
+              </dl>
+              {#if !outcome.assessed}<small>Waiting for an assessed result.</small>
+              {:else if outcome.per_100_calls===null}<small>The local call history is incomplete. Rates are unavailable.</small>
+              {:else if call.unreported}<small>Some calls lack token counts. Tokens per result are unavailable.</small>{/if}
+              <small>{writing?'Reopening a change removes its acceptance.':'Only assessed model judgments count here. Failed checks that stopped a review before inference earn separate credit.'}</small>
+            {/if}
             <dl><dt>Input / output</dt><dd>{number(call.input)} / {number(call.output)}</dd>
               <dt>Failed / interrupted</dt><dd>{number(call.failures)} / {number(call.interruptions)}</dd>
               <dt>Time in calls</dt><dd>{(call.millis/1000).toFixed(1)}s</dd>
@@ -143,8 +168,10 @@
       <section class="panel">
         <h2>Project outcomes</h2>
         <dl><dt>Objectives achieved</dt><dd>{m.objectives}</dd><dt>Duplicate efforts</dt><dd>{m.duplicate_attempts}</dd>
+          <dt>Confirmed test rejections</dt><dd>{number(m.confirmed_rejections??0)}</dd>
           <dt>Recovered tasks</dt><dd>{m.recovered}</dd><dt>Work time</dt><dd>{number(Math.round(m.duration_ms/1000))}s</dd>
           <dt>Materialized inputs</dt><dd>{size(m.disk_mib*mib)}</dd><dt>Task tokens</dt><dd>{number(m.tokens)}</dd></dl>
+        <div class="foot">Task tokens cover author attempts across the project, including corrections. Planning and review calls appear separately in each device’s usage.</div>
       </section>
     </div>
   </div>

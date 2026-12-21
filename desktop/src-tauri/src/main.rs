@@ -236,22 +236,29 @@ fn node_command(offline: bool) -> anyhow::Result<Command> {
     Ok(cmd)
 }
 
+// The first open can verify an encrypted pre-upgrade copy and replay the
+// project's entire signed history before the control socket becomes available.
+const PROFILE_OPEN_LIMIT: Duration = Duration::from_secs(90);
+
 fn connect_as(dir: &Path, offline: bool) -> anyhow::Result<()> {
     if rpc(dir, &json!({"op":"revision"})).is_ok() {
         return Ok(());
     }
     let mut child = node_command(offline)?.spawn()?;
-    for _ in 0..80 {
+    let started = std::time::Instant::now();
+    while started.elapsed() < PROFILE_OPEN_LIMIT {
         if rpc(dir, &json!({"op":"revision"})).is_ok() {
             return Ok(());
         }
         if child.try_wait()?.is_some() {
-            break;
+            anyhow::bail!(
+                "Cannot launch kithraild. Check the private profile, available disk space and access to your credential store."
+            )
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     anyhow::bail!(
-        "Cannot launch kithraild. Check the private profile directory and unlock your credential store."
+        "The node is still opening your profile. Leave it running and reconnect after startup."
     )
 }
 

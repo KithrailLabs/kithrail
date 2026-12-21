@@ -237,18 +237,30 @@ def verify(package, scratch, check_desktop, with_draft, with_baseline, with_gues
     child=None
     def start():
         nonlocal child
+        started = time.monotonic()
         child=subprocess.Popen([daemon,"serve","--offline"],cwd=scratch,env=env)
-        for _ in range(200):
-            if child.poll() is not None:raise RuntimeError("Startup failed")
-            if (home/"control.sock").is_socket():
-                # A stale socket can outlive a killed server.
-                try:
-                    output([daemon,"request","-"],input='{"op":"status"}',stderr=subprocess.DEVNULL)
-                    return
-                except subprocess.CalledProcessError:
-                    pass
-            time.sleep(.05)
-        raise RuntimeError("Daemon did not become ready")
+        try:
+            # Match the dashboard's allowance for encrypted backup and replay.
+            while time.monotonic() - started < 90:
+                if child.poll() is not None:
+                    raise RuntimeError(f"Startup failed with exit code {child.returncode}")
+                if (home/"control.sock").is_socket():
+                    # A stale socket can outlive a killed server.
+                    try:
+                        output([daemon,"request","-"],input='{"op":"status"}',stderr=subprocess.DEVNULL)
+                        print(f"Disposable daemon ready in {time.monotonic()-started:.2f}s",flush=True)
+                        return
+                    except subprocess.CalledProcessError:
+                        pass
+                time.sleep(.05)
+            raise RuntimeError("Disposable daemon failed to open the profile in 90 seconds")
+        except BaseException:
+            # Never obscure a startup error with a second shutdown timeout.
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+            child=None
+            raise
 
     def interrupt(project):
         assert child and child.poll() is None

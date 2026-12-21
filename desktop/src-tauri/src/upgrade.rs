@@ -96,17 +96,15 @@ impl Pending {
         Ok(pending)
     }
 
-    fn activate(&mut self) -> Result<()> {
-        if let Some(child) = self.0.as_mut() {
-            child
-                .stdin
-                .take()
-                .context("missing dashboard handoff")?
-                .write_all(b"go\n")?;
-            // This is now the persistent service, independent of the dashboard.
-            self.0.take();
-        }
-        Ok(())
+    fn activate(&mut self) -> Result<std::process::Child> {
+        self.0
+            .as_mut()
+            .and_then(|child| child.stdin.take())
+            .context("missing dashboard handoff")?
+            .write_all(b"go\n")?;
+        // The service now owns startup. Keep its handle only to distinguish a
+        // failed migration from a slow one, never to terminate an active node.
+        self.0.take().context("missing updated service")
     }
 }
 
@@ -133,9 +131,11 @@ fn restart(device: String, expected: String, online: bool) -> Result<()> {
         online,
     )?;
     rpc(&dir, &json!({"op":"shutdown"}))?;
-    for _ in 0..150 {
+    let mut opening = None;
+    let mut deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
-        if !dir.join("control.sock").try_exists()? {
+        if opening.is_none() && !dir.join("control.sock").try_exists()? {
             // The server removes the socket before draining its background
             // tasks. Wait for the real profile lock before launching another.
             if lock.try_lock().is_err() {
@@ -144,7 +144,8 @@ fn restart(device: String, expected: String, online: bool) -> Result<()> {
             lock.unlock()?;
             // The standard service and the GUI both use the same profile
             // lock. A separately managed daemon may restart on its own.
-            pending.activate()?;
+            opening = Some(pending.activate()?);
+            deadline = std::time::Instant::now() + PROFILE_OPEN_LIMIT;
         }
         if let Ok(now) = rpc(&dir, &json!({"op":"status"}))
             && now["release"] == CURRENT
@@ -157,6 +158,18 @@ fn restart(device: String, expected: String, online: bool) -> Result<()> {
             );
             return Ok(());
         }
+        if let Some(child) = opening.as_mut()
+            && child.try_wait()?.is_some()
+        {
+            anyhow::bail!(
+                "The updated node exited during startup. Check available storage and the encrypted profile before retrying."
+            )
+        }
+    }
+    if opening.is_some() {
+        anyhow::bail!(
+            "The updated node is still opening the encrypted profile. Leave it running and reconnect after startup."
+        )
     }
     anyhow::bail!("cannot reconnect to the updated node. Check the service or reopen the dashboard")
 }

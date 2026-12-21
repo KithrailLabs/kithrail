@@ -42,7 +42,7 @@
           <summary>Back up before updating</summary>
           <div class="stack"><Recovery {ws}/></div>
         </details>
-        <small>Keep a separate encrypted backup and recovery key. Updates that change the database format save an encrypted copy before migration.</small>
+        <small>Keep a verified backup and its recovery key in separate places. This update needs space for an encrypted database copy and rebuilds project state from signed history. Your earlier version can open the backup, but it cannot reopen the upgraded database.</small>
       {/if}
       <small>For a system service, custom relay or fixed port, restart the service with its usual launch settings.</small>
     {:else}

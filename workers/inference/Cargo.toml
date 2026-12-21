@@ -26,6 +26,12 @@ cuda = ["mistralrs/cuda"]
 [profile.dev]
 debug = 0
 
+# On generic AArch64, gemm-f16 0.19 emits FP16 assembly outside the
+# runtime-dispatched kernel at opt-level 0. Optimize just this crate in
+# dev/test as well. Keep the normal NEON fallback and target CPU baseline.
+[profile.dev.package.gemm-f16]
+opt-level = 2
+
 [dev-dependencies]
 # Exercise the exact kernels used by the locked GGUF reader.
 memmap2 = "=0.9.12"

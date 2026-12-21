@@ -26,6 +26,10 @@ Both jobs resolve the [two development workspaces](continuous-work.md#connect-th
 
 The workflow runs on pull requests, pushes to `main` and `ci/native-builds`, and manual dispatch. It requires a public repository, reads repository contents with no write permission, persists no checkout credentials and uses no provider secrets. Jobs finish independently. A newer commit to the same ref supersedes an older run. A skipped matrix does not establish compatibility.
 
+Each runner checks that a native resource sample arrives inside the daemon’s 700 ms limit after sensor initialization. A stalled session service must leave the idle state unknown. The [emulated Linux node test](../scripts/linux-node-check.sh) exercises a deliberately stalled service while changing the memory limit.
+
+The worker’s development profile optimizes the locked `gemm-f16` kernel separately. The generic Linux ARM64 build can then keep both the baseline path and the path selected on processors with half-precision arithmetic. Avoid adding a global CPU feature flag when reproducing the job.
+
 ## What a passing job means
 
 These are development builds. The jobs do not sign or distribute packages, run model generation, start a desktop session or require hardware virtualization. The tests use no provider accounts. Use the [release checks](verification.md#stable-release-gates) before distributing builds.

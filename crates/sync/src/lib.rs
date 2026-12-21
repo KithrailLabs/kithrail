@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use futures_lite::StreamExt;
 use iroh::{
-    Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey,
     address_lookup::memory::MemoryLookup,
     endpoint::{BindOpts, Connection, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
@@ -151,20 +151,62 @@ fn contact_key(project: &str) -> Id {
 /// those raised before the next poll, without scanning unrelated histories.
 #[derive(Default)]
 struct ProjectWake {
-    pending: std::sync::Mutex<BTreeSet<Id>>,
+    pending: std::sync::Mutex<BTreeMap<Id, Sources>>,
     ready: Notify,
 }
+
+/// The immediate neighbor is a hint about which *existing* contact to
+/// query, never authority to dial an address from a gossip message.
+#[derive(Default)]
+enum Sources {
+    #[default]
+    All,
+    Neighbors(BTreeSet<EndpointId>),
+}
+
+impl Sources {
+    fn includes(&self, endpoint: EndpointId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Neighbors(ids) => ids.contains(&endpoint),
+        }
+    }
+}
+
 impl ProjectWake {
     fn signal(&self, project: &str) {
+        self.record(project, None);
+    }
+    fn signal_peer(&self, project: &str, endpoint: EndpointId) {
+        self.record(project, Some(endpoint));
+    }
+    fn record(&self, project: &str, endpoint: Option<EndpointId>) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.insert(project.into()) && pending.len() == 1 {
+        let empty = pending.is_empty();
+        let sources = pending
+            .entry(project.into())
+            .or_insert_with(|| Sources::Neighbors(BTreeSet::new()));
+        match (endpoint, &mut *sources) {
+            (None, _) => *sources = Sources::All,
+            (Some(id), Sources::Neighbors(ids)) => {
+                ids.insert(id);
+                // Bound pending neighbor state to one project roster.
+                if ids.len() > 256 {
+                    *sources = Sources::All;
+                }
+            }
+            (_, Sources::All) => {}
+        }
+        if empty {
             self.ready.notify_one();
         }
     }
-    async fn drain(&self) -> Vec<Id> {
+    async fn targets(&self) -> BTreeMap<Id, Sources> {
         self.ready.notified().await;
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *pending).into_iter().collect()
+        std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+    async fn drain(&self) -> Vec<Id> {
+        self.targets().await.into_keys().collect()
     }
 }
 
@@ -204,7 +246,7 @@ impl Server {
             self.lookup.add_endpoint_info(a.addr.clone());
             addresses.insert(peer, a.addr.clone());
             self.db.set_local(&key, &addresses)?;
-            self.wake.signal(&a.project);
+            self.wake.signal_peer(&a.project, a.addr.id);
         }
         Ok(())
     }
@@ -264,7 +306,7 @@ impl Server {
                         Answer::Refresh
                     }
                     Query::Wake => {
-                        self.wake.signal(p);
+                        self.wake.signal_peer(p, conn.remote_id());
                         Answer::Acknowledged
                     }
                     Query::Page { index, objects } => snapshot()?.answer(index, objects)?,
@@ -525,6 +567,17 @@ impl Peer {
     pub async fn notified(&self) -> Vec<Id> {
         self.server.wake.drain().await
     }
+    /// Re-read signed membership and current contacts at delivery. A
+    /// revoked or unknown sender cannot add a destination to the queue.
+    pub async fn notified_contacts(&self) -> Vec<Address> {
+        let mut addresses = Vec::new();
+        for (project, sources) in self.server.wake.targets().await {
+            if let Ok(contacts) = self.contacts(&project) {
+                addresses.extend(contacts.into_iter().filter(|a| sources.includes(a.addr.id)));
+            }
+        }
+        addresses
+    }
     pub async fn subscribe(&self, p: &str) -> Result<()> {
         let ch = self.server.db.charter(p)?;
         let mut topics = self.topics.lock().await;
@@ -559,8 +612,11 @@ impl Peer {
                 // A new neighbor or dropped notification can both mean
                 // signed records predate this connection. Fetch an inventory.
                 match hint {
-                    Hint::NeighborUp(_) | Hint::Lagged => wake.signal(&project),
-                    Hint::Received(m) if m.content.len() == 32 => wake.signal(&project),
+                    Hint::Lagged => wake.signal(&project),
+                    Hint::NeighborUp(peer) => wake.signal_peer(&project, peer),
+                    Hint::Received(m) if m.content.len() == 32 => {
+                        wake.signal_peer(&project, m.delivered_from)
+                    }
                     _ => {}
                 }
             }
@@ -681,6 +737,22 @@ impl Peer {
 #[tokio::test]
 async fn notifications_are_scoped_and_coalesced_until_read() {
     let wake = ProjectWake::default();
+    let a = SecretKey::from_bytes(&[1; 32]).public();
+    let b = SecretKey::from_bytes(&[2; 32]).public();
+    let other = SecretKey::from_bytes(&[3; 32]).public();
+    for _ in 0..500 {
+        wake.signal_peer("alpha", a);
+        wake.signal_peer("alpha", b);
+        wake.signal_peer("beta", a);
+    }
+    // A gap in one topic must widen only that project's catch-up.
+    wake.signal("beta");
+    wake.signal_peer("beta", b);
+    let targets = wake.targets().await;
+    assert_eq!(targets.len(), 2);
+    assert!(targets["alpha"].includes(a) && targets["alpha"].includes(b));
+    assert!(!targets["alpha"].includes(other));
+    assert!(targets["beta"].includes(other));
     for _ in 0..500 {
         wake.signal("alpha");
         wake.signal("beta");

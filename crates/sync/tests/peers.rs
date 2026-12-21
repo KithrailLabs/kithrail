@@ -182,6 +182,70 @@ async fn only_changed_inventory_pages_are_requested() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn notifications_query_only_the_current_sending_member() -> Result<()> {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let dir = tempdir()?;
+    let open = |name| Store::open(dir.path().join(name), Identity::generate());
+    let owner = open("owner")?;
+    let author = open("author")?;
+    let other = open("other")?;
+    let project = owner.create(ProjectSpec::observe("Workshop", "Sync decisions"))?;
+    for db in [&other, &author] {
+        let invite = owner.invite(
+            &project,
+            Grant {
+                device: db.identity().device(),
+                role: Role::Contributor,
+                trusted: false,
+                expires: 0,
+            },
+            600,
+        )?;
+        db.join(&owner.identity().id(), &invite)?;
+    }
+    let recipient = Peer::loopback(owner.clone(), 0).await?;
+    let writer = Peer::loopback(author.clone(), 0).await?;
+    let idle = Peer::loopback(other, 0).await?;
+    recipient.pair(&idle.address(&project))?;
+    writer.pull(&recipient.address(&project)).await?;
+    assert_eq!(recipient.contacts(&project)?.len(), 2);
+    let changes = || timeout(Duration::from_secs(2), recipient.notified_contacts());
+    assert_eq!(changes().await?.len(), 2);
+    for i in 0..2 {
+        author.append(
+            &project,
+            Action::Message {
+                channel: Channel::Project,
+                agent: None,
+                text: format!("Update {i}"),
+            },
+        )?;
+        writer.pull(&recipient.address(&project)).await?;
+        if i == 0 {
+            let selected = changes().await?;
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].addr.id, writer.addr().id);
+            recipient.pull(&selected[0]).await?;
+            assert_eq!(
+                digest(&author.view(&project)?),
+                digest(&owner.view(&project)?)
+            );
+        } else {
+            // The hint was legitimate on receipt. Revocation precedes
+            // scheduling, so even a queued address must disappear.
+            owner.revoke(&project, &author.identity().id())?;
+            assert!(changes().await?.is_empty());
+            assert_eq!(recipient.contacts(&project)?.len(), 1);
+        }
+    }
+    recipient.close().await?;
+    writer.close().await?;
+    idle.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn authenticated_pull_wakes_a_stale_peer_even_without_gossip() -> Result<()> {
     use std::time::Duration;
     use tokio::time::timeout;
@@ -221,7 +285,10 @@ async fn authenticated_pull_wakes_a_stale_peer_even_without_gossip() -> Result<(
     write(&b, "Yours")?;
     // Identical event counts, different events. Only A initiates a pull.
     assert_eq!(pa.pull(&pb.address(&p)).await?.events, 1);
-    timeout(Duration::from_secs(2), pb.notified()).await?;
+    let contacts = timeout(Duration::from_secs(2), pb.notified_contacts()).await?;
+    assert_eq!(contacts.len(), 1);
+    assert_eq!(contacts[0].addr.id, pa.address(&p).addr.id);
+    assert_eq!(contacts[0].project, p);
     assert_eq!(pb.pull(&pa.address(&p)).await?.events, 1);
     assert_eq!(digest(&a.view(&p)?), digest(&b.view(&p)?));
     // Equal histories must not create a ping-pong loop.

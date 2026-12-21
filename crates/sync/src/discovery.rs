@@ -82,7 +82,7 @@ impl Server {
             .lock()
             .map_err(|_| anyhow::anyhow!("contact book unavailable"))?;
         let mut known = self.cards(ch)?;
-        let mut changed = false;
+        let mut changed = Vec::new();
         let at = now();
         let me = self.db.identity().id();
         for card in cards {
@@ -104,12 +104,14 @@ impl Server {
                 continue;
             }
             self.lookup.add_endpoint_info(info.addr.clone());
+            changed.push(info.addr.id);
             known.insert(info.author.clone(), card);
-            changed = true;
         }
-        if changed {
+        if !changed.is_empty() {
             self.db.set_local(&key(&ch.current().project), &known)?;
-            self.wake.signal(&ch.current().project);
+            for endpoint in changed {
+                self.wake.signal_peer(&ch.current().project, endpoint);
+            }
         }
         Ok(())
     }

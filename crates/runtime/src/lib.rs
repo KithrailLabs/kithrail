@@ -159,7 +159,7 @@ pub struct Runtime {
     state: Mutex<Inner>,
     wake: Notify,
     revision: AtomicU64,
-    signals: broadcast::Sender<Id>,
+    signals: broadcast::Sender<network::Change>,
     pub stop: CancellationToken,
 }
 
@@ -280,7 +280,7 @@ impl Runtime {
     pub fn bump(&self, p: &str) {
         self.revision.fetch_add(1, Ordering::AcqRel);
         if !p.is_empty() {
-            let _ = self.signals.send(p.to_owned());
+            let _ = self.signals.send(network::Change::Local(p.to_owned()));
         }
         self.wake.notify_one();
     }

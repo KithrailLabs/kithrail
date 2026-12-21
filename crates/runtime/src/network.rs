@@ -3,6 +3,22 @@ use kithrail_sync::Address;
 use std::collections::{BTreeMap, VecDeque};
 use tokio::task::JoinSet;
 
+/// Both kinds of change can help a neighbor. A remote record was
+/// already pulled, so only a local write needs a reverse notification.
+#[derive(Clone)]
+pub(super) enum Change {
+    Local(Id),
+    Relayed(Id),
+}
+
+impl Change {
+    fn project(self) -> Id {
+        match self {
+            Self::Local(p) | Self::Relayed(p) => p,
+        }
+    }
+}
+
 /// A manual pull can overlap the regular schedule. Keep the indicator
 /// until both finish, even when a pull is cancelled during shutdown.
 struct PullGuard<'a> {
@@ -67,7 +83,10 @@ impl Runtime {
                 link.largest_deferred = stats.largest_deferred;
                 drop(inner);
                 if first || stats.changed {
-                    self.bump(&a.project);
+                    self.bump("");
+                    if stats.changed {
+                        let _ = self.signals.send(Change::Relayed(a.project.clone()));
+                    }
                     self.interrupt_obsolete(&a.project);
                 }
                 Ok(stats.events + stats.objects)
@@ -102,13 +121,14 @@ impl Runtime {
         periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let announce = tokio::select! {
-                s = signals.recv() => s.ok(),
+                s = signals.recv() => s.ok().map(Change::project),
                 _ = periodic.tick() => None,
             };
-            for p in self.db.projects().unwrap_or_default() {
-                if announce.as_ref().is_some_and(|project| project != &p) {
-                    continue;
-                }
+            let projects = match &announce {
+                Some(p) => vec![p.clone()],
+                None => self.db.projects().unwrap_or_default(),
+            };
+            for p in projects {
                 let hint = async {
                     peer.subscribe(&p).await?;
                     if announce.is_some() {
@@ -143,11 +163,18 @@ impl Runtime {
                 queue.running.insert(task.id(), key);
             }
             let projects = tokio::select! {
-                changed = peer.notified() => {
+                changed = peer.notified_contacts() => {
+                    for address in changed {
+                        queue.schedule(address);
+                    }
                     tokio::time::sleep(Duration::from_millis(90)).await;
-                    Some(changed)
+                    continue
                 }
-                s = signals.recv() => s.ok().map(|p| vec![p]),
+                s = signals.recv() => match s {
+                    Ok(Change::Local(p)) => Some(vec![p]),
+                    Ok(Change::Relayed(_)) => continue,
+                    Err(_) => None,
+                },
                 _ = periodic.tick() => None,
                 Some(done) = pulls.join_next_with_id(), if !pulls.is_empty() => {
                     // A failed task must also release its peer's slot.

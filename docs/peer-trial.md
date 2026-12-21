@@ -30,6 +30,16 @@ Each `restarted` line reports time from the synchronized start of the round in `
 
 For a larger comparison, add `--initial 2016` and reserve a quiet window. This uses 6,084 signed decisions and can keep several CPU cores busy for minutes. Runs use new keys and test data, so compare timings and counts between runs. Compare digests only within a single run. The restart test has no seven-day duration and reports its results separately from the network trial.
 
+### Compare synchronization costs
+
+On macOS or Linux, use the same machine, build profile and timing for each local run. Let one run finish before starting the next.
+
+```sh
+python3 -B scripts/fleet_soak.py local --binary "$BIN/kithraild" --size 8 --seconds 120 --interval 15 --disrupt-every 8 --measure-cpu
+```
+
+The final `local_cpu` line reports cumulative user and system CPU time from test children through shutdown, including pairing, restarts, backup and restore. It excludes the Python driver and unrelated applications. One mean core corresponds to one second of CPU time per second of elapsed time. Compare CPU milliseconds per signed decision only across equivalent runs with all receipts verified. A local run cannot measure the cost of a physical network.
+
 ### Check many projects on the same computers
 
 Run this in a quiet window with an absolute path to the local daemon. The script starts three disposable profiles on loopback. It checks simultaneous pairing, periodic synchronization, decision recovery after forced restarts, and isolation of an owner-only project. No providers or project checkouts are needed.

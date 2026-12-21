@@ -15,6 +15,18 @@ from fleet_soak import Trial, card, parse_card, open_package, output, require, s
 
 
 class TestInputs(unittest.TestCase):
+    def test_cpu_accounting_covers_restarts_and_only_counts_children(self):
+        from fleet_soak import cpu_report
+        args = SimpleNamespace(size=8, interval=15, seconds=119, disrupt_every=8)
+        before = SimpleNamespace(children_user=9, children_system=2, user=0)
+        after = SimpleNamespace(children_user=129, children_system=42, user=230)
+        result = cpu_report(args, "test", 128, before, after)
+        self.assertEqual(result["decisions"], 64)
+        self.assertEqual(result["mean_cores"], 1.25)
+        self.assertEqual(result["cpu_ms_per_decision"], 2500)
+        with self.assertRaises(RuntimeError):
+            cpu_report(args, "test", 128, after, before)
+
     def test_restart_trial_rotates_the_latest_peer_and_requires_all_receipts(self):
         from verify_peer_restart import stagger, summary
         args = SimpleNamespace(size=3, initial=2016, restart_rounds=6,

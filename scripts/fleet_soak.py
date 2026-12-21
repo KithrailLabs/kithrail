@@ -503,6 +503,18 @@ def rehearse(args, stop, *, prepare=temporary_node, create_project=create, trial
                 stop.set()
 
 
+def cpu_report(args, binary, elapsed, before, after):
+    """Include every reaped test child, even a daemon that crashed mid-round."""
+    cpu = ((after.children_user - before.children_user)
+           + (after.children_system - before.children_system))
+    decisions = args.size * math.ceil(args.seconds / args.interval)
+    require(cpu >= 0 and elapsed > 0 and decisions > 0, "Invalid process accounting")
+    return dict(phase="local_cpu", daemon_sha256=binary, size=args.size, decisions=decisions,
+                interval=args.interval, disrupt_every=args.disrupt_every,
+                elapsed=round(elapsed, 3), cpu_seconds=round(cpu, 3),
+                mean_cores=round(cpu / elapsed, 3), cpu_ms_per_decision=round(cpu * 1000 / decisions, 3))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["local", "owner", "peer"])
@@ -514,7 +526,11 @@ def main():
     parser.add_argument("--disrupt-every", type=int, default=12)
     parser.add_argument("--deadline", type=int, default=1800, help="Maximum seconds to wait at each barrier")
     parser.add_argument("--max-mib", type=int, default=1024)
+    parser.add_argument("--measure-cpu", action="store_true",
+                        help="Include child CPU time through shutdown on a local POSIX rehearsal")
     args = parser.parse_args()
+    if args.measure_cpu and (args.mode != "local" or os.name != "posix"):
+        parser.error("Child CPU accounting requires local mode on a POSIX host")
     if not __debug__:
         parser.error("Run without Python optimization to keep verification assertions active")
     if (args.mode == "peer") != bool(args.owner_id) or (
@@ -536,7 +552,14 @@ def main():
     signal.signal(signal.SIGTERM, cancel)
     signal.signal(signal.SIGINT, cancel)
     if args.mode == "local":
+        if args.measure_cpu:
+            binary = executable_digest(args.binary)
+            started, before = time.monotonic(), os.times()
         rehearse(args, stop)
+        if args.measure_cpu:
+            elapsed, after = time.monotonic() - started, os.times()
+            require(binary == executable_digest(args.binary), "Rehearsal binary changed")
+            output(**cpu_report(args, binary, elapsed, before, after))
     else:
         with temporary_node(args) as node:
             project = enroll(node, args)

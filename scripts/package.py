@@ -125,6 +125,95 @@ def lookup_notices(worker, data, *, mac=APPLE):
         copy(worker/"pages.rs",data/"licenses/candle-core/pages.rs")
 
 
+def source_revision():
+    """Never use a local remote URL, credentials or a parent project's revision."""
+    if (ROOT / ".git").exists() and shutil.which("git"):
+        result = subprocess.run(["git", "-C", ROOT, "rev-parse", "--verify", "HEAD"],
+                                text=True, capture_output=True)
+        revision = result.stdout.strip()
+        if result.returncode == 0 and re.fullmatch("[0-9a-f]{40}", revision):
+            return revision
+    return "main"
+
+
+def rewrite_guide_links(data, pathname, revision):
+    """Keep guides and samples offline. Point source references at the public tree."""
+    import posixpath
+    from urllib.parse import quote, urlsplit
+
+    def resolve(match):
+        prefix, target = match.groups()
+        link = urlsplit(target)
+        if link.scheme == "https" and link.hostname and not link.username and not link.password:
+            return match[0]
+        if link.scheme or link.netloc or "%" in target or "\\" in target:
+            raise ValueError(f"Unsafe link in {pathname}: {target}")
+        key = posixpath.normpath(posixpath.join(posixpath.dirname(pathname), target))
+        root = key.split("/", 1)[0]
+        if root in ("", ".."):
+            raise ValueError(f"Unsafe relative link in {pathname}: {target}")
+        # Source directories like desktop/ can also exist in a bundle but
+        # contain only the icon. Only complete example directories are local.
+        local = data / key
+        if local.resolve() != local.absolute():
+            raise ValueError(f"Symlink in guide link in {pathname}: {target}")
+        if local.is_file() or (root == "examples" and local.is_dir()):
+            return match[0]
+        source = ROOT / key
+        if (root not in {".github", "crates", "desktop", "packaging", "scripts", "workers"}
+                or not source.exists() or source.resolve() != source):
+            raise ValueError(f"Missing guide resource in {pathname}: {target}")
+        kind = "tree" if source.is_dir() else "blob"
+        return f"{prefix}https://github.com/KithrailLabs/kithrail/{kind}/{revision}/{quote(key)}"
+
+    path = data / pathname
+    text = path.read_text(encoding="utf-8")
+    updated = re.sub(r'(\]\(|(?:href|src)=")([^#)"\s]+)(?=[#)"])', resolve, text)
+    if text != updated:
+        path.write_text(updated, encoding="utf-8")
+
+
+def copy_reference_files(data):
+    """Ship the reviewed guides, scripts and terms without untracked local files."""
+    files = (
+        "README.md", "SECURITY.md", "desktop/src-tauri/icons/app.svg", "docs/images/kithrail-network.png",
+        "docs/getting-started.md", "docs/continuous-work.md", "docs/focus.md", "docs/models.md",
+        "docs/contributions.md", "docs/native-builds.md", "docs/project-controls.md",
+        "docs/product-promises.md", "docs/promise-verification.md",
+        "docs/research/ai-tool-friction.md", "docs/research/ai-tool-issue-sample.md",
+        "docs/research/blockchain-friction.md",
+        "docs/THIRD_PARTY.md", "docs/operations.md", "docs/verification.md",
+        "docs/security.md", "docs/peer-trial.md", "docs/v2-scope.md",
+        "scripts/fleet_soak.py", "scripts/soak.py",
+        "scripts/test_fleet.py", "scripts/team_trial.py", "scripts/team_series.py",
+        "scripts/verify_team_results.py", "scripts/verify_scale.py", "scripts/verify_peer_restart.py",
+        "scripts/verify_multiproject.py",
+        "scripts/verify_backlog.py", "scripts/verify_ollama.py", "scripts/verify_public_source.py",
+        "examples/game-pilot.json", "examples/game-exports.json", "examples/kithrail.json",
+        "examples/kithrail-regression.json", "examples/kithrail-regression.txt", "examples/kithrail-scheduler.json",
+        "examples/search/check_search.py", "examples/search/search.py",
+        "examples/station/README.md",
+        "examples/station/prop.kithrail.json", "examples/station/station.rs",
+        "examples/station/Preview.gd", "scripts/install_cursor.py", "scripts/verify_install.py", "scripts/verify_snapshot.py",
+        "workers/cursor/package.json", "workers/cursor/package-lock.json",
+        "workers/cursor/tsconfig.json", "workers/cursor/src/main.ts",
+        "workers/cursor/src/turn.ts", "workers/cursor/tests/turn.mjs",
+        "packaging/licenses/Apache-2.0.txt", "packaging/licenses/GPL-2.0.txt",
+        "packaging/licenses/GPL-3.0.txt", "packaging/licenses/Godot-4.7.2-third-party.txt",
+        "packaging/licenses/Godot-4.7.2.txt", "packaging/licenses/LGPL-2.1.txt",
+        "packaging/licenses/LGPL-3.0.txt", "packaging/licenses/mistralrs-0.8.1.txt",
+    )
+    for pathname in files:
+        source = ROOT / pathname
+        if source.resolve() != source or not source.is_file():
+            raise ValueError(f"Expected a regular packaged resource: {pathname}")
+        copy(source, data / pathname)
+    revision = source_revision()
+    for pathname in files:
+        if pathname.endswith(".md"):
+            rewrite_guide_links(data, pathname, revision)
+
+
 def notices(src, data, arch=ARCH):
     out = data / "licenses"
     out.mkdir(exist_ok=True, parents=True)
@@ -149,30 +238,7 @@ def notices(src, data, arch=ARCH):
         for text,names in sorted(licenses.items(),key=lambda kv:sorted(kv[1])):
             stream.write(("\n"+"\n".join(sorted(names))+"\n\n").encode())
             stream.write(text+b"\n")
-    # Preserve the relative links in the operator guide. Include the installer
-    # source and its lockfile, but never a downloaded SDK or user profile.
-    for pathname in [
-        "README.md", "SECURITY.md", "desktop/src-tauri/icons/app.svg", "docs/images/kithrail-network.png",
-        "docs/getting-started.md", "docs/continuous-work.md", "docs/focus.md", "docs/models.md",
-        "docs/THIRD_PARTY.md", "docs/operations.md", "docs/verification.md",
-        "docs/security.md", "docs/peer-trial.md", "docs/v2-scope.md",
-        "scripts/fleet_soak.py", "scripts/soak.py",
-        "scripts/test_fleet.py", "scripts/team_trial.py", "scripts/team_series.py",
-        "scripts/verify_team_results.py", "scripts/verify_scale.py", "scripts/verify_peer_restart.py",
-        "scripts/verify_multiproject.py",
-        "scripts/verify_backlog.py", "scripts/verify_ollama.py", "scripts/verify_public_source.py",
-        "examples/game-pilot.json", "examples/game-exports.json", "examples/kithrail.json",
-        "examples/kithrail-regression.json", "examples/kithrail-regression.txt", "examples/kithrail-scheduler.json",
-        "examples/station/README.md",
-        "examples/station/prop.kithrail.json", "examples/station/station.rs",
-        "examples/station/Preview.gd", "scripts/install_cursor.py", "scripts/verify_install.py", "scripts/verify_snapshot.py",
-        "workers/cursor/package.json", "workers/cursor/package-lock.json",
-        "workers/cursor/tsconfig.json", "workers/cursor/src/main.ts",
-        "workers/cursor/src/turn.ts", "workers/cursor/tests/turn.mjs",
-    ]:
-        copy(ROOT/pathname, data/pathname)
-    for item in (ROOT/"packaging/licenses").glob("*.txt"):
-        copy(item, data/"packaging/licenses"/item.name)
+    copy_reference_files(data)
     from build_guest import SUMS, VERSION as alpine
     images = [f"alpine-virt-{alpine}-{arch}.iso", f"alpine-minirootfs-{alpine}-{arch}.tar.gz"]
     sources = [{"source":f"https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/{arch}/{file}",

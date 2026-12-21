@@ -16,6 +16,8 @@ Check the commit SHA and all five conclusions in [Actions](https://github.com/Ki
 
 Native tests cover project rules, local IPC, scheduling, encrypted storage, avatar generation, device and project license limits, independent operator groups, model reports and provider limits. Disposable daemon profiles exercise backup and restore, device enrollment, loopback sync, private contribution receipts and revocation. Each platform checks that a queued notification cannot contact a revoked peer. It also checks that gossip loss leaves durable records recoverable. The Windows jobs exercise the named pipe, account-only file access and refusal to run unsupported local helpers.
 
+The two Linux jobs also assemble the installed documentation in a temporary directory. They check local links, headings, example files and license texts. Guides and examples open offline. Links to files that ship only in the repository use the build's Git revision when available.
+
 The workflow runs on pull requests, pushes to `main` and `ci/native-builds`, and manual dispatch. It requires a public repository, reads repository contents with no write permission, persists no checkout credentials and uses no provider secrets. Jobs finish independently. A newer commit to the same ref supersedes an older run. A skipped matrix does not establish compatibility.
 
 ## What a passing job means

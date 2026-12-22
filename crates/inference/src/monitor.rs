@@ -172,6 +172,9 @@ pub struct Contribution {
     pub min_free_mib: u32,
     pub slots: u8,
     pub provider_slots: ProviderSlots,
+    /// Starts of missing local benchmark suites in a rolling 24-hour window.
+    /// This is independent of permission to download or connect models.
+    pub idle_benchmarks: u8,
     pub utc_hours: Vec<u8>,
 }
 impl Default for Contribution {
@@ -187,6 +190,7 @@ impl Default for Contribution {
             min_free_mib: 1024,
             slots: 1,
             provider_slots: ProviderSlots::default(),
+            idle_benchmarks: 0,
             utc_hours: (0..24).collect(),
         }
     }
@@ -201,6 +205,7 @@ impl Contribution {
         self.provider_slots.check()?;
         ensure!(
             (1..=16).contains(&self.slots)
+                && self.idle_benchmarks <= 24
                 && self.max_cpu_percent <= 100
                 && self.max_gpu_percent <= 100
                 && self.max_celsius <= 100

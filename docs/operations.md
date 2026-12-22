@@ -237,6 +237,8 @@ kithraild concurrency
 kithraild concurrency --total 3 --codex 2 --claude 1 --cursor 1 --local 1
 ```
 
+To fill missing scores on connected local models, set an optional [automatic test limit](models.md#fill-missing-scores-during-spare-time) with `kithraild concurrency --idle-benchmarks 1`. The default is zero. This example permits one suite to start in a rolling 24-hour window across all projects on this computer.
+
 These commands leave contribution permissions, account budgets and local grants unchanged. In the settings file, the device total is `contribution.slots` and provider limits are in `contribution.provider_slots`.
 
 ## Run a project

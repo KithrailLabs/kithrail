@@ -505,6 +505,15 @@ The default author is `qwen2.5-coder-1.5b-q4`. To compare the other coding model
 
 For a shorter comparison without a project, choose [Test Rust edits](models.md#check-a-local-benchmark) or set `KITHRAIL_MODEL_ID`, `KITHRAIL_WORKER` and `KITHRAIL_WEIGHTS` for the same approved coding model. Run `cargo test --locked -p kithrail-runtime --lib edit_challenge_local_receipt -- --ignored --nocapture`. A passing receipt test confirms local storage, restart recovery and the absence of shared events or charges. Inspect the printed verdicts for accuracy.
 
+On Apple Silicon, two restricted CPU workers repeated the same six synthetic edits on [the objective handoff revision](https://github.com/KithrailLabs/kithrail/commit/27de22f84a65353c1fd613a5e7a78f66487d72d3). Results compare every byte of the reconstructed file, including text outside the requested function. The runtime never executed this generated code. Each row reports one complete run.
+
+| Local model | Exact first edits | Exact corrections | Generated tokens | Generation time | Peak worker memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 Coder 1.5B Q4 | 2 of 3 | 1 of 3 | 408 | 62.97 s | 1,346 MiB |
+| Qwen3 4B Q4 | 3 of 3 | 2 of 3 | 311 | 157.74 s | 2,994 MiB |
+
+The 4B model originally matched two first edits and no corrections with the earlier prompt. The 1.5B model had the same total score across both versions but fixed a different case. Both missed the child fare correction. These cases informed prompt design, so the scores measure those examples only. Use a separate project rehearsal to test transfer, execution and review. A matching edit earns no approvals.
+
 The development presets have separate opt-in baseline checks. These allow up to 96 MiB and 256 MiB of lockfile-pinned registry downloads respectively. Run the larger test with the current OpenSSL development image. The guest has only a loopback network and runs the selected Cargo workspace offline.
 
 ```sh

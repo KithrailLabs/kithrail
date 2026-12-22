@@ -6,7 +6,7 @@ use kithrail_inference::{Completion, Prompt};
 use kithrail_project::EditWindow;
 use kithrail_scheduler::EditScores;
 
-const TOKENS: u32 = 512;
+pub(super) const TOKENS: u32 = 512;
 
 const PATH: &str = "demo/src/policy.rs";
 const LIMIT: usize = 768;
@@ -189,7 +189,7 @@ impl Report {
     }
 }
 
-fn suite() -> Result<&'static str> {
+pub(super) fn suite() -> Result<&'static str> {
     static SUITE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if SUITE.get().is_none() {
         let material = examples()

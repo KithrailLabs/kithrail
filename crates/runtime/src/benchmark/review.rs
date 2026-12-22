@@ -183,9 +183,9 @@ impl Report {
     }
 }
 
-const TOKENS: u32 = 384;
+pub(super) const TOKENS: u32 = 384;
 
-fn suite() -> Result<&'static str> {
+pub(super) fn suite() -> Result<&'static str> {
     // Never display results from an old prompt under a new set of tests.
     static SUITE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if SUITE.get().is_none() {

@@ -18,7 +18,55 @@ fn included(project: &str, name: &str, roles: &[&str]) -> Binding {
     }
 }
 
-fn register(db: &Store, project: &str, assignment: &Assignment, b: &Binding) -> Result<()> {
+#[tokio::test]
+async fn idle_benchmarks_never_spend_an_included_allowance() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let db = Store::open(home.path().join("d"), Identity::generate())?;
+    let mut spec = project();
+    spec.allowed_providers.insert("codex".into());
+    let p = db.create(spec.clone())?;
+    let assignment = Assignment::new(spec);
+    let binding = included(&p, "included", &["review", "implement"]);
+    register(&db, &p, &assignment, &binding)?;
+    db.configure_allowance(
+        "shared",
+        kithrail_store::Allowance {
+            capacity: 100,
+            ..Default::default()
+        },
+    )?;
+    let rt = Runtime::new(db.clone(), home.path().into(), None)?;
+    rt.configure(Settings {
+        contribution: Contribution {
+            idle_benchmarks: 24,
+            ..enabled()
+        },
+        projects: Map::from([(p.clone(), assignment)]),
+        bindings: Map::from([(binding.id.clone(), binding)]),
+        ..Default::default()
+    })?;
+    rt.state.lock().health = Health {
+        cores: 4,
+        total_mib: 16000,
+        free_mib: 10000,
+        on_ac: Some(true),
+        ..Default::default()
+    };
+    let before = serde_json::to_value(db.allowances()?)?;
+    rt.dispatch()?;
+    assert!(rt.state.lock().jobs.is_empty());
+    assert_eq!(rt.idle_test_status(24, now())?["starts"], 0);
+    assert_eq!(serde_json::to_value(db.allowances()?)?, before);
+    rt.stop.cancel();
+    Ok(())
+}
+
+pub(super) fn register(
+    db: &Store,
+    project: &str,
+    assignment: &Assignment,
+    b: &Binding,
+) -> Result<()> {
     let agent = prompts::agent(
         &assignment.scoped(b),
         &db.identity().id(),

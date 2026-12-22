@@ -178,6 +178,7 @@ export interface Contribution {
   enabled:boolean;idle_seconds:number;allow_battery:boolean;headless:boolean;max_cpu_percent:number;
   max_gpu_percent:number;max_celsius:number;min_free_mib:number;slots:number;utc_hours:number[];
   provider_slots?:MapOf<number>
+  idle_benchmarks?:number
 }
 export interface View {
   project:string;spec:Spec;paused:boolean;project_paused:boolean;organization_paused:boolean;epoch:number;snapshot:{manifest:string;bytes:number}|null;
@@ -330,6 +331,7 @@ export interface Snapshot {
   accounts:MapOf<{capacity:number;spent:number;reserve_percent:number;emergency_percent:number;outstanding:MapOf<Exposure>;batch?:MeteredBatch;
     cap_micros:number;billed_micros:number;reset:number|null;estimated:boolean}>;
   bindings:{id:string;agent:string;registered?:boolean;personal_blocked?:boolean;provider:string;model:string;review_benchmark?:ReviewBenchmark|null;edit_benchmark?:EditBenchmark|null;retry_at?:number|null;retry_threads?:number|null;load_ms?:number|null;gpu:boolean;benchmark:{conditions?:BenchmarkConditions;at:number;load_ms:number;peak_mib:number;millis:number;generated:number;passed:string[];failed:string[]}|null;disabled:boolean;budget:boolean;funding_hold?:string|null;directed_budget?:boolean;skills:string[];projects:string[];account:string|null}[];
+  idle_test_status?:{starts:number;next_slot:number|null}
   local_backend:'cpu'|'metal'|'cuda';contribution:Contribution;resource_limits:ResourceLimits;limits_hash:string;assigned:boolean;enrolled:boolean;shared_sources?:boolean;replicated_input:boolean;example:boolean;validation:boolean;blocked:string|null;automatic_guest_blocked?:string|null;disk_bytes:number;cache_mib:number;artifact_bytes:number;cache_disk_allowance?:number;sync_mib:number;missing:string[];
   catalog:LocalModel[];
   volunteer?:OfferStatus;

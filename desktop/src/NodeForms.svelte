@@ -366,6 +366,17 @@
         <label>Temperature · °C<input type="number" required min="1" max="100" bind:value={limits.max_celsius}/></label>
       </div>
       <label>Idle threshold · seconds<input type="number" required min="0" max="86400" bind:value={limits.idle_seconds}/></label>
+      {#if d.contribution.idle_benchmarks!==undefined}
+        <fieldset>
+          <strong>Test connected local models</strong>
+          <label>Automatic tests per 24 hours<input type="number" required min="0" max="24" step="1" bind:value={limits.idle_benchmarks}/></label>
+          <small>Zero turns this off. With contributions enabled, spare time fills missing review, Rust edit and skill scores across your projects. Each test uses several local examples. No project files, downloads or provider accounts are used.</small>
+          <small>Ready work takes priority. Interrupted tests count toward this limit. Manual tests are separate.</small>
+          {#if d.idle_test_status}
+            <small>{d.idle_test_status.starts} started in the last 24 hours{#if d.idle_test_status.next_slot&&limits.idle_benchmarks===d.contribution.idle_benchmarks} · Next slot {new Date(d.idle_test_status.next_slot*1000).toLocaleString()}{/if}</small>
+          {/if}
+        </fieldset>
+      {/if}
       <label class="check"><input type="checkbox" bind:checked={limits.allow_battery}/>Allow work on battery or unknown power</label>
       {#if d.health.os==='linux'}<label class="check"><input type="checkbox" bind:checked={limits.headless}/>Headless server · ignore user inactivity</label>{/if}
       <div class="line"><strong>Available hours · UTC</strong><button type="button" class="text-btn" onclick={()=>limits.utc_hours=limits.utc_hours.length===24?[]:Array.from({length:24},(_,i)=>i)}>{limits.utc_hours.length===24?'Clear':'Select all'}</button></div>

@@ -41,6 +41,14 @@ An eligible bid for Rust work uses the first-edit result when starting fresh and
 
 The node only applies a report under matching conditions. Moving identical weights to a different cache keeps the match. Changing the file, terms, formatter, active test suite, thread count, CPU or GPU setting, system architecture or effective output limit requires a fresh test to inform that ranking. Prior name-only results stay private and no longer count. No test starts automatically because a measurement is missing.
 
+### Fill missing scores during spare time
+
+In **Control center → Edit limits**, set **Automatic tests per 24 hours**. Start with **1** if you want to measure how long a suite takes on this computer. Zero disables new automatic tests. You can also run `kithraild concurrency --idle-benchmarks 1` on a headless node. This changes only the test limit. The node still needs active contributions and a connected local agent with current project access.
+
+When the queue has no runnable work, Kithrail checks for missing review scores on trusted reviewers, then Rust edit scores on implementers, then general skills. Each suite uses several synthetic examples. It uses the existing local weights, license choices, focus, hours, inactivity, power and resource settings. Temporary volunteer offers never opt you in. These tests share no project material, download no models and use no subscription or API allowance. A valid matching report can serve more than one project on the same computer.
+
+The limit counts **starts** on this device over the preceding 24 hours. An interruption or restart keeps the reservation. The same model and test conditions qualify at most once during that window. When eligible work arrives, the automatic test yields and the scheduler checks capacity again. Manual tests remain available separately. Reducing the limit stops a running automatic test. Reopen **Edit limits** to see recent starts and when a full limit will free a slot.
+
 ## Compare outcomes with usage
 
 Open **Intelligence → Model usage on this node** for the selected project. Each entry shows one agent and activity on this device. Compare similar work. A long implementation can need many calls even when the first attempt succeeds.

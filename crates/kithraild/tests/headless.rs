@@ -115,6 +115,33 @@ impl Node {
 }
 
 #[test]
+fn idle_benchmark_limit_does_not_enable_work_or_change_account_limits() -> Result<()> {
+    let node = Node::start()?;
+    let original = node.run(&["status"])?;
+    let mut expected = original["contribution"].clone();
+    assert_eq!(expected["enabled"], false);
+    assert_eq!(expected["idle_benchmarks"], 0);
+    assert!(
+        node.run(&["concurrency", "--idle-benchmarks", "25"])
+            .is_err()
+    );
+    let changed = node.run(&["concurrency", "--idle-benchmarks", "3"])?;
+    assert_eq!(changed["idle_benchmarks"], 3);
+    assert_eq!(changed["starts_in_last_day"], 0);
+    assert_eq!(node.run(&["concurrency"])?, changed);
+    expected["idle_benchmarks"] = json!(3);
+    let snapshot = node.run(&["status"])?;
+    assert_eq!(snapshot["contribution"], expected);
+    assert_eq!(snapshot["accounts"], original["accounts"]);
+    node.run(&["concurrency", "--idle-benchmarks", "0"])?;
+    assert_eq!(
+        node.run(&["status"])?["contribution"],
+        original["contribution"]
+    );
+    Ok(())
+}
+
+#[test]
 fn checked_join_and_explicit_headless_authorization() -> Result<()> {
     let owner = Node::start()?;
     let peer = Node::start()?;

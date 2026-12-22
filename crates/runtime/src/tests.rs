@@ -694,6 +694,7 @@ mod allocation;
 mod backlog;
 mod coverage;
 mod feedback;
+mod idle_benchmarks;
 mod mixed;
 mod onboarding;
 mod persistence;

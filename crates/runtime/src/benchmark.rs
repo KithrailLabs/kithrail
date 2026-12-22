@@ -1,9 +1,13 @@
 //! Synthetic calibration tasks. No repository, project context or remote API.
 pub(crate) mod edits;
+mod idle;
+pub(super) use idle::IdleTests;
+pub(super) const IDLE_SCAN: &str = "idle-benchmark-scan";
 pub(crate) mod review;
 use super::*;
 use kithrail_inference::{Benchmark, Worker, WorkerConfig};
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Suite {
     General,
     Review,
@@ -110,6 +114,16 @@ impl Runtime {
         id: &str,
         suite: Suite,
     ) -> Result<()> {
+        self.start_measurement(v, id, suite, None)
+    }
+
+    fn start_measurement(
+        self: &Arc<Self>,
+        v: &View,
+        id: &str,
+        suite: Suite,
+        idle: Option<idle::Reservation<'_>>,
+    ) -> Result<()> {
         ensure!(
             !v.paused && self.db.pending(&v.project)? == 0,
             "project paused or waiting for synchronization"
@@ -127,6 +141,7 @@ impl Runtime {
                 && binding.projects.contains(&v.project),
             "choose a local model assigned to this project"
         );
+        let automatic = idle.is_some();
         let job = Job {
             key: format!("{}/benchmark/{id}", v.project),
             project: v.project.clone(),
@@ -136,9 +151,15 @@ impl Runtime {
             epoch: v.epoch,
             start: now(),
             op: match suite {
-                Suite::General => Operation::Benchmark { review: false },
-                Suite::Review => Operation::Benchmark { review: true },
-                Suite::Edits => Operation::BenchmarkEdits,
+                Suite::General => Operation::Benchmark {
+                    review: false,
+                    automatic,
+                },
+                Suite::Review => Operation::Benchmark {
+                    review: true,
+                    automatic,
+                },
+                Suite::Edits => Operation::BenchmarkEdits { automatic },
             },
             provider: Some(worker.clone()),
             token: self.stop.child_token(),
@@ -164,6 +185,9 @@ impl Runtime {
             free >= workflow::model_memory(binding),
             "insufficient free memory for this model"
         );
+        if let Some(reservation) = idle {
+            reservation.commit(&self.db, &state, &job, &worker)?;
+        }
         state.jobs.insert(job.key.clone(), job.clone());
         drop(state);
         self.spawn_job(job);
@@ -180,11 +204,11 @@ impl Runtime {
             bail!("local model required")
         };
         match job.op {
-            Operation::BenchmarkEdits => return self.run_edit_benchmark(job, worker).await,
-            Operation::Benchmark { review: true } => {
+            Operation::BenchmarkEdits { .. } => return self.run_edit_benchmark(job, worker).await,
+            Operation::Benchmark { review: true, .. } => {
                 return self.run_review_benchmark(job, worker).await;
             }
-            Operation::Benchmark { review: false } => {}
+            Operation::Benchmark { review: false, .. } => {}
             _ => bail!("expected a benchmark job"),
         }
         let mut process = Worker::launch(worker, &job.token).await?;

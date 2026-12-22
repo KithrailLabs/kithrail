@@ -9,8 +9,8 @@ pub(super) mod review_retry;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Operation {
     Baseline,
-    Benchmark { review: bool },
-    BenchmarkEdits,
+    Benchmark { review: bool, automatic: bool },
+    BenchmarkEdits { automatic: bool },
     Connect,
     Plan { objective: Id, revision: u32 },
     Implement { attempt: Id, score: u32 },
@@ -22,6 +22,16 @@ pub(crate) enum Operation {
     Discover { basis: Id },
 }
 impl Operation {
+    pub(crate) fn idle_benchmark(&self) -> bool {
+        matches!(
+            self,
+            Self::Benchmark {
+                automatic: true,
+                ..
+            } | Self::BenchmarkEdits { automatic: true }
+        )
+    }
+
     fn automatic_guest(&self) -> bool {
         match self {
             Self::Plan { .. }
@@ -35,7 +45,7 @@ impl Operation {
             // model connections keep the inference activity policy.
             Self::Baseline
             | Self::Benchmark { .. }
-            | Self::BenchmarkEdits
+            | Self::BenchmarkEdits { .. }
             | Self::Connect
             | Self::Publish { .. } => false,
         }
@@ -215,9 +225,9 @@ impl Operation {
     pub(crate) fn label(&self) -> &'static str {
         match self {
             Operation::Baseline => "Testing pinned inputs",
-            Operation::Benchmark { review: false } => "Benchmarking local model",
-            Operation::Benchmark { review: true } => "Testing review accuracy",
-            Operation::BenchmarkEdits => "Testing Rust edits",
+            Operation::Benchmark { review: false, .. } => "Benchmarking local model",
+            Operation::Benchmark { review: true, .. } => "Testing review accuracy",
+            Operation::BenchmarkEdits { .. } => "Testing Rust edits",
             Operation::Connect => "Connecting",
             Operation::Plan { .. } => "Planning",
             Operation::Implement { .. } => Self::IMPLEMENTING,
@@ -530,7 +540,8 @@ impl Runtime {
             let rules = state.execution_rules();
             if !rules.enabled
                 || (state.testing_hardware() && !state.trial_active())
-                || state.jobs.len() >= usize::from(rules.slots)
+                || (state.jobs.len() >= usize::from(rules.slots)
+                    && !state.jobs.values().any(|j| j.op.idle_benchmark()))
                 || self.stop.is_cancelled()
             {
                 return Ok(());
@@ -559,6 +570,27 @@ impl Runtime {
         // Compare every waiting objective on the same clock, even if some
         // projects take longer to read. Recheck grants and capacity at use.
         let ranked_at = now();
+        let allow_tests = settings.contribution.idle_benchmarks > 0
+            && active.is_empty()
+            && offer.is_none()
+            && !delayed.contains_key(benchmark::IDLE_SCAN)
+            && self.state.lock().installation.is_none()
+            && settings.contribution.blocked(&h, ranked_at, true).is_none();
+        let mut idle_tests = benchmark::IdleTests::default();
+        // Look for work that would be runnable after yielding this worker,
+        // even when it occupies the only provider or device slot.
+        let testing = active.values().find(|j| j.op.idle_benchmark()).cloned();
+        let mut h = h;
+        if let Some(test) = &testing {
+            active.remove(&test.key);
+            // Simulate releasing the test while ranking. The test may occupy
+            // the very memory the waiting model needs. No work is admitted
+            // against this estimate, even if the test finishes mid-pass.
+            h.free_mib = h
+                .free_mib
+                .saturating_add(test.load(None).memory_mib)
+                .min(h.total_mib);
+        }
         let mut choices = vec![];
         let mut reviews = Map::new();
         let mut coverage = focus::Coverage::default();
@@ -736,6 +768,9 @@ impl Runtime {
                 }
                 let agent = identity(&node, b);
                 if let Some(known) = registered(&v, a, b, &agent) {
+                    if allow_tests {
+                        idle_tests.offer(p, provider, known, grant.trusted);
+                    }
                     roster.ready(b, known);
                     pool.insert(agent, provider.clone());
                 } else {
@@ -1041,6 +1076,10 @@ impl Runtime {
             let Some(pick) = focus.select(&node, ranked_at, &coverage, &choices) else {
                 break;
             };
+            if let Some(test) = &testing {
+                test.token.cancel();
+                return Ok(());
+            }
             let chosen = review_retry::prefer_available(&choices, pick.index, &delayed, ranked_at);
             let switched = chosen != pick.index;
             let (rank, job) = choices.remove(chosen);
@@ -1063,6 +1102,11 @@ impl Runtime {
                 inner.interrupt_trial(None);
                 break;
             }
+            if let Some(test) = inner.jobs.values().find(|j| j.op.idle_benchmark()) {
+                test.token.cancel();
+                // Wait for the worker to unload before reusing its slot.
+                return Ok(());
+            }
             if inner.testing_hardware()
                 || inner.jobs.len() >= usize::from(rules.slots)
                 || inner.jobs.values().any(|j| {
@@ -1070,7 +1114,7 @@ impl Runtime {
                         j.op,
                         Operation::Baseline
                             | Operation::Benchmark { .. }
-                            | Operation::BenchmarkEdits
+                            | Operation::BenchmarkEdits { .. }
                     )
                 })
             {
@@ -1120,6 +1164,9 @@ impl Runtime {
             free -= need.memory_mib;
             disk -= need.disk_mib;
             self.spawn_job(job);
+        }
+        if allow_tests && active.is_empty() && !configuration.is_cancelled() {
+            idle_tests.start(self, &settings, &configuration, free)?;
         }
         Ok(())
     }

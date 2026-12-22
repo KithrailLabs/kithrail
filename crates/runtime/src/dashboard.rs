@@ -278,7 +278,9 @@ impl Runtime {
             } else if jobs.values().any(|j| {
                 matches!(
                     j.op,
-                    Operation::Baseline | Operation::Benchmark { .. } | Operation::BenchmarkEdits
+                    Operation::Baseline
+                        | Operation::Benchmark { .. }
+                        | Operation::BenchmarkEdits { .. }
                 )
             }) {
                 Some("A baseline or benchmark is running on this computer")
@@ -895,6 +897,7 @@ impl Runtime {
             "decision_count":decision_count,"decision_digest":decision_digest,
             "decision_limits":decision_limits
         });
+        dashboard["idle_test_status"] = self.idle_test_status(limits.idle_benchmarks, now())?;
         dashboard["personal_providers"] = json!(["codex", "claude"]);
         dashboard["fit"] = json!(fit);
         dashboard["local_team"] = json!(team);
@@ -961,6 +964,7 @@ impl Runtime {
             let mut next = state.settings.clone();
             next.contribution.slots = config.slots;
             next.contribution.provider_slots = config.provider_slots;
+            next.contribution.idle_benchmarks = config.idle_benchmarks;
             // Changing admission alone must not cancel paid calls, clear
             // retries or replace adapters. Drain excess jobs naturally.
             if next.contribution == config
@@ -970,6 +974,14 @@ impl Runtime {
             {
                 if next.contribution != state.settings.contribution {
                     self.db.set_local("settings", &next)?;
+                    if config.idle_benchmarks < state.settings.contribution.idle_benchmarks {
+                        for job in state.jobs.values().filter(|j| j.op.idle_benchmark()) {
+                            job.token.cancel();
+                        }
+                    }
+                    if config.idle_benchmarks != state.settings.contribution.idle_benchmarks {
+                        state.retry.remove(benchmark::IDLE_SCAN);
+                    }
                     state.configuration.cancel();
                     state.configuration = CancellationToken::new();
                     state.settings = next;

@@ -1336,6 +1336,13 @@ try{
   await click('Resume project');
   await click('Edit limits');
   await dialog().getByLabel('Concurrent jobs').fill('2');
+  const idleTests=dialog().getByLabel('Automatic tests per 24 hours');
+  assert.equal(await idleTests.inputValue(),'0');
+  await idleTests.clear();
+  assert(await idleTests.evaluate(el=>el.validity.valueMissing));
+  await idleTests.fill('25');
+  assert(await idleTests.evaluate(el=>el.validity.rangeOverflow));
+  await idleTests.fill('3');
   for (const provider of ['Codex','Claude','Cursor','Local']) {
     const input=dialog().getByLabel(provider+' agents',{exact:true});
     assert.equal(await input.inputValue(),'1');
@@ -1363,7 +1370,10 @@ try{
   const saved=await rpc({op:'status'});
   assert.deepEqual(saved.contribution.provider_slots,{codex:2,claude:3,cursor:1,local:1});
   assert.equal(saved.contribution.slots,2);
+  assert.equal(saved.contribution.idle_benchmarks,3);
+  assert.deepEqual(saved.idle_test_status,{starts:0,next_slot:null});
   await click('Edit limits');
+  assert.equal(await dialog().getByLabel('Automatic tests per 24 hours').inputValue(),'3');
   assert.equal(await dialog().getByLabel('Codex agents',{exact:true}).inputValue(),'2');
   await dialog().getByText('Guest and model limits').click();
   assert.equal(await dialog().getByLabel('Guest processes').inputValue(),'96');

@@ -679,8 +679,8 @@ impl Runtime {
             let roles = assignment.scoped(&current).skills;
             let allowed = match &job.op {
                 Operation::Connect => true,
-                Operation::BenchmarkEdits => job.local() && roles.contains("implement"),
-                Operation::Benchmark { review } => {
+                Operation::BenchmarkEdits { .. } => job.local() && roles.contains("implement"),
+                Operation::Benchmark { review, .. } => {
                     job.local()
                         && if *review {
                             grant.trusted && roles.contains("review")

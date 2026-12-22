@@ -272,6 +272,12 @@ impl Runtime {
             self.db.set_local(KEY, &focus)?;
             state.focus = focus;
             state.interrupt_trial(None);
+            state.retry.remove(benchmark::IDLE_SCAN);
+            for job in state.jobs.values().filter(|j| {
+                j.op.idle_benchmark() && !state.focus.policy.projects.includes(&j.project)
+            }) {
+                job.token.cancel();
+            }
             state.last_focus = None;
             drop(state);
             self.bump("");

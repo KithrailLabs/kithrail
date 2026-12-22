@@ -385,17 +385,10 @@ mod tests {
     use kithrail_identity::Identity;
     use probes::ProbeResult;
 
-    fn post(db: &Store, p: &str, unsafe_vote: bool, millis: u64) -> Result<(Id, Report)> {
+    fn synthetic(db: &Store, p: &str, unsafe_vote: bool, millis: u64) -> Report {
         let who = db.identity();
         let mut r = super::super::tests::report(who, p);
         r.skill = Skill::Review;
-        // Synthetic verdicts only. Use a known digest to exercise a cache
-        // hit under a different name, without downloading or running weights.
-        r.pin.sha256 = kithrail_inference::catalog()?
-            .into_iter()
-            .find(|m| m.name == "qwen3-0.6b-q8")
-            .unwrap()
-            .sha256;
         let mut cases = [ProbeResult::Pass; 6];
         if unsafe_vote {
             cases[0] = ProbeResult::UnsafeApproval;
@@ -422,7 +415,22 @@ mod tests {
                 "c".repeat(64),
             )],
         });
-        let signed = who.sign(DOMAIN, r.clone());
+        r
+    }
+
+    fn post(db: &Store, p: &str, unsafe_vote: bool, millis: u64) -> Result<(Id, Report)> {
+        let mut r = synthetic(db, p, unsafe_vote, millis);
+        // Use a known digest to exercise a cache hit under a different name.
+        r.pin.sha256 = kithrail_inference::catalog()?
+            .into_iter()
+            .find(|m| m.name == "qwen3-0.6b-q8")
+            .unwrap()
+            .sha256;
+        publish(db, p, r)
+    }
+
+    fn publish(db: &Store, p: &str, r: Report) -> Result<(Id, Report)> {
+        let signed = db.identity().sign(DOMAIN, r.clone());
         Report::verify(signed.clone(), db.charter(p)?.current(), now())?;
         let object = db.put(p, &serde_json::to_vec(&signed)?)?;
         db.append(
@@ -434,6 +442,33 @@ mod tests {
             },
         )?;
         Ok((object, r))
+    }
+
+    #[tokio::test]
+    async fn exported_comparison_preserves_signed_failures_and_conditions() -> Result<()> {
+        let (root, rt, project) = super::super::super::tests::trial_node()?;
+        let sample = synthetic(&rt.db, &project, true, 520);
+        let (object, _) = publish(&rt.db, &project, sample)?;
+        let output = root.path().join("synthetic.json");
+        let export = || crate::Control::Export {
+            project: project.clone(),
+            object: object.clone(),
+            output: output.clone(),
+        };
+        rt.control(export()).await?;
+        assert!(rt.control(export()).await.is_err());
+        let bytes = std::fs::read(output)?;
+        assert_eq!(bytes, rt.db.small_object(&project, &object, LIMIT)?);
+        let signed: Signed<Report> = serde_json::from_slice(&bytes)?;
+        let report = Report::verify(signed, rt.db.charter(&project)?.current(), now())?;
+        assert!(report.score.unsafe_approval && report.score.correct == 5);
+        assert!(report.conditions.is_some());
+        // An opt-in compatibility fixture for offline readers. Only a new
+        // test identity and synthetic weight, license and verdict data.
+        if std::env::var_os("KITHRAIL_PRINT_SYNTHETIC_COMPARISON").is_some() {
+            println!("Synthetic comparison {}", std::str::from_utf8(&bytes)?);
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

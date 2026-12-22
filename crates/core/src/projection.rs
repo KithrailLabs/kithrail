@@ -154,6 +154,8 @@ pub enum Gate {
     Adopted,
 }
 
+pub const REVIEW_EVIDENCE_BYTES: usize = 8192;
+
 pub fn review_evidence(work: &Work, reason: &str) -> bool {
     let normalize = |s: &str| {
         s.chars()
@@ -163,7 +165,7 @@ pub fn review_evidence(work: &Work, reason: &str) -> bool {
     };
     let text = normalize(reason);
     text.chars().count() >= 16
-        && reason.len() <= 8192
+        && reason.len() <= REVIEW_EVIDENCE_BYTES
         && crate::substantive(reason)
         && std::iter::once(&work.title)
             .chain(&work.criteria)

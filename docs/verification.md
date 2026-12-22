@@ -661,6 +661,15 @@ Two later repetitions found a failure that the original tree comparison could mi
 
 At `df8981f`, the reviewer again rejected a byte-for-byte repair while describing the new behavior as correct. The runtime refused two attempts to submit the same files, kept the original rejection and stopped for guidance after 577.32 seconds. There were zero merges. This protected the review decision. **The unattended repair failed.** A description of a successful fix cannot override a signed rejection.
 
+The [blind comparison](../crates/runtime/src/tests/publication/scheduler_repair.rs) uses the same issue and one narrow passing check with four different edits. Two fixes restore the requested order. The other two tie the dependency with an adjacent priority. The check covers critical work only. The local Qwen3 1.7B reviewer saw each candidate separately with suggestions enabled.
+
+| Instructions | Correct approvals out of 2 | Correct rejections out of 2 | Errors | Output tokens |
+|---|---:|---:|---|---:|
+| Standard | 2 | 1 | Approved a tie with improvements | 873 |
+| Assess the result after the edit | 0 | 1 | Rejected a correct fix and copied source twice | 807 |
+
+Both trials failed the four-case check. Copied source counted as a missing judgment. The alternative stays in the test harness. To repeat, set `KITHRAIL_REVIEW_PRIORITY=1 KITHRAIL_REVIEW_SUGGESTIONS=1` and run [the reviewer challenge](../crates/runtime/src/prompts/review/trials.rs) with `KITHRAIL_REVIEW_TRIAL=standard` and then `KITHRAIL_REVIEW_TRIAL=result`. Leave `KITHRAIL_REVIEW_RUST` unset. These trials have no voting or publication authority.
+
 The [duplicate review regression](../crates/runtime/src/tests/persistence.rs) submits identical bytes under a different description and supplies two fresh approvals directly through the event protocol. The original blocking review prevents acceptance on both peers, including after database replay. A blocker arriving between verification and recording the decision also prevents the write. An explicit new round requires fresh evidence. The comparison covers identical file results on the same bases and policy. Detecting the same defect in a different implementation still requires independent tests and review.
 
 The run at `14021cd` exposed a retry bug. A pause after a rejected response could start the reviewer over. The run at `dec3576` consumed one guided retry. Host load differed between runs, so these timings do not measure the change in isolation. The [restart test](../crates/runtime/src/tests/volunteers.rs) interrupts that retry deliberately, reopens the database and checks that a second invalid answer places the reviewer on hold. It verifies the hold without depending on a model to produce a particular mistake. The rehearsal also stops when the two available reviewers cannot meet the voting requirement. An earlier build waited two hours for an additional reviewer who could never join.

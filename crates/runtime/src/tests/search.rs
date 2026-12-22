@@ -76,6 +76,10 @@ impl Provider for SearchWorker {
                 "missing independent ordering and timing results"
             );
             ensure!(
+                data.get("paths").is_none(),
+                "review exposed the file inventory"
+            );
+            ensure!(
                 !p.prompt.contains("Both protected checks"),
                 "a prior review leaked"
             );
@@ -380,6 +384,15 @@ async fn exercise(exchange: Option<&Path>) -> Result<()> {
     assert_eq!(c.gate(v.epoch, &v.spec), Gate::Rejected);
     assert_eq!(c.failures().count(), 1);
     assert!(c.reviews[&agents[1]].blocking);
+    let rejection = &c.reviews[&agents[1]];
+    assert_eq!(rejection.reruns.len(), 2);
+    assert!(rejection.evidence.contains("1 of 2 checks."));
+    assert!(
+        rejection
+            .evidence
+            .contains("Stable order failed for station0")
+    );
+    assert!(!rejection.evidence.contains("p95"));
     assert!(v.review_accuracy(c, &agents[1]).is_none());
     assert!(owner.verify(&v, c).is_err());
     assert!(attested(&owner).is_err());

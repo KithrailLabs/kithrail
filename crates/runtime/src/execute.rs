@@ -1689,11 +1689,7 @@ impl Runtime {
             results
         };
         let t = &v.tasks[&c.task];
-        let max = self.settings().max_tokens.min(1024);
-        let mut data = self.context(job, v, &t.work.title, &tree, max).await?;
-        let budget = text_budget(job.provider.as_ref().unwrap().binding(), max);
-        let turns = usize::from(self.settings().max_generations);
-        let mut failed = false;
+        let mut failures = vec![];
         let mut details = vec![];
         let mut reruns = vec![];
         let mut images = vec![];
@@ -1721,36 +1717,45 @@ impl Runtime {
                 passed,
                 proof,
             });
-            failed |= !passed;
-            let output = match verdict {
-                Err(problem) if report.status == 0 => problem.to_string(),
-                _ => report
-                    .stdout
-                    .chars()
-                    .chain(report.stderr.chars())
-                    .take(500)
-                    .collect::<String>(),
-            };
-            details.push(json!({"check":report.check,"passed":passed,"output":output}));
+            if let Err(problem) = verdict {
+                failures.push(
+                    report
+                        .failure_excerpt(&v.spec, &c.artifact)
+                        .unwrap_or_else(|| format!("{} · {problem}", report.check)),
+                );
+                continue;
+            }
+            let (output, stderr) = feedback::review_outputs(&report.stdout, &report.stderr);
+            let mut detail = json!({"check":report.check,"passed":passed,"output":output});
+            if !stderr.is_empty() {
+                detail["stderr"] = json!(stderr);
+            }
+            details.push(detail);
         }
-        if !resumed && !failed {
-            slot.save(&self.db, &reruns)?;
-        }
-        data["criteria"] = json!(t.work.criteria);
-        data["task"] = json!(t.work.title);
-        if v.spec.repos.is_empty() {
-            prepare_document(v, t, &mut data);
-        }
-        data["reproduction"] = json!(details);
-        // No other review, author identity or votes are supplied to the model.
-        let assessment = if failed {
+        // A failing independent rerun needs neither a model nor retrieval.
+        // Save every report, including successes, in the signed reruns.
+        let assessment = if !failures.is_empty() {
             Assessment {
                 approve: false,
                 blocking: true,
                 suggestion: None,
-                evidence: format!("An independent rerun failed. {}", data["reproduction"]),
+                evidence: feedback::blocked_checks(&failures, reruns.len()),
             }
         } else {
+            if !resumed {
+                slot.save(&self.db, &reruns)?;
+            }
+            // No other review, author identity or votes are supplied to the model.
+            let max = self.settings().max_tokens.min(1024);
+            let mut data = self.context(job, v, &t.work.title, &tree, max).await?;
+            let budget = text_budget(job.provider.as_ref().unwrap().binding(), max);
+            let turns = usize::from(self.settings().max_generations);
+            data["criteria"] = json!(t.work.criteria);
+            data["task"] = json!(t.work.title);
+            if v.spec.repos.is_empty() {
+                prepare_document(v, t, &mut data);
+            }
+            data["reproduction"] = json!(details);
             let parts = cs.review_parts(&tree, budget / 2, turns).await?;
             let count = parts.len();
             let mut notes = vec![];

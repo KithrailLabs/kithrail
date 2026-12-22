@@ -299,6 +299,12 @@ pub fn review_code(data: &Value, max_tokens: u32) -> Result<Readings> {
         .map(normalized)
         .collect();
     let mut input = data.clone();
+    // The read-only reviewer has no file tools. An alphabetical prefix
+    // of the repository is neither a complete inventory nor evidence.
+    // Keep the actual patch, pinned excerpts and repository scope.
+    if let Some(fields) = input.as_object_mut() {
+        fields.remove("paths");
+    }
     input["change"] = json!(change);
     let mut outputs = vec![];
     for check in input["reproduction"].as_array().into_iter().flatten() {
@@ -306,9 +312,13 @@ pub fn review_code(data: &Value, max_tokens: u32) -> Result<Readings> {
             check["passed"] == true,
             "failed reruns must block the change"
         );
-        if let Some(output) = check["output"].as_str() {
-            outputs.push(output.to_owned());
+        // Normalize the two streams together when checking a reply, so
+        // copying either stream or both in order is still just a recap.
+        let mut output = check["output"].as_str().unwrap_or_default().to_owned();
+        if let Some(stderr) = check["stderr"].as_str() {
+            output.push_str(stderr);
         }
+        outputs.push(output);
     }
     let ids = (1..=excerpts.len()).collect::<Vec<_>>();
     let schema = object(json!({
@@ -340,6 +350,32 @@ mod tests {
         "Both test cases were checked and the total time was below the stated limit.";
     const OBSERVATION: &str =
         "Subtracting one from an empty list now returns zero because the operation saturates.";
+
+    #[test]
+    fn review_retains_the_real_scope_and_does_not_accept_a_warning_as_evidence() -> Result<()> {
+        let data = json!({
+            "paths":["repo/irrelevant.rs"],
+            "repositories":[{"name":"repo","writable":["seats.rs"]}],
+            "source":{"files":[{"path":"repo/seats.rs","start":1,"body":"fn available() {}"}]},
+            "change":"repo/seats.rs\n+fn available() -> u32 { 0 }",
+            "reproduction":[{"check":"capacity","passed":true,"output":"2","stderr":RESULT}]
+        });
+        let request = review_code(&data, 512)?;
+        let shown: Value = serde_json::from_str(&request.prompt.prompt)?;
+        assert!(shown.get("paths").is_none());
+        assert_eq!(data["paths"][0], "repo/irrelevant.rs");
+        for field in ["repositories", "source", "reproduction"] {
+            assert_eq!(shown[field], data[field]);
+        }
+        for evidence in [RESULT.to_owned(), format!("2\n{RESULT}")] {
+            let reply = json!({"verdict":"approve","source_line":1,"evidence":evidence});
+            assert_eq!(
+                request.decode(&reply.to_string()).err(),
+                Some(ReviewProblem::CopiedCheck)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn retry_explains_only_the_evidence_problem_and_never_supplies_a_vote() -> Result<()> {

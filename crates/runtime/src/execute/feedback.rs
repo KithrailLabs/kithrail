@@ -7,17 +7,55 @@ const OBSERVATION_CHARS: usize = 512;
 /// Keep the conclusion when a review first describes what already works.
 /// This is a prompt excerpt only. Never change a vote or its signed evidence.
 fn observation(evidence: &str) -> String {
-    const OPENING: usize = 128;
+    excerpt(evidence, OBSERVATION_CHARS)
+}
+
+fn excerpt(evidence: &str, limit: usize) -> String {
     const GAP: &str = " […] ";
     let length = evidence.chars().count();
-    if length <= OBSERVATION_CHARS {
+    if length <= limit {
         return evidence.to_owned();
     }
-    let tail = OBSERVATION_CHARS - OPENING - GAP.chars().count();
-    let mut excerpt: String = evidence.chars().take(OPENING).collect();
+    if limit < 8 {
+        return evidence.chars().take(limit).collect();
+    }
+    let opening = limit / 4;
+    let tail = limit - opening - GAP.chars().count();
+    let mut excerpt: String = evidence.chars().take(opening).collect();
     excerpt.push_str(GAP);
     excerpt.extend(evidence.chars().skip(length - tail));
     excerpt
+}
+
+/// A successful rerun can still emit warnings. Keep the streams separate
+/// and reserve part of the existing budget for each. Preserve a short
+/// stream verbatim and give any spare space to the other one.
+pub(super) fn review_outputs(stdout: &str, stderr: &str) -> (String, String) {
+    const LIMIT: usize = 500;
+    let available = LIMIT.saturating_sub(stdout.chars().count());
+    let errors = stderr.chars().count().min(available.max(LIMIT / 3));
+    (excerpt(stdout, LIMIT - errors), excerpt(stderr, errors))
+}
+
+/// Copy only failed diagnostics into the vote. A list of passing logs could
+/// otherwise exceed the evidence byte limit and prevent a signed rejection.
+/// All reruns are attached separately and remain available for inspection.
+pub(super) fn blocked_checks(failures: &[String], total: usize) -> String {
+    const MORE: &str = "\n[…] See the full rerun reports in Reviews.";
+    let mut message = format!(
+        "Independent reruns failed on {} of {total} checks.",
+        failures.len()
+    );
+    for failure in failures {
+        message.push('\n');
+        message.push_str(failure);
+        if message.len() > REVIEW_EVIDENCE_BYTES {
+            truncate(&mut message, REVIEW_EVIDENCE_BYTES - MORE.len());
+            message.push_str(MORE);
+            break;
+        }
+    }
+    message
 }
 
 fn review_finding(evidence: &str) -> String {
@@ -321,6 +359,48 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_failed_runs_still_fit_a_signed_blocking_review() -> Result<()> {
+        let title = "Restore equal age ordering in the work queue.";
+        let work = issue_plan(title, &rules(title), &kithrail_project::example()?.0)?.remove(0);
+        let failures = vec![format!("priority check exited 1\n{}", "🚉".repeat(700)); 6];
+        let evidence = blocked_checks(&failures, 12);
+        assert!(review_evidence(&work, &evidence));
+        assert!(evidence.contains("6 of 12 checks.\npriority check exited 1"));
+        assert!(evidence.ends_with("See the full rerun reports in Reviews."));
+        let short = blocked_checks(&["Priority tie detected.".to_owned()], 2);
+        assert!(short.ends_with("1 of 2 checks.\nPriority tie detected."));
+        Ok(())
+    }
+
+    #[test]
+    fn review_excerpts_keep_both_streams_under_one_limit() {
+        let out = format!("First task\n{}\nAll checks finished", "英".repeat(700));
+        let err = format!("First warning\n{}\nLast warning", "🚉".repeat(600));
+        for (a, b) in [
+            (out.as_str(), err.as_str()),
+            (out.as_str(), "warn"),
+            ("2", err.as_str()),
+            ("", err.as_str()),
+            (out.as_str(), ""),
+        ] {
+            let (x, y) = review_outputs(a, b);
+            assert_eq!(x.chars().count() + y.chars().count(), 500);
+            for (original, shown) in [(a, x), (b, y)] {
+                if original.chars().count() <= 166 {
+                    assert_eq!(shown, original);
+                } else {
+                    assert!(shown.contains(" […] "));
+                    assert!(shown.starts_with(original.lines().next().unwrap()));
+                    assert!(shown.ends_with(original.lines().next_back().unwrap()));
+                }
+            }
+        }
+        assert_eq!(review_outputs("200\n", ""), ("200\n".into(), String::new()));
+        let exact = "🚉".repeat(499);
+        assert_eq!(review_outputs(&exact, "x"), (exact, "x".into()));
+    }
 
     #[test]
     fn compare_file_results_independently_of_submission_order() {

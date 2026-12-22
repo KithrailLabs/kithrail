@@ -5,6 +5,7 @@ use super::*;
 use kithrail_project::ChangeSet;
 use kithrail_publisher::{Enrollment, Forge, Protection, Status};
 use std::{collections::BTreeSet, fs, sync::atomic::AtomicUsize};
+mod independent;
 mod scheduler_repair;
 pub(crate) use scheduler_repair::priority_examples;
 
@@ -330,6 +331,18 @@ async fn model_driven_publication_from_an_issue_on_kithrail_itself() -> Result<(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "four loopback operators, four CPU models, pinned Kithrail source and private guests"]
+async fn model_driven_issue_with_separate_validation_and_review() -> Result<()> {
+    automatic_exercise(Scenario::Independent { exchange: false }).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "driven by the optional Network fixture with a private observation exchange"]
+async fn model_driven_issue_during_optional_outage() -> Result<()> {
+    automatic_exercise(Scenario::Independent { exchange: true }).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "three local peers, pinned registry downloads, four CPU models and six-crate Rust guests"]
 async fn model_driven_repair_of_kithrail_scheduler() -> Result<()> {
     automatic_exercise(Scenario::Repair).await
@@ -340,6 +353,7 @@ enum Scenario {
     Single,
     Distributed,
     AddTest,
+    Independent { exchange: bool },
     Repair,
 }
 
@@ -476,8 +490,12 @@ fn closed_review_roster_distinguishes_missing_evidence_from_a_split() -> Result<
 
 async fn automatic_exercise(scenario: Scenario) -> Result<()> {
     let distributed = scenario != Scenario::Single;
-    let own_source = matches!(scenario, Scenario::AddTest | Scenario::Repair);
+    let grouped = matches!(scenario, Scenario::Independent { .. });
+    let own_source = grouped || matches!(scenario, Scenario::AddTest | Scenario::Repair);
     let repair = scenario == Scenario::Repair;
+    // On ordinary teams the validator can be the first reviewer. Use a
+    // dedicated device without model access for the public review policy.
+    let first_reviewer = if grouped { 2 } else { 1 };
     let base = PathBuf::from(std::env::var("KITHRAIL_PUBLICATION_WEIGHTS")?);
     let tmp = tempfile::tempdir()?;
     let repo = tmp.path().join("original");
@@ -505,7 +523,7 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
     let original = git(&repo, &["rev-parse", "HEAD"])?;
     let project_source = spec.repos[0].name.clone();
     let path = match scenario {
-        Scenario::AddTest => THREAD_TEST,
+        Scenario::AddTest | Scenario::Independent { .. } => THREAD_TEST,
         Scenario::Repair => scheduler_repair::FILE,
         _ => "boarding.py",
     };
@@ -513,7 +531,7 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
     spec.repos[0].remote = format!("fixture/{project_source}");
     spec.publish = true;
     let mut peers = Vec::new();
-    for i in 0..(if distributed { 3 } else { 1 }) {
+    for i in 0..(if distributed { first_reviewer + 2 } else { 1 }) {
         let dir = tmp.path().join(format!("device-{i}"));
         fs::create_dir(&dir)?;
         let db = Store::open(dir.join("db"), Identity::generate())?;
@@ -526,7 +544,9 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
     }
     let rt = &peers[0];
     let project = rt.db.create(spec.clone())?;
-    rt.db.change_policy(&project, |p| p.allow_publish = true)?;
+    if !grouped {
+        rt.db.change_policy(&project, |p| p.allow_publish = true)?;
+    }
     for receiver in &peers[1..] {
         let ticket = rt.db.invite(
             &project,
@@ -539,6 +559,9 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
             3600,
         )?;
         receiver.db.join(&rt.db.identity().id(), &ticket)?;
+    }
+    if grouped {
+        independent::configure(&peers, &project)?;
     }
     let catalog = kithrail_inference::catalog()?;
     // Compare two verified rosters without giving an author a review seat.
@@ -596,8 +619,8 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
         for (name, role, device) in [
             ("qwen3-0.6b-q8", "classify", 0),
             (author, "implement", 0),
-            ("qwen3-1.7b-q8", "review", 1),
-            (independent, "review", 2),
+            ("qwen3-1.7b-q8", "review", first_reviewer),
+            (independent, "review", first_reviewer + 1),
         ] {
             if distributed && i != device {
                 continue;
@@ -625,13 +648,15 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
             scheduler_repair::prepare(node, &project, i).await?;
         }
         if i == 0 {
-            enroll(rt, &project, &repo, path, distributed)?;
+            if !grouped {
+                enroll(rt, &project, &repo, path, distributed)?;
+            }
             if distributed {
                 let preview = rt.preview_share(&project, None, "", 0).await?;
                 ensure!(
                     preview["recipients"]
                         .as_array()
-                        .is_some_and(|r| r.len() == 2),
+                        .is_some_and(|r| r.len() == peers.len() - 1),
                     "unexpected recipients"
                 );
                 rt.share(&project, preview["id"].as_str()).await?;
@@ -648,9 +673,15 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
             } else {
                 include_str!("../../../../examples/kithrail-regression.txt").trim()
             },
+            !grouped,
         )
         .await?;
     }
+    let observation = if let Scenario::Independent { exchange } = scenario {
+        Some(independent::Observation::begin(rt, &project, exchange).await?)
+    } else {
+        None
+    };
     let mut services = vec![tokio::spawn(rt.clone().run())];
     let deadline = match scenario {
         Scenario::Single => 1800,
@@ -671,6 +702,7 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
         }).await?; }
         let mut last=String::new();
         let mut shown=false;
+        let mut proposed=None;
         let mut diagnosed=repair.then(|| scheduler_repair::Diagnostics::new(&repo)).transpose()?;
         let mut reviews=ReviewProgress::default();
         loop {
@@ -694,10 +726,20 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
             // the isolated nodes cannot see each other's memory reservations.
             // Only availability changes. Each node chooses all of its own work.
             if distributed && ((services.len()==1 && !v.candidates.is_empty())||
-                (services.len()==2 && v.candidates.values().any(|c|!c.reviews.is_empty()))) {
+                (grouped && services.len()==2 && v.candidates.values().any(|c| c.gate(v.epoch,&v.spec)==Gate::Review))||
+                (services.len()==first_reviewer+1 && v.candidates.values().any(|c|!c.reviews.is_empty()))) {
                 let index=services.len();
                 println!("{}s peer {index} became available",start.elapsed().as_secs());
                 services.push(tokio::spawn(peers[index].clone().run()));
+            }
+            // Leave the fixture unenrolled until all four operators have
+            // observed the proposal. A passing proposal is not a Git receipt.
+            if let Some(observation) = &observation && proposed.is_none()
+                && let Some(c) = v.candidates.values().find(|c| c.gate(v.epoch, &v.spec)==Gate::Approved)
+                && observation.proposal(&peers, &v, c)?
+            {
+                proposed = Some(c.id.clone());
+                enroll(rt, &project, &repo, path, true)?;
             }
             if let Some(c)=v.candidates.values().find(|c|c.published){
                 let forge=rt.test_publisher.get().unwrap();
@@ -738,7 +780,11 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
                 ensure!(git(&repo,&["rev-parse","HEAD"])?==original && git(&repo,&["status","--porcelain"])?.is_empty(),
                     "the input checkout changed");
                 ensure!(status["accounts"].as_object().is_some_and(|a|a.is_empty()),"unexpected account");
-                if distributed { verify_consensus(&peers,&v,c,&proofs).await?; }
+                if distributed { verify_consensus(&peers,&v,c,&proofs,first_reviewer).await?; }
+                if let Some(observation) = &observation {
+                    ensure!(proposed.as_ref() == Some(&c.id), "a different proposal was published");
+                    observation.record(&peers,&v,c,Delivery::Integrated)?;
+                }
                 println!("Published {} once with {} fresh checks and {} reviewers. Git and the replayed snapshot match.",
                     c.receipts[0].merge,proofs.len(),c.reviews.len());
                 break;
@@ -767,6 +813,7 @@ async fn verify_consensus(
     v: &View,
     c: &Candidate,
     proofs: &BTreeSet<&Id>,
+    first_reviewer: usize,
 ) -> Result<()> {
     let publisher = &peers[0];
     let reviewer_nodes: BTreeSet<_> = c
@@ -775,7 +822,11 @@ async fn verify_consensus(
         .map(|id| v.agents[id].node.clone())
         .collect();
     ensure!(
-        reviewer_nodes == peers[1..].iter().map(|p| p.db.identity().id()).collect()
+        reviewer_nodes
+            == peers[first_reviewer..]
+                .iter()
+                .map(|p| p.db.identity().id())
+                .collect()
             && c.validator.as_ref() == Some(&peers[1].db.identity().id())
             && c.authors
                 .iter()
@@ -819,7 +870,7 @@ async fn verify_consensus(
                 {
                     ensure!(
                         replica.state(&replica.tasks[&c.task], now()) == State::Completed,
-                        "reviewer did not complete the task"
+                        "peer did not complete the task"
                     );
                     let result=receiver.outcome(&v.project,Some(&v.tasks[&c.task].objective),None)?;
                     ensure!(result["status"]=="integrated" && result["deployment"]=="unobserved"
@@ -832,7 +883,7 @@ async fn verify_consensus(
                         .await?;
                     ensure!(
                         kithrail_project::blob_hash(&bytes) == expected,
-                        "reviewer replay differs from Git"
+                        "peer replay differs from Git"
                     );
                     ensure!(
                         receiver.db.allowances()?.is_empty(),
@@ -846,10 +897,11 @@ async fn verify_consensus(
         Ok::<_, anyhow::Error>(())
     })
     .await
-    .context("reviewers did not receive the receipt and evidence automatically")??;
+    .context("peers did not receive the receipt and evidence automatically")??;
     forge.verify_result(v, c)?;
     println!(
-        "All three peers agree on the validated Git revision, approvals, proof objects and unique merge after losing its response."
+        "All {} peers agree on the validated Git revision, approvals, proof objects and unique merge after losing its response.",
+        peers.len()
     );
     Ok(())
 }

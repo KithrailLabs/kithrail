@@ -724,6 +724,7 @@ mod activity;
 mod allocation;
 mod backlog;
 mod coverage;
+mod exchange;
 mod feedback;
 mod idle_benchmarks;
 mod mixed;
@@ -900,7 +901,7 @@ async fn correction_trial(exercise: Exercise) -> Result<()> {
     }
     let text = "Set the express service destination to downtown.";
     if from_issue {
-        crate::intake::tests::submit_fixture(owner, &p, text).await?;
+        crate::intake::tests::submit_fixture(owner, &p, text, true).await?;
     } else {
         owner.event(
             &p,

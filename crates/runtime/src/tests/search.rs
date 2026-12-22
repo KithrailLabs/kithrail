@@ -1,6 +1,7 @@
 //! End-to-end acceptance of a rejected optimization, its correction, and
 //! evidence recovery. Real guests and authenticated sync. The model replies
 //! and one dishonest passing validation are deterministic test inputs.
+use super::exchange::{signal, write};
 use super::persistence::{numeric, open, plan, profile, sync};
 use super::*;
 use kithrail_isolation::Report;
@@ -198,47 +199,8 @@ async fn search_rejection_credit_handoff_and_recovery() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
 #[ignore = "driven by the optional Kithrail Network handoff test, using private guests and a local CPU model"]
 async fn verified_search_during_optional_outage() -> Result<()> {
-    let exchange = PathBuf::from(
-        std::env::var_os("KITHRAIL_TEST_OBSERVATIONS").context("run the Network handoff test")?,
-    );
-    let meta = exchange.symlink_metadata()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            meta.permissions().mode() & 0o077 == 0,
-            "expected a private exchange directory"
-        );
-    }
-    #[cfg(windows)]
-    kithrail_windows::check_private(&exchange, true)?;
-    ensure!(
-        meta.is_dir() && exchange.read_dir()?.next().is_none(),
-        "expected an empty, private exchange directory"
-    );
+    let exchange = super::exchange::directory()?;
     exercise(Some(&exchange)).await
-}
-
-fn write(dir: &Path, file: &str, data: &Value) -> Result<()> {
-    use std::io::Write;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(&serde_json::to_vec(data)?)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(dir.join(file))?;
-    Ok(())
-}
-
-async fn signal(dir: &Path, file: &str) -> Result<String> {
-    let path = dir.join(file);
-    tokio::time::timeout(Duration::from_secs(120), async {
-        while !path.try_exists()? {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let meta = path.symlink_metadata()?;
-        ensure!(meta.is_file() && meta.len() <= 64, "invalid test message");
-        Ok::<_, anyhow::Error>(fs::read_to_string(path)?)
-    })
-    .await?
 }
 
 async fn exercise(exchange: Option<&Path>) -> Result<()> {

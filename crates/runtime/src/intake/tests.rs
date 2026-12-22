@@ -530,7 +530,12 @@ async fn withdrawal_while_reading_cannot_enqueue_late_reports() -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn submit_fixture(rt: &Runtime, p: &str, title: &str) -> Result<()> {
+pub(crate) async fn submit_fixture(
+    rt: &Runtime,
+    p: &str,
+    title: &str,
+    follow_ups: bool,
+) -> Result<()> {
     let mut api = Fake::default();
     let v = rt.access(p)?;
     let repo = &v.spec.repos[0];
@@ -542,6 +547,7 @@ pub(crate) async fn submit_fixture(rt: &Runtime, p: &str, title: &str) -> Result
     api.reports[0]["body"] = json!(body);
     let scope = || IntakeRequest {
         repository: Some(repo.name.clone()),
+        follow_ups,
         ..options()
     };
     let preview = rt.configure_source(p, scope(), None, &api).await?;
@@ -549,8 +555,8 @@ pub(crate) async fn submit_fixture(rt: &Runtime, p: &str, title: &str) -> Result
     rt.configure_source(p, scope(), Some(approval), &api)
         .await?;
     rt.check_source(p, false, &api).await?;
-    // Long CPU rehearsals still use the real follow-up loop. Do not let
-    // that loop query an outside service for the fictional repository.
+    // Long CPU rehearsals use the real intake loop. Do not let that
+    // loop query an outside service for the fictional repository.
     let mut cursor = rt
         .db
         .local::<Cursor>(&key(p))?

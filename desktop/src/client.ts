@@ -285,6 +285,7 @@ export interface Snapshot {
   model_trials?:Trials|null;
   fit?:MapOf<Fit>;
   compact:boolean;focus:string|null;passed_checks:MapOf<number>;
+  task_guidance?:{task:string;round:number;text:string}|null;
   cargo?:CargoLayer|null;package_bytes?:number;
   diagnostic_wait?:{guest:string|null;graphics:string|null};
   installation?:{kind:'models'|'cargo'|'guest'|'snapshot'|'ollama'|'model_test'|'trial';id:string;project:string;model:string;phase:'godot'|'blender'|'preparing'|'downloading'|'verifying'|'finalizing'|'copying'|'testing';index:number;count:number;received:number;total:number}|null;

@@ -110,7 +110,9 @@ export class Workspace {
   chat(channel:Channel) {this.channel=channel;this.navigate('Communications');}
   open(kind:Dialog,id='') {
     this.issue='';this.notice='';this.modal={kind,id};
-    if (this.data?.compact && this.data.focus!==id && ['task','review','permit'].includes(kind)) void this.refresh();
+    if (this.data && this.data.focus!==id &&
+        ((kind==='task' && (this.view?.tasks[id]?.round??0)>0) ||
+         (this.data.compact && ['task','review','permit'].includes(kind)))) void this.refresh();
   }
   close() {this.modal=null;this.issue='';}
   notify(msg:string) {

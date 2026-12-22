@@ -36,18 +36,23 @@ fn factual(title: &str) -> bool {
 }
 fn unnumbered(data: &Value) -> bool {
     let contains = |s: &str| s.chars().any(|c| c.is_numeric());
-    if ["vision", "objective", "discussion", "memory"]
-        .iter()
-        .any(|k| {
-            if *k == "memory" {
-                data[*k]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|hit| contains(&hit["text"].to_string())))
-            } else {
-                contains(&data[*k].to_string())
-            }
-        })
-        || contains(&data["task"]["title"].to_string())
+    if [
+        "vision",
+        "objective",
+        "discussion",
+        "memory",
+        "maintainer_guidance",
+    ]
+    .iter()
+    .any(|k| {
+        if *k == "memory" {
+            data[*k]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|hit| contains(&hit["text"].to_string())))
+        } else {
+            contains(&data[*k].to_string())
+        }
+    }) || contains(&data["task"]["title"].to_string())
         || contains(&data["task"]["criteria"].to_string())
     {
         return false;
@@ -409,6 +414,9 @@ pub fn draft(data: &Value, max_tokens: u32, local: bool) -> Prompt {
     if !objective.is_empty() && !objective.contains(title) && !(constrained && independent) {
         prompt.push_str(&format!("Background goal: {objective}\n"));
     }
+    if let Some(guidance) = data.get("maintainer_guidance") {
+        prompt.push_str(&format!("Current round guidance: {guidance}\n"));
+    }
     // Keep the small model on the current assignment for a brief notice.
     // Preserve the full context for integration, corrections and review.
     if (!constrained || !concise || !data["rewrite"].is_null())
@@ -717,6 +725,7 @@ pub fn review_document(data: &Value, max: u32) -> Result<Readings> {
         "accepted_prerequisites",
         "memory",
         "review_guidance",
+        "maintainer_guidance",
     ] {
         if !data[key].is_null() && data[key].as_array().is_none_or(|a| !a.is_empty()) {
             input[key] = data[key].clone();

@@ -1339,6 +1339,27 @@ try{
   await navigate('Memory');
   await page.getByLabel('Search project memory').fill('acyclic');
   await page.getByText('Route graph',{exact:true}).first().waitFor();
+  const guidance=process.env.KITHRAIL_TEST_VALIDATION==='1'?'Check the <station> label at the last stop.':null;
+  if(guidance){
+    // Record a real signed instruction on the disposable project. It
+    // must appear only on the addressed task and render as plain text.
+    const project=initial.view.project;
+    const reason=guidance;
+    await rpc({op:'reopen',project,task:linkedTask,round:0,accepted:null,reason});
+    const focused=await rpc({op:'status',project,focus:linkedTask});
+    assert.deepEqual(focused.task_guidance,{task:linkedTask,round:1,text:reason});
+    await navigate('Task board');
+    await page.getByText('Plan express services',{exact:true}).click();
+    await dialog().getByText('Maintainer guidance for this round').waitFor();
+    await dialog().getByText(reason,{exact:true}).waitFor();
+    assert.equal(await dialog().locator('station').count(),0);
+    await capture('task-guidance');
+    await click('Close');
+    await page.getByText('Specify station connections',{exact:true}).click();
+    await dialog().getByText('Acceptance criteria',{exact:true}).waitFor();
+    assert.equal(await dialog().getByText(reason,{exact:true}).count(),0);
+    await click('Close');
+  }
   await navigate('Organization');
   await capture('project');
   await click('Revise');
@@ -1564,7 +1585,8 @@ try{
   assert.equal(before.contribution.enabled,false);
   assert.equal(before.contribution.slots,2);
   assert.equal(before.view.paused,false);
-  assert.equal(before.view.messages.length,3);
+  assert.equal(before.view.messages.length,guidance?4:3);
+  if(guidance)assert.equal(before.view.messages[3].text,guidance);
   assert.equal(before.view.messages[2].reply_to,before.view.messages[1].id);
   assert.equal(before.view.messages[2].round,0);
   assert.equal(Object.keys(before.view.knowledge).length,1);
@@ -1575,6 +1597,11 @@ try{
   assert.deepEqual(await start(),device);
   const after=await rpc({op:'status'});
   assert.deepEqual(before.view,after.view);
+  if(guidance){
+    const historic=await rpc({op:'status',project:initial.view.project,focus:linkedTask});
+    assert.equal(historic.states[linkedTask],'superseded');
+    assert.equal(historic.task_guidance,null);
+  }
 
   const project=after.view.project;
   // Disposable, offline ledger only. No provider login, API, credit or real account.

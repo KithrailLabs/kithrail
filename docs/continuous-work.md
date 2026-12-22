@@ -43,6 +43,10 @@ Kithrail skips common English declines such as “No further changes are needed�
 
 ## While the team works
 
+Use **Attention queue** to answer an open question. Sending an answer starts a fresh task round. The task shows the maintainer’s guidance even after newer messages fill the discussion. Writers, helpers and reviewers receive the answer alongside the current request. Only writers see recent chat. Reopening a task replaces the guidance with the new reason. A dependent task waits for fresh inputs without inheriting another task's instructions.
+
+Make the answer self-contained. A reviewer receives it without the question or the preceding chat. For example, “Keep the original ordering when scores tie” gives the team more to work with than “yes.” Keep it short because models with limited context may receive a marked excerpt. Use **Revise** for changes to the objective itself. Guidance cannot grant new permissions, change a check or approve a proposal.
+
 - The default cap is three open requests **per source**, adjustable from one to eight. Direct requests use their own lane. The default priority favors critical problems, then human direction, then eligible improvements and optional follow-ups. Project focus and work weights influence allocation.
 - Reports are snapshots. Editing or closing an issue on GitHub leaves the existing request intact. Use **Revise** in Kithrail to change direction. Use **Dismiss request** to retire an unwanted import before integration. The team remembers the report and skips it on future scans. A direct revision brings it back. **Stop intake** stops new imports and preserves queued work.
 - The workforce and task board show recent activity from authorized peers. Connected peers announce planning, assistance, discovery, validation and review so another worker can move to a different task. Notices expire when a peer stops responding. They cannot grant access, spend another account's allowance or cast a vote. Disconnected peers can still do overlapping work.

@@ -165,6 +165,13 @@
   <div class="stack">
     <div class="row"><Badge value={resumeLabel(d,id)?'ready':d.states[id]} text={resumeLabel(d,id)}/><Badge value={task.work.risk}/><span class="space"></span><button class="text-btn" onclick={()=>ws.copy(id)}>Copy task ID<Copy size={13}/></button></div>
     <h3>{task.work.title}</h3>
+    {#if d.focus===task.id&&d.task_guidance?.task===task.id&&d.task_guidance.round===task.round}
+      <div class="item">
+        <h4>Maintainer guidance for this round</h4>
+        <p class="user-text">{d.task_guidance.text}</p>
+        <small>Agents use this alongside the original request. A model with limited context may receive an excerpt.</small>
+      </div>
+    {/if}
     {#if task.revision===view?.objectives[task.objective]?.revision}
       <WorkSource {ws} objective={task.objective} report/>
       <GoalProgress {ws} objective={task.objective}/>
@@ -222,6 +229,7 @@
     {#if task.question&&!task.cancelled}
       <div class="hint amber">{task.question}</div>
       {#if ws.manage}
+        <small>Sending an answer starts a fresh round. Writers and reviewers receive your answer without this question. Give a short, specific instruction. Use Revise if the objective itself has changed.</small>
         <label>Answer<textarea rows="3" bind:value={text}></textarea></label>
         <button class="primary" disabled={changed||!text.trim()||ws.working} onclick={()=>ws.act('answer',{project,task:id,round,question:initial?.question,text},'Answered the question')}>Send answer</button>
       {/if}

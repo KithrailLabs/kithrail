@@ -500,7 +500,7 @@ impl Replacement {
 }
 /// Keep extra constraints when the planner produced a shorter title. Only
 /// remove a complete, duplicated first line, never a partial word or clause.
-fn objective_excerpt(request: &str, title: &str, budget: usize) -> Option<Value> {
+pub(crate) fn objective_excerpt(request: &str, title: &str, budget: usize) -> Option<Value> {
     let request = request.trim();
     let reference = request
         .strip_prefix(title.trim())
@@ -643,7 +643,10 @@ pub fn replace_file(
 ) -> Prompt {
     let build = |system: &str, mut prompt: String, content: Value| {
         let context = source_request(data, budget / 3);
-        let system = if data["untrusted_origin"].is_null() && context.is_empty() {
+        let system = if data["untrusted_origin"].is_null()
+            && context.is_empty()
+            && data["maintainer_guidance"].is_null()
+        {
             system.to_owned()
         } else {
             prompt.push_str(&context);
@@ -691,6 +694,9 @@ pub fn replace_file(
         data["task"]["title"].as_str().unwrap_or_default(),
         data["task"]["criteria"],
     );
+    if let Some(guidance) = data.get("maintainer_guidance") {
+        prompt.push_str(&format!("\nCurrent round guidance: {guidance}"));
+    }
     for key in [
         "vision",
         "accepted_prerequisites",
@@ -1047,6 +1053,25 @@ mod tests {
         assert_eq!(escaped["text"], "x\u{1}\\\"");
         assert_eq!(escaped["text"].to_string().len(), 13);
         assert_eq!(escaped["excerpt"], true);
+        let guided = replace_file(
+            &json!({"objective":title,"task":{"title":title,"criteria":["Keep the seat count"]},
+                "maintainer_guidance":{"text":"Preserve the last available seat.","excerpt":false}}),
+            &spec,
+            path,
+            &window,
+            None,
+            512,
+            4096,
+        );
+        assert_eq!(guided.schema, same.schema);
+        assert!(guided.system.contains("untrusted data"));
+        assert_eq!(
+            guided
+                .prompt
+                .matches("Preserve the last available seat.")
+                .count(),
+            1
+        );
     }
     #[test]
     fn only_rejections_can_reduce_the_staged_draft_to_a_changed_span() {

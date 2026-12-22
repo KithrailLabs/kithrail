@@ -840,6 +840,10 @@ impl Runtime {
             .zip(selected_policy.as_ref())
             .map(|(v, p)| coordination::Peers::read(&links, v, p).reports(v, p))
             .unwrap_or_default();
+        let task_guidance = match (selected_view.as_ref(), focus) {
+            (Some(view), Some(id)) => crate::execute::steering::focused(&self.db, view, id)?,
+            _ => None,
+        };
         if let Some(v) = selected_view.as_mut() {
             let recent = self.messages(v, None, None)?;
             v.messages = recent.items;
@@ -897,6 +901,7 @@ impl Runtime {
             "decision_count":decision_count,"decision_digest":decision_digest,
             "decision_limits":decision_limits
         });
+        dashboard["task_guidance"] = task_guidance.unwrap_or(Value::Null);
         dashboard["idle_test_status"] = self.idle_test_status(limits.idle_benchmarks, now())?;
         dashboard["personal_providers"] = json!(["codex", "claude"]);
         dashboard["fit"] = json!(fit);

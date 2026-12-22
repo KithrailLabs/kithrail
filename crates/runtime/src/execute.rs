@@ -4,6 +4,7 @@ pub(super) mod findings;
 mod rebase;
 mod recovery;
 mod review_checkpoint;
+pub(crate) mod steering;
 mod turns;
 use super::*;
 use crate::{
@@ -417,6 +418,14 @@ impl Runtime {
                 n / 3,
                 matches!(job.op, Operation::Review { .. } | Operation::Assist { .. }),
             );
+            steering::task_context(
+                &self.db,
+                v,
+                task,
+                matches!(job.op, Operation::Implement { .. }),
+                n / 3,
+                &mut data,
+            )?;
         }
         if !prerequisites.is_empty() {
             data["accepted_prerequisites"] = json!(prerequisites);
@@ -887,17 +896,6 @@ impl Runtime {
             prepare_document(v, t, &mut data);
         }
         data["previous_findings"] = json!(self.previous_findings(v, t));
-        data["discussion"] = json!(
-            v.messages
-                .iter()
-                .rev()
-                .filter(
-                    |m| matches!(&m.channel,Channel::Task(k)|Channel::Assistance(k) if k==&t.id)
-                )
-                .take(4)
-                .map(|m| m.text.chars().take(400).collect::<String>())
-                .collect::<Vec<_>>()
-        );
         let mut usage = Usage {
             disk_mib: tree.total.div_ceil(1048576),
             ..Default::default()

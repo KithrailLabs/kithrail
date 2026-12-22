@@ -497,6 +497,37 @@ async fn independent_workforce() -> Result<()> {
     assert_eq!(after.state(&after.tasks[&root], now()), State::Reopened);
     assert_eq!(after.state(&after.tasks[&sibling], now()), State::Completed);
     assert_eq!(after.state(&after.tasks[&dependent], now()), State::Blocked);
+    let focus = owner.dashboard_focused(Some(&p), Some(&root))?;
+    assert_eq!(
+        focus["task_guidance"]["text"],
+        "Track geometry must use a different unit"
+    );
+    assert_eq!(focus["task_guidance"]["round"], 1);
+    for id in [&sibling, &dependent] {
+        assert!(owner.dashboard_focused(Some(&p), Some(id))?["task_guidance"].is_null());
+    }
+    owner.db.append(
+        &p,
+        Action::Message {
+            channel: Channel::Task(dependent.clone()),
+            agent: None,
+            text: "Please check the revised inputs.".into(),
+        },
+    )?;
+    let updated = owner.db.view(&p)?;
+    let mut data = json!({});
+    crate::execute::steering::task_context(
+        &owner.db,
+        &updated,
+        &updated.tasks[&dependent],
+        true,
+        512,
+        &mut data,
+    )?;
+    assert_eq!(
+        data,
+        json!({"discussion":["Please check the revised inputs."]})
+    );
     assert_eq!(
         after.candidates[&downstream].invalidated_by.as_ref(),
         Some(&root)

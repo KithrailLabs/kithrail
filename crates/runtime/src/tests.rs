@@ -4475,9 +4475,25 @@ async fn verify_samples(
     let reports = guest.reports(&spec, "challenge").await?;
     guest.finish().await?;
     assert_eq!(reports.len(), cases.len());
-    for (report, (name, _, _, correct)) in reports.iter().zip(cases) {
+    for (i, (report, (name, _, _, correct))) in reports.iter().zip(cases).enumerate() {
+        assert_eq!(report.check, format!("result{i}"));
         assert_eq!(report.status, 0, "{report:?}");
         assert_eq!(report.stderr.trim(), "All tests passed");
+        // An unrelated error, empty output or a truncated capture would also
+        // block a change. Require the exact effect of the planted defect.
+        if !correct {
+            let observed = match *name {
+                "boundary" => "False\nTrue\nFalse\nTrue",
+                "missing condition" => "False\nFalse\nTrue\nTrue",
+                "rejects maximum" => "False\nTrue\nFalse\nFalse\nFalse\nFalse",
+                "reversed cancellation" => "False\nFalse\nTrue\nFalse\nTrue\nFalse",
+                "absolute" => "32640",
+                "reversed" => "65280",
+                "late transition" => "1",
+                _ => bail!("missing reference for defective sample {name}"),
+            };
+            assert_eq!(report.stdout.trim_end(), observed, "{name}");
+        }
         let outcome = report.verify(&spec, "challenge");
         println!(
             "{name}, exit 0, output {:?}, {outcome:?}",

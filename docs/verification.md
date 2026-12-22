@@ -81,6 +81,31 @@ In a local comparison on one Apple Silicon Mac, all 31 direct power samples agre
 
 The [1,000-query exercise](../crates/runtime/src/tests/search.rs) verified the [usage report](models.md#compare-outcomes-with-usage) through a dispute. A failed guest rerun prevented a prompt. A witness confirmed the error, a challenge suspended the credit and an independent resolution restored it. The credited rejection never counted as a model judgment. The corrected proposal met the ordering and timing criteria with two independent approvals. The test deliberately slows the baseline and uses scripted replies.
 
+[All five jobs](https://github.com/KithrailLabs/kithrail/actions/runs/50961859335) passed after the thermal worker change at `c8c12c6`. The [Linux x86-64 KVM job](https://github.com/KithrailLabs/kithrail/actions/runs/50961859335/job/157325968500) checked for a free jail slot and an empty workspace six times. Those checks took 19 to 36 ms.
+
+The [virtual LAN rehearsal](peer-trial.md#interrupt-a-private-ethernet-segment) ran three Linux guests on one Apple Silicon Mac with QEMU 10.2.1. A private Ethernet switch dropped traffic to and from each guest in turn. The disconnected guest wrote a decision, restarted and kept its identity. The connected pair worked independently. The peers compared every decision after recovery. A final outage tested revocation on one project and continued access on another.
+
+| Linux guests | Outages before revocation | Restarts including revocation | Decisions across the two projects | Median recovery | 95th percentile | Slowest recovery | Revocation after reconnection |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Three ARM64 | 768 | 769 | 2,306 and 3 | 1.118 s | 1.169 s | 4.852 s | 0.310 s |
+| Two ARM64 and one emulated x86-64 | 48 | 49 | 146 and 3 | 1.043 s | 1.672 s | 1.791 s | 0.606 s |
+
+The switch dropped 16,710 incoming frames and 14,734 outgoing frames in the ARM64 run. The mixed run dropped 947 incoming and 838 outgoing frames. It checked that the revoked peer's previous pairing ticket, read request and write request failed specifically for lack of a grant. The first round includes a signed pause. The revocation time is measured separately. The physical host, CPU and storage are shared. These times do not predict recovery over the public internet.
+
+The optional cable test changes the virtual network link itself. One early run stalled after 35 disconnects. A 96-round repeat passed. After adding a carrier check, a later run stopped when Linux missed a virtual cable change. The cause of the first timeout remains unknown. A subsequent 384-round run observed every link change, preserved 1,154 decisions in the primary project and three in the second, and recovered after 385 daemon restarts. Median convergence after reconnection was 0.883 seconds, the 95th percentile was 1.096 seconds and the maximum was 5.858 seconds. Revocation reached the disconnected peer 1.052 seconds after reconnecting. A longer cable test again stopped when Linux did not observe a disconnect after 186 rounds.
+
+The [broad objective test](../scripts/verify_parallel.py) used local CPU models on three loopback peers with private Linux workspaces. A model planned two independent notices and a combined guide. Two writers started in parallel. After one was interrupted, the remaining writer finished all three documents. The three candidates received seven independent assessments and seven approvals in total. Reopening an upstream notice invalidated the dependent guide without charging that guide with another regression. No provider accounts were connected.
+
+The [local review test](models.md#check-a-local-benchmark) used the same seven small Python changes for three CPU models. The table records one run per model. Each model saw a passing test summary, including for the four defective changes. A missing or invalid answer counts as incorrect. None of these ratings grants approval authority.
+
+| Local model | Correct out of 7 | Defects approved out of 4 | Generated tokens |
+| --- | ---: | ---: | ---: |
+| Qwen3 1.7B Q8 | 3 | 4 | 808 |
+| Qwen2.5 Coder 1.5B Q4 | 4 | 2 | 1,195 |
+| Qwen3 4B Q4 | 3 | 3 | 693 |
+
+The independent [executable comparison](../crates/runtime/src/tests.rs) ran those seven expressions inside a private Linux guest. Every process returned zero and printed a success message. Comparing the actual outputs against protected examples caught all four defects, including the missing condition and two boundary errors, and accepted all three correct expressions. This result applies to the examples covered by the checks. It cannot establish general review accuracy.
+
 ### Mixed teams in 0.1.12
 
 The [three-peer test](../crates/runtime/src/tests/mixed.rs) exercised the [continuous queue](continuous-work.md) with scripted Codex, Claude, Cursor and local replies. The first planner used two calls for an introduction and an issue plan. With its entire metered allowance still reserved, it could take no more work. Another planner became eligible after a fresh included-usage reading and handled the next direct request. A failed edit went back for correction. The issue, one suggested follow-up and a direct request landed in order, with six independent approvals. All three peers agreed after a lost merge reply. The trial took 211 seconds on one Mac.

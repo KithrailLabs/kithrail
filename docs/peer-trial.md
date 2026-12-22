@@ -71,6 +71,29 @@ python3 -B scripts/verify_multiproject.py --binary "$BIN/kithraild" --projects 3
 
 A successful run ends with `converged` set to true, 72 shared decisions, and six daemon restarts. The burst time starts after the last decision is submitted. This check complements the [longer work exercise](#repeat-the-exercise-and-compare-results).
 
+### Interrupt a private Ethernet segment
+
+Use [the virtual LAN rehearsal](../scripts/verify_peer_lan.py) to test the normal peer protocol on three separate Linux kernels. These are trusted test devices. Each runs an unprivileged daemon with a new identity, a 192 MiB temporary profile volume and a private control console. They have no project checkouts, provider accounts, execution grants, forwarded ports or host mounts. Their Ethernet segment has no uplink. Development tasks still use the separate networkless guest image.
+
+Use a quiet ARM64 Mac with hardware virtualization, Python 3.11 or newer, QEMU, 7-Zip and bsdtar. The native Linux path needs KVM. Use a private directory on the system drive for `CARGO_TARGET_DIR` and `TMPDIR`. Keep the temporary path short enough for Unix socket names. Set `CACHE` to the image cache with the Alpine 3.23.8 virt ISO and minirootfs for the selected architecture. The runner checks both files against the [pinned image digests](../scripts/build_guest.py) before extraction. It does not download files.
+
+Build trusted static executables for the host's Linux architecture. The following ARM64 example requires the Rust musl target, a matching C compiler, archiver and linker, and the build tools for vendored OpenSSL. On x86-64 Linux use `x86_64-unknown-linux-musl` for `TARGET`.
+
+```sh
+TARGET=aarch64-unknown-linux-musl
+cargo build --locked --release --target "$TARGET" -p kithraild
+cargo build --locked --release --target "$TARGET" -p kithrail-guest --example lan_peer
+BIN="$CARGO_TARGET_DIR/$TARGET/release"
+python3 -B scripts/verify_peer_lan.py --linux "$BIN/kithraild" \
+  --bridge "$BIN/examples/lan_peer" --cache "$CACHE" --rounds 96
+```
+
+Each contributor starts with only the owner’s contact ticket. The contributors must discover each other, then exchange decisions while the owner is cut off. Each round isolates one port in turn, takes a different signed note from each device and kills the isolated daemon. It must recover from local storage before the link returns. All three compare their decision digests within 60 seconds. The first round also checks signed pause and resume. At the end, the runner reads the complete ordered history, revokes one contributor while offline and checks its old ticket, reads and writes after a restart. These operations must fail for lack of a grant. A second project between the same devices must still allow writes in both directions. A third, owner-only project stays private.
+
+The default switch drops frames while each interface still reports a connection. It requires traffic to hit every partition, records incoming and outgoing drops, and never writes packet contents to disk. A passing 96-round run ends with 97 partitions, 97 restarts, 290 decisions and three decisions in the second shared project. Use `--fault carrier` to test a disconnected cable instead. That mode verifies every virtual link transition inside Linux and stops if the emulated interface fails to respond. A monitor acknowledgement alone cannot satisfy the check.
+
+On ARM64, optionally supply `--x86-linux` and `--x86-bridge` with matching x86-64 builds. Include the pinned x86-64 Alpine files and install QEMU's x86 system emulator. Only the last contributor uses CPU emulation. Its elapsed times include that overhead. All these tests share a physical host. Use separate machines for real network and power interruptions.
+
 ## Check three computers
 
 Use the same timing and size options on every computer. For the default seven-day trial, omit `--seconds`, `--interval` and `--disrupt-every` everywhere. Use `--size N` everywhere for more than three computers.

@@ -15,6 +15,8 @@ Start with [the product goals](product-promises.md) and [project controls](proje
 | 9. Make participation easy | [Offer one idle guest](project-controls.md#offer-a-guest-for-an-hour) and resume activity in the middle of model output. | The first reviewer issues no vote. Its private checkpoint stays local. A second authorized peer runs fresh checks and records its own assessment. The device owner can end the offer without a wallet. |
 | 10. Keep work independent of settlement | Run search alone and then use the [private observation exchange](contributions.md#objective-observations) with a disconnected settlement service. | The app retains the verified result and runs a model benchmark independently. The separate local testnet reconciles the signed request once, replays the result twice and clears the test escrow. |
 
+The [private network exercise](peer-trial.md#interrupt-a-private-ethernet-segment) separates an owner from two contributors and tests revocation across two shared projects. The [broad objective exercise](../scripts/verify_parallel.py) accepts `--broad --interrupt` to require model planning, concurrent writing, a lost worker and a reviewed handoff. Both use temporary profiles. Neither requires a settlement service.
+
 ## Reproduce on a trusted development machine
 
 Use the [verification setup](verification.md#repeat-the-tests), a private temporary directory and a separate build directory. The VM cases require a signed or locally approved guest helper and the matching image. The model cases also require the approved CPU worker, weights and a compatible second reviewer via `KITHRAIL_PLANNER`. Keep the disposable profile separate from your usual daemon. Use the exact filters to avoid launching unrelated tests.

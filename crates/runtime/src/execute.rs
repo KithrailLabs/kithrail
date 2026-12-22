@@ -1766,6 +1766,7 @@ impl Runtime {
                     data["part"] = json!({"number":i+1,"of":count,"own_prior_observations":notes});
                 }
                 let mut observation = None;
+                let mut problem: Option<ReviewProblem> = None;
                 data.as_object_mut().unwrap().remove("review_guidance");
                 let available = remaining.saturating_sub(count - i - 1).min(2);
                 for _ in 0..available {
@@ -1773,10 +1774,19 @@ impl Runtime {
                     let reading = if v.spec.repos.is_empty() {
                         review_document(&data, max)?
                     } else {
-                        review_code(&data, max)?
-                            .with_suggestions(grant.filter(|_| suggestion.is_none()))
+                        review_code(&data, max)?.with_suggestions(grant.filter(|_| {
+                            suggestion.is_none() && problem != Some(ReviewProblem::FollowUp)
+                        }))
                     };
                     let mut prompt = reading.prompt.clone();
+                    if let Some(previous) = problem
+                        && !v.spec.repos.is_empty()
+                    {
+                        // Only a fixed broker diagnosis can become guidance.
+                        // Keep the failed text and all other votes out.
+                        prompt.system.push(' ');
+                        prompt.system.push_str(previous.guidance());
+                    }
                     if count > 1 {
                         prompt.system.push_str(" Review the current section. Evaluate its interaction with prior sections using your earlier observations. Reject if the evidence is insufficient.");
                     }
@@ -1788,29 +1798,33 @@ impl Runtime {
                     let reply = self
                         .generate_with_images(job, &prompt, directed(t.priority), &images, None)
                         .await?;
-                    let Ok((mut vote, source)) = reading.decode(&reply.text) else {
-                        data["review_guidance"] = json!(
-                            "Select an available numbered source. Explain its effect in your own words without repeating the text or test output."
-                        );
-                        continue;
-                    };
-                    if review_evidence(&t.work, &vote.evidence)
-                        && !vote.evidence.trim().eq_ignore_ascii_case(cs.summary.trim())
-                        && !(vote.approve && vote.blocking)
-                    {
-                        truncate(&mut vote.evidence, 7000);
-                        vote.evidence.push_str(&format!("\n\n“{source}”"));
-                        observation = Some(vote);
-                        break;
+                    match reading.assess(&reply.text, &t.work, &cs.summary) {
+                        Ok((mut vote, source)) => {
+                            truncate(&mut vote.evidence, 7000);
+                            vote.evidence.push_str(&format!("\n\n“{source}”"));
+                            observation = Some(vote);
+                            break;
+                        }
+                        Err(reason) => {
+                            #[cfg(test)]
+                            eprintln!(
+                                "Independent evidence refused on section {} of {count} ({reason})",
+                                i + 1
+                            );
+                            problem = Some(reason);
+                            if v.spec.repos.is_empty() {
+                                data["review_guidance"] = json!(reason.guidance());
+                            }
+                        }
                     }
-                    data["review_guidance"] = json!(
-                        "Explain your own observation. Identify a specific changed line, behavior or omission and its effect. Do not repeat the request, criteria or author summary."
-                    );
                 }
                 let Some(vote) = observation else {
                     self.hold_review(job, &c.id)?;
                     slot.clear(&self.db);
-                    bail!("review did not add independent evidence. Waiting for another reviewer")
+                    let reason = problem.unwrap_or(ReviewProblem::NoObservation);
+                    bail!(
+                        "review did not add independent evidence ({reason}). Waiting for another reviewer"
+                    )
                 };
                 approve &= vote.approve;
                 blocking |= vote.blocking;

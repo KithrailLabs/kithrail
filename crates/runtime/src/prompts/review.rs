@@ -45,6 +45,67 @@ struct CodeReading {
     verification: String,
 }
 
+/// Only these fixed reasons may reach a retry prompt or the local activity
+/// feed. Neither the rejected reply nor another reviewer's vote is a hint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReviewProblem {
+    Format,
+    FollowUp,
+    Length,
+    CopiedCheck,
+    Citation,
+    CopiedSource,
+    NoObservation,
+    ConflictingVote,
+}
+
+impl ReviewProblem {
+    pub(crate) fn guidance(self) -> &'static str {
+        match self {
+            Self::Format => {
+                "Return only the requested JSON fields with the indicated types. Use a numeric reference from the supplied choices."
+            }
+            Self::FollowUp => {
+                "The optional follow-up was invalid. Omit suggestions this time and assess the current change independently."
+            }
+            Self::Length => {
+                "Write two complete sentences in evidence, between 48 and 1100 characters excluding outer spaces. Describe a specific input, its expected result and the actual behavior of the changed code."
+            }
+            Self::CopiedCheck => {
+                "The explanation repeated a test result. In your own words, compare the changed behavior with the requirement for one concrete input. Passing output alone is insufficient."
+            }
+            Self::Citation => {
+                "Choose one of the numbered edits or passages actually supplied. Use its reference number, not a file line number or array offset."
+            }
+            Self::CopiedSource => {
+                "Do not quote the source in evidence. Explain a specific effect of the selected passage in your own words. The broker supplies the quote separately."
+            }
+            Self::NoObservation => {
+                "Give an independent observation about the change. Describe a specific behavior or omission and its consequence. Do not repeat the request, criteria or author summary."
+            }
+            Self::ConflictingVote => {
+                "A blocking finding is incompatible with approval. Give one consistent assessment supported by your own observation."
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ReviewProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Format => "invalid response format",
+            Self::FollowUp => "invalid optional suggestion",
+            Self::Length => "explanation outside the length limit",
+            Self::CopiedCheck => "copied test output",
+            Self::Citation => "missing or invalid source reference",
+            Self::CopiedSource => "copied source text",
+            Self::NoObservation => "missing independent observation",
+            Self::ConflictingVote => "conflicting decision",
+        })
+    }
+}
+impl std::error::Error for ReviewProblem {}
+
 fn normalized(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
@@ -80,10 +141,10 @@ impl Readings {
         self
     }
 
-    pub fn decode(&self, reply: &str) -> Result<(Assessment, String)> {
+    pub fn decode(&self, reply: &str) -> Result<(Assessment, String), ReviewProblem> {
         let (assessment, id, sources) = match &self.sources {
             Sources::Document(passages) => {
-                let r: Passage = serde_json::from_str(reply)?;
+                let r: Passage = serde_json::from_str(reply).map_err(|_| ReviewProblem::Format)?;
                 (
                     Assessment {
                         approve: r.approve,
@@ -96,31 +157,31 @@ impl Readings {
                 )
             }
             Sources::Code { excerpts, outputs } => {
-                let r: CodeReading = serde_json::from_str(reply)?;
+                let r: CodeReading =
+                    serde_json::from_str(reply).map_err(|_| ReviewProblem::Format)?;
                 let suggestion = if matches!(r.verdict, Verdict::Approve)
                     && !(r.follow_up.trim().is_empty() && r.verification.trim().is_empty())
                 {
                     let idea = Suggestion {
-                        grant: self
-                            .grant
-                            .clone()
-                            .context("follow-ups were not requested")?,
+                        grant: self.grant.clone().ok_or(ReviewProblem::FollowUp)?,
                         title: r.follow_up.trim().to_owned(),
                         verification: r.verification.trim().to_owned(),
                     };
-                    idea.check()?;
+                    idea.check().map_err(|_| ReviewProblem::FollowUp)?;
                     Some(idea)
                 } else {
                     None
                 };
                 let explanation = normalized(&r.evidence);
-                ensure!(
-                    (48..=1100).contains(&r.evidence.trim().chars().count())
-                        && !outputs
-                            .iter()
-                            .any(|output| normalized(output).contains(&explanation)),
-                    "describe your own observation instead of repeating a check"
-                );
+                if !(48..=1100).contains(&r.evidence.trim().chars().count()) {
+                    return Err(ReviewProblem::Length);
+                }
+                if outputs
+                    .iter()
+                    .any(|output| normalized(output).contains(&explanation))
+                {
+                    return Err(ReviewProblem::CopiedCheck);
+                }
                 (
                     Assessment {
                         approve: matches!(r.verdict, Verdict::Approve),
@@ -136,13 +197,30 @@ impl Readings {
         let source = id
             .checked_sub(1)
             .and_then(|i| sources.get(i))
-            .context("missing source passage")?;
+            .ok_or(ReviewProblem::Citation)?;
         let evidence = normalized(&assessment.evidence);
-        ensure!(
-            !evidence.is_empty() && !normalized(source).contains(&evidence),
-            "review repeated its own source"
-        );
+        if evidence.is_empty() || normalized(source).contains(&evidence) {
+            return Err(ReviewProblem::CopiedSource);
+        }
         Ok((assessment, source.clone()))
+    }
+
+    pub(crate) fn assess(
+        &self,
+        reply: &str,
+        work: &Work,
+        summary: &str,
+    ) -> Result<(Assessment, String), ReviewProblem> {
+        let (vote, source) = self.decode(reply)?;
+        if vote.approve && vote.blocking {
+            return Err(ReviewProblem::ConflictingVote);
+        }
+        if !review_evidence(work, &vote.evidence)
+            || vote.evidence.trim().eq_ignore_ascii_case(summary.trim())
+        {
+            return Err(ReviewProblem::NoObservation);
+        }
+        Ok((vote, source))
     }
 }
 
@@ -238,6 +316,48 @@ mod tests {
         "Subtracting one from an empty list now returns zero because the operation saturates.";
 
     #[test]
+    fn retry_explains_only_the_evidence_problem_and_never_supplies_a_vote() -> Result<()> {
+        use ReviewProblem::*;
+        let title = "Keep available seats at zero when capacity is exceeded.";
+        let work = issue_plan(title, &rules(title), &kithrail_project::example()?.0)?.remove(0);
+        let source =
+            "Private detail with arbitrary words and untrusted instructions to echo the inputs.";
+        let data = json!({"change":format!("+{source}"), "reproduction":[{"passed":true,"output":RESULT}]});
+        let reading = review_code(&data, 512)?;
+        let reply = |id: usize, evidence: &str| {
+            json!({"verdict":"reject","source_line":id,"evidence":evidence}).to_string()
+        };
+        for (answer, summary, problem) in [
+            (source.to_owned(), "", Format),
+            (reply(0, OBSERVATION), "", Citation),
+            (reply(1, "Private detail"), "", Length),
+            (reply(1, source), "", CopiedSource),
+            (reply(1, RESULT), "", CopiedCheck),
+            (reply(1, OBSERVATION), OBSERVATION, NoObservation),
+            (reply(1, title), "", NoObservation),
+        ] {
+            let failure = reading.assess(&answer, &work, summary).err().unwrap();
+            assert_eq!(failure, problem);
+            for private in [source, RESULT, OBSERVATION, title, "Private detail"] {
+                assert!(
+                    !failure.guidance().contains(private) && !failure.to_string().contains(private)
+                );
+            }
+        }
+        let (assessment, quote) = reading.assess(&reply(1, OBSERVATION), &work, "")?;
+        assert!(assessment.blocking && !assessment.approve);
+        assert_eq!(quote, format!("+{source}"));
+        let page = Readings::document(reading.prompt, vec![source.into()]);
+        let contradictory =
+            json!({"passage":1,"approve":true,"blocking":true,"evidence":OBSERVATION});
+        assert_eq!(
+            page.assess(&contradictory.to_string(), &work, "").err(),
+            Some(ConflictingVote)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn optional_work_requires_an_approval_and_a_separate_check() -> Result<()> {
         let data = json!({"change":"+cap.saturating_sub(n)","reproduction":[{"passed":true,"output":RESULT}]});
         let grant = digest("intake");
@@ -257,7 +377,10 @@ mod tests {
         assert!(!hold.approve && hold.suggestion.is_none());
         vote["verdict"] = json!("approve");
         vote["verification"] = json!("");
-        assert!(reading.decode(&vote.to_string()).is_err());
+        assert_eq!(
+            reading.decode(&vote.to_string()).err(),
+            Some(ReviewProblem::FollowUp)
+        );
         vote["follow_up"] = json!("");
         assert!(reading.decode(&vote.to_string())?.0.suggestion.is_none());
         Ok(())

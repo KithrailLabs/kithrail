@@ -76,7 +76,10 @@ struct Observation {
 }
 
 impl Observation {
-    fn grade((case, _, edit, correct): &Case, answer: Result<(Assessment, String)>) -> Self {
+    fn grade(
+        (case, _, edit, correct): &Case,
+        answer: Result<(Assessment, String), crate::prompts::ReviewProblem>,
+    ) -> Self {
         let (actual, explanation) = match answer {
             Ok((result, citation))
                 if citation == format!("+    return {edit}")

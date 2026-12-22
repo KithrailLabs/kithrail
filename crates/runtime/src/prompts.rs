@@ -887,6 +887,7 @@ For an original low-poly prop, stage a file named prop.kithrail.json next to an 
     request
 }
 mod review;
+pub(crate) use review::ReviewProblem;
 pub use review::review_code;
 
 pub struct Assessment {

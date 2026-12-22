@@ -338,7 +338,7 @@
           <dt>GPU use</dt><dd>{h.gpu_pct===null?'—':h.gpu_pct+'%'}</dd>
           <dt>Weight licenses</dt><dd>{d.model_licenses?.node.join(', ')||'None'}</dd>
           <dt>Power</dt><dd>{h.on_ac===null?'Unknown':h.on_ac?'AC':'Battery'}</dd>
-          <dt>Thermal state</dt><dd>{h.hot?'Pressure':h.temperature!==null?h.temperature+' °C':'No alert'}</dd>
+          <dt>Thermal state</dt><dd>{h.hot?'Pressure':h.thermal_pending||!h.total_mib?'Waiting for a reading':h.temperature!==null?h.temperature+' °C':'No sensor reported'}</dd>
           <dt>Idle time</dt><dd>{h.idle_secs===null?'Unknown':h.idle_secs+'s'}</dd></dl>
       </section>
       <section class="panel">

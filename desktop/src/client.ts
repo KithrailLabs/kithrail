@@ -294,7 +294,7 @@ export interface Snapshot {
   version:number;revision:number;time:number;earlier_messages:boolean;earlier_notes:boolean;decision_count:number;decision_digest:string|null;decision_limits?:MapOf<DecisionLimit>;restored_at:number|null;device:Device;network:boolean;custom_network?:boolean;loopback_only?:boolean;
   health:{os:string;arch:string;cores:number;cpu_pct:number;total_mib:number;free_mib:number;memory_pressure?:boolean;memory_retry_secs?:number;
     linux_memory?:{host_total_mib:number;host_free_mib:number;limit_mib:number|null;remaining_mib:number|null;some_bp:number|null;full_bp:number|null;unavailable:boolean};
-    idle_secs:number|null;on_ac:boolean|null;hot:boolean;temperature:number|null;gpu:string[];gpu_pct:number|null};
+    idle_secs:number|null;on_ac:boolean|null;hot:boolean;temperature:number|null;thermal_pending?:boolean;gpu:string[];gpu_pct:number|null};
   peers:MapOf<{endpoint:string;online:boolean;last_sync:number}>;
   links:MapOf<{endpoint:string;project:string;online:boolean;last_sync:number;pulling_since?:number|null;last_pull_ms?:number|null;reconnects?:number;error:string|null;received:number;deferred:number;deferred_bytes:number;largest_deferred?:number}>;
   publication:null|{

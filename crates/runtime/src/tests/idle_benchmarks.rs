@@ -60,13 +60,14 @@ async fn only_spare_time_can_start_a_granted_test_and_lowering_the_limit_stops_i
     assert!(rt.state.lock().jobs.is_empty());
     assert!(limit(&rt, 25).is_err());
     limit(&rt, 1)?;
-    for change in 0..4 {
+    for change in 0..5 {
         healthy(&rt);
         let mut state = rt.state.lock();
         match change {
             0 => state.health.on_ac = Some(false),
             1 => state.health.idle_secs = Some(12),
             2 => state.health.hot = true,
+            3 => state.health.thermal_pending = true,
             _ => state.health.free_mib = 20,
         }
         drop(state);
@@ -93,6 +94,25 @@ async fn only_spare_time_can_start_a_granted_test_and_lowering_the_limit_stops_i
     rt.stop.cancel();
     assert_eq!(before, rt.db.record_ids(&p)?);
     assert!(rt.db.allowances()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_thermal_readings_interrupts_a_running_idle_test_without_a_refund() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (rt, _, _) = setup(root.path(), &["classify"], false)?;
+    limit(&rt, 2)?;
+    rt.dispatch()?;
+    let job = rt.state.lock().jobs.values().next().unwrap().clone();
+    let mut sample = rt.state.lock().health.clone();
+    let memory = sample.total_mib;
+    assert!(memory > 0 && !job.token.is_cancelled());
+    sample.thermal_pending = true;
+    rt.pressure(sample);
+    assert!(job.token.is_cancelled());
+    assert_eq!(rt.state.lock().health.total_mib, memory);
+    assert_eq!(rt.idle_test_status(2, now())?["starts"], 1);
+    rt.stop.cancel();
     Ok(())
 }
 

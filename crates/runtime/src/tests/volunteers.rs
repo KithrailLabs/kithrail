@@ -293,6 +293,10 @@ async fn volunteer_preemption_handoff_and_restart() -> Result<()> {
         reading(0),
         reading(599),
         Health {
+            thermal_pending: true,
+            ..reading(999)
+        },
+        Health {
             on_ac: Some(false),
             ..reading(999)
         },

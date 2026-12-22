@@ -119,7 +119,7 @@ try{
   let needsUpdate=checkRestart, canDispatch=checkRestart, restartCount=0;
   const moveProbe=process.env.KITHRAIL_TEST_RELOCATION==='1';
   let needsMove=moveProbe, transferProbe=null, partialProbe=null, failedProbe=null;
-  let validationProbe=null, goalProbe=null, idleProbe;
+  let validationProbe=null, goalProbe=null, idleProbe, thermalProbe;
   const movement={id:'pinned-move',from:'/offline/Kithrail.app',to:'/offline/Current/Kithrail.app',models:['qwen3-0.6b-q8']};
   const discovery=process.env.KITHRAIL_TEST_DISCOVERY==='1'?discoveryFixture(rpc):null;
   const providers=process.env.KITHRAIL_TEST_PROVIDERS==='1'?providerFixture(rpc):null;
@@ -167,6 +167,7 @@ try{
     if(request.op==='status'&&idleProbe!==undefined){
       // UI-only activity samples. Leave the real contribution grant untouched.
       reply.health.idle_secs=idleProbe;
+      Object.assign(reply.health,thermalProbe);
       Object.assign(reply.contribution,{idle_seconds:600,enabled:true,headless:false});
       reply.blocked=reply.automatic_guest_blocked='Waiting for inactivity';
     }
@@ -1386,14 +1387,22 @@ try{
     await page.setViewportSize({width:900,height:650});await fit();
     await page.setViewportSize({width:1440,height:940});
   }
-  for(const [sample,text] of [[null,'No idle reading'],[269,'5m 31s more without input'],[599,'1 second more without input']]){
+  for(const [sample,text,thermal,reading] of [
+    [null,'No idle reading',{thermal_pending:true,temperature:48},'Waiting for a reading'],
+    [269,'5m 31s more without input',{thermal_pending:false,temperature:null},'No sensor reported'],
+    [599,'1 second more without input',{thermal_pending:false,temperature:52},'52 °C']
+  ]){
     idleProbe=sample;
+    thermalProbe={total_mib:16384,free_mib:8192,hot:false,...thermal};
     await page.reload();await heading('Organization');await navigate('Resources');
     await page.getByText(text,{exact:false}).waitFor();
+    await page.getByText(reading,{exact:true}).waitFor();
+    assert.equal(await page.getByText('48 °C',{exact:true}).count(),0);
     await fit();
     if(sample===269)await capture('idle');
   }
   idleProbe=undefined;
+  thermalProbe=undefined;
   await page.reload();await heading('Organization');
   if(process.env.KITHRAIL_TEST_LIMITS==='1'){
     for(const [mode,text] of [['sync','at least 9 MiB per sync'],['disabled','Artifact transfers are paused'],

@@ -5,10 +5,11 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", all(test, unix)))]
 use std::process::Command;
 use std::time::{Duration, Instant};
-use sysinfo::{Components, Gpus, System};
+use sysinfo::{Gpus, System};
 
 #[cfg(any(test, target_os = "linux"))]
 mod linux;
+mod thermal;
 
 /// Numeric readings only. Cgroup paths may contain account or service names.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -43,6 +44,8 @@ pub struct Health {
     pub on_ac: Option<bool>,
     pub hot: bool,
     pub temperature: Option<i16>,
+    #[serde(default)]
+    pub thermal_pending: bool,
     pub gpu: Vec<String>,
     pub gpu_pct: Option<u8>,
     #[serde(skip)]
@@ -267,6 +270,9 @@ impl Contribution {
         if h.hot || h.temperature.is_some_and(|t| t >= self.max_celsius as i16) {
             return Some("Thermal pressure");
         }
+        if h.thermal_pending {
+            return Some("Waiting for a fresh temperature reading");
+        }
         if h.memory_pressure || h.free_mib < u64::from(self.min_free_mib) {
             return Some("Memory pressure");
         }
@@ -471,8 +477,7 @@ pub(crate) fn mac_pressure() -> Option<bool> {
 
 pub struct Monitor {
     system: System,
-    components: Option<Components>,
-    last_inventory: Option<Instant>,
+    temperatures: thermal::Probe,
     gpus: Option<Gpus>,
 }
 #[cfg(target_os = "linux")]
@@ -502,12 +507,11 @@ impl Monitor {
         stage("processor initialization");
         system.refresh_cpu_usage();
         stage("thermal sensor initialization");
-        let components = Components::new().ok();
+        let temperatures = thermal::Probe::new();
         stage("graphics initialization");
         Ok(Self {
             system,
-            components,
-            last_inventory: None,
+            temperatures,
             gpus: Gpus::new().ok(),
         })
     }
@@ -541,30 +545,6 @@ impl Monitor {
         }
         #[cfg(target_os = "linux")]
         linux::constrain(&mut h);
-        if let Some(cs) = &mut self.components {
-            // Re-enumerating every HID service or hwmon directory can
-            // exceed the deadline. Read every known sensor on every tick,
-            // and rediscover attached/removed devices periodically.
-            if self
-                .last_inventory
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
-            {
-                stage("temperature discovery");
-                cs.refresh(true);
-                self.last_inventory = Some(Instant::now());
-            } else {
-                stage("temperature");
-                for sensor in cs.iter_mut() {
-                    sensor.refresh();
-                }
-            }
-            h.temperature = cs
-                .iter()
-                .filter_map(|c| c.temperature())
-                .filter(|t| t.is_finite() && *t > 0.)
-                .map(|t| t as i16)
-                .max();
-        }
         if let Some(gs) = &mut self.gpus {
             stage("graphics");
             gs.refresh(false);
@@ -574,6 +554,7 @@ impl Monitor {
                 h.gpu_pct = h.gpu_pct.max(g.usage().map(|x| x as u8));
             }
         }
+        self.temperatures.apply(&mut h, Instant::now());
         h
     }
 }

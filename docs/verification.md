@@ -281,7 +281,7 @@ In 0.1.6, separate runs passed 17 opt-in runtime tests, 11 guest tests and two C
 | Pinned game tests | All 58 game tests passed in 1,324 s. The source layer reported a cumulative 432 files and 13,245,606 bytes across the shared and game test steps. | Emulated x86-64 Linux. The native build, host and gameplay steps have separate results. |
 | Pinned native build | The native Rust host build completed in 1,293 s. The source layer reported a cumulative 433 files and 16,126,742 bytes. | x86-64 Linux under emulation with optimization disabled. Host execution, gameplay and visual acceptance have separate checks. |
 | Pinned native host | The upstream `Tools/test_rust_host.sh` passed in 1,482 seconds. It verified 2,179 shared exports, the regression inventory, Rust tests, native character classes, sample-exact menu music and the platform-service fixtures. The session reached 4,464 distinct source files and 7,705,487,329 bytes. | Emulated Linux x86-64, standard Godot 4.7.2 and unoptimized Rust. The service fixtures ran offline. No live accounts or hosted services. |
-| Pinned gameplay · blocked | The pinned script passed logo, scenic ridge, title music and navigation checks. It then exited 1 at `rust/game/tests/engine/verify_devices.gd:109`, which expects seven scenery ticks. At commit the original test revision, `scenes/rust/Main.tscn:670` has eleven ticks and both Rust arrays in `rust/shared/<module>-core/src/geography/terrain.rs` have eleven entries. Gameplay took 701 s. Cumulative source reads reached 4,473 files and 11,906,577,136 bytes. | The original suite stops here. See the subsequent individual diagnostics for the later groups. Only the guest uses the pinned copies. |
+| Pinned gameplay · blocked | The pinned script passed logo, scenic ridge, title music and navigation checks. It then exited 1 at `rust/game/tests/engine/verify_devices.gd:109`, which expects seven scenery ticks. At the original test revision, `scenes/rust/Main.tscn:670` has eleven ticks and both Rust arrays in `rust/shared/<module>-core/src/geography/terrain.rs` have eleven entries. Gameplay took 701 s. Cumulative source reads reached 4,473 files and 11,906,577,136 bytes. | The original suite stops here. See the subsequent individual diagnostics for the later groups. Only the guest uses the pinned copies. |
 | Launch capture · inconclusive | The first staged capture showed the Godot splash. Staging took 537 s and cumulative source reads reached 16,107,599,021 bytes. The virtual display returned a frame after 10.93 s. | This frame cannot establish that the game scene rendered. Gameplay remains blocked separately. |
 | Targeted device check · blocked | A fresh build and separate device run reproduced the seven-preset failure. That run also reached the 30-second floor-contact deadline at `verify_devices.gd:240` without a reported collision. It stopped before the proposed comparison. | The earlier gameplay run only reported the preset error. A native run is needed to distinguish a timing issue from a gameplay regression. |
 | Eleven-preset comparison · blocked | A new guest read 4,205,965,998 bytes across 1,462 pinned files through staging. The original device test reported the seven-preset assertion, missing spawn collision and no movement. The [proposal](../crates/isolation/src/emulated/scenery.rs) exercised all eleven labels and slider positions. The spawn and movement failures remained. A third profile reported no floor at 30.039 s and contact at 57.276 s. After contact the movement error did not recur. | Unoptimized Rust under emulation. Late contact does not satisfy the 30 s assertion. No working-tree edits or change to the accepted baseline. |
@@ -361,6 +361,8 @@ For the local writer, use `cargo test --locked --release -p kithrail-runtime --l
 
 A 0.1.4 run of this scenario stopped for human input after a local model exhausted the output limit on a short notice. The isolated comparison reproduced repeated punctuation and a copied example. Version 0.1.5 removes a duplicate instruction, constrains the opening of short local notices, rejects the copied example and can use one existing correction turn for malformed local output. Separate prompts still produced unsupported details such as a guessed recall reason. Never infer factual accuracy from a valid response shape or an approval count alone.
 
+### Test review accuracy
+
 To record a private [review benchmark](operations.md#test-a-local-reviewer), set `KITHRAIL_MODEL_ID` to a signed reviewer such as `qwen3-4b-q4` and `KITHRAIL_WEIGHTS` to its matching file. Use `cargo test --release --locked -p kithrail-runtime --lib reviewer_challenge_local_receipt -- --ignored --nocapture` to check role enforcement and local storage independently of the model's score.
 
 Run `KITHRAIL_REVIEW_HOLDOUT=1 cargo test --release --locked -p kithrail-runtime --lib prompts::review::reviewer_challenge -- --ignored --nocapture` to **require correct judgment** on all seven samples. A missed answer fails this test. Without the extra setting, the test uses three boarding examples. The samples give positive test summaries even to faulty functions. These are individual CPU trials. A second experiment hid the summaries and asked for three concrete cases before the verdict. It changes two things at once, so it cannot isolate the effect of the wording.
@@ -435,6 +437,14 @@ python3 -B scripts/test_game_worker.py --cache "$GUEST_CACHE" --image "$X86_PILO
 
 Set `KITHRAIL_PILOT_SPEC` to the [reviewed private preview](operations.md#run-the-full-pilot) before running any test on real game inputs. `KITHRAIL_PILOT` contains the local `game.godot` repository with the exact pinned Git objects. The probe checks guest identity, local TCP between two unprivileged processes, absence of an external route, the source mount, utilities and tool versions. Use `--suite game` for just the game library and settlement policy tests. Use `--suite index` to run the pinned regression executable in isolation. Its file discovery uses the pilot’s shallow metadata grant for the game. The guest builds a private index from the pinned commit and its tree objects. Names and Git hashes are visible for all tracked paths. Only approved regular files have readable content. No host index, credentials, remotes or earlier commits enter the guest. Choose `all` to run shared and game Cargo tests, the native build, host checks and gameplay scripts. For an isolated graphical check, append `--capture "$TMPDIR/probe.png"` with a new file directly inside the private temporary directory. The probe verifies llvmpipe and checks the actual color in each half of a known Godot scene. Suites that include the native build can capture the staged launch scene for manual review, with a different capture path for [individual gameplay checks](#run-the-remaining-gameplay-checks). The pilot launch command disables the engine splash in a new `override.cfg` in the guest’s disposable staging directory. The test probe uses the same observer with a synthetic game hierarchy. A contrasting cover stays on screen past the ordinary three-second capture delay. The check requires the two-color scene underneath it. Verify the actual contents of the image before accepting visual evidence. Do not treat a successful launch as evidence of gameplay. Expect hours under emulation. The fixture sets Rust release optimization to level 0 by default and disables link-time optimization. For suites that build the native game, `--optimize-game` selects level 1 at the cost of a longer build. This leaves the game clock and all test deadlines unchanged. Its results do not qualify native performance or visual acceptance. See [QEMU character devices](https://www.qemu.org/docs/master/system/invocation.html) and the [x86 microVM machine](https://www.qemu.org/docs/master/system/i386/microvm.html).
 
+#### Read the full game result
+
+A 0.1.14 run with `--suite all --optimize-game --capture` and a new private PNG path finished in 6 hours and 55 minutes. The shared tests passed 185 cases and ignored one. The game tests passed 58. The native build succeeded after reading 433 of 10,314 available files, or 16,127,566 of 9,246,495,584 bytes. The host script then checked the receiver and reported 251 passes and one ignored case. It repeats the earlier suites, so the counts overlap.
+
+The overall result was **blocked**. Gameplay exited 1 at the seven-preset scenery assertion. The separate display check still ran. At 45.17 seconds the observer saw 78 of 220 tiles and a visible cover. At 165.35 seconds all tiles were present, the cover had disappeared, Play was visible and the game reported music active. Inspection of the private 1024 × 640 frame showed the title and all eight menu choices against a sparse landscape. The frame cannot satisfy the original 45-second check or verify audible output.
+
+Through display staging, repeated reads reached 16,107,600,273 bytes across 4,473 files. Keep the [source comparison](#check-studio-sources-against-the-pinned-receiver) separate from the passing receiver check. It found 968 output differences.
+
 #### Compare the original shelter and the Blender export
 
 For an installed package, use a temporary profile and run one of the
@@ -470,6 +480,14 @@ when the hosted runner offers KVM. For a smaller diagnostic image,
 `scripts/devkit.py --no-compiler --game` or `--no-compiler --blender`
 omits the compiler and rejects project registries. Use the full development
 image for builds and project-specific validation.
+
+The [Linux x86-64 job](https://github.com/KithrailLabs/kithrail/actions/runs/51000566625/job/157452441242)
+ran both diagnostics with 1,024 MiB of memory and a 256 MiB writable disk.
+The first render took 12.70 seconds. Its PNG digest matched the same
+scene on an Apple Silicon host with an ARM64 Linux guest. The Blender
+comparison took 22.02 seconds. Its re-exported PNG had a different digest,
+with zero pixels beyond the configured tolerance. The runner confirmed
+the jail slot and workspace were free after each test.
 
 In the 0.1.14 test, all 1,380 triangles and nine colors survived the
 x86-64 round trip. No pixel exceeded the tolerance in the two 1024 × 640
@@ -717,6 +735,43 @@ The local work rehearsal ran a real model author, validator and two reviews acro
 A later run exposed an intermittent logging problem. Two peers wrote status records on one line in an unbuffered terminal. The offline verifier rejected that log. The test driver now writes a complete line under a lock. A regression test checks 128 submissions from eight threads. The unchanged verifier accepted a new two-round preflight after all six restarts and confirmed zero model calls.
 
 The next two-round development run used the packaged 0.1.1 daemon on the same Mac. Both newly created examples passed on the first attempt. All three profiles agreed on both Git revisions, candidates, evidence and decision histories after two restarts per profile. In 572 seconds the team recorded four approvals and no duplicate attempts. All 12 local calls reported usage totaling 7,862 input and 916 output tokens, or 4,389 tokens per accepted change. The slowest measured restart was 0.119 seconds. These figures describe repeated runs of one small example. They do not measure reviewer accuracy on unfamiliar work.
+
+### Longer synchronization runs on one Mac
+
+Three 0.1.14 trials produced 15,588 signed decisions and 1,035 forced restarts in total. Each trial used fresh local identities and one temporary profile per participant. All 11 backup restores matched the original writers' values and the same ordered decision history within each trial. The [offline verifier](peer-trial.md#what-a-pass-means) also checked each daemon against the saved executable for its run.
+
+| Build | Peers | Write window | Signed decisions | Forced restarts | Longest restart | Final catch-up | Largest profile |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [7b9f8d3](https://github.com/KithrailLabs/kithrail/commit/7b9f8d3a019c5f8dfe105ed35f663768699eefaa) | 3 | 18 h | 3,240 | 216 | 5.33 s | 0.01 s | 32,866,505 bytes |
+| [fd5ce24](https://github.com/KithrailLabs/kithrail/commit/fd5ce241d14ff1bccc97cc99ae4e5e7058b4a98e) | 5 | 21 h | 6,300 | 315 | 5.45 s | 0.06 s | 125,757,347 bytes |
+| [b75d75f](https://github.com/KithrailLabs/kithrail/commit/b75d75faf429573ddcb37f9a29358dcd406fa8a8) | 3 | 11 h 45 m 36 s | 6,048 | 504 | 5.26 s | 0.02 s | 57,669,171 bytes |
+
+Restart times include five seconds of deliberate downtime. Catch-up is the longest wait for the final decisions after the write window. Profile sizes include backup and restore. To repeat each schedule, use [the local trial](peer-trial.md#compare-synchronization-costs) with the corresponding options.
+
+- 18 hours with `--size 3 --seconds 64800 --interval 60 --disrupt-every 15`
+- 21 hours with `--size 5 --seconds 75600 --interval 60 --disrupt-every 20`
+- 11 hours, 45 minutes and 36 seconds with `--size 3 --seconds 42336 --interval 21 --disrupt-every 12`
+
+The last run reached the default seven-day decision and restart counts in less than twelve hours. These trials ran alongside other tests and predate the CPU summary's run ID. They establish recovery under the recorded workloads. They cannot establish week-long reliability or compare CPU efficiency across builds.
+
+Two subsequent runs with the same executable and schedule each confirmed 33 decisions, six restarts and three restores. The verifier accepted both complete logs with `--require-cpu`. In each case it rejected a missing or duplicated CPU summary and one copied from the other run.
+
+### Repeated work on one Mac
+
+Three temporary peers ran [the same small coding exercise](peer-trial.md#repeat-the-exercise-and-compare-results) in 61 fresh projects using four local CPU models. The 0.1.14 package came from [c8c12c6](https://github.com/KithrailLabs/kithrail/commit/c8c12c6a516a65b029bd847c74d16565434bb338). Each peer restarted after every round. The offline verifier matched the tested daemon on all three peers and rejected a different build with the same version number.
+
+| What the verifier checked | Result |
+| --- | --- |
+| First-pass acceptance | 61 of 61, with 122 reviews |
+| Agreement after restart | 61 matching candidates, evidence sets, Git revisions and decision histories |
+| Duplicate attempts and recorded regressions | None |
+| Elapsed time per round | Median 203.89 s, 95th percentile 625.99 s, longest 1,884.13 s |
+| Restart time across 183 restarts | Median 0.195 s, 95th percentile 0.270 s, longest 0.297 s |
+| Reported model usage | 149,131 input and 19,222 output tokens from 248 of 303 calls |
+
+The exercise lasted 9 hours and 40 minutes with at least 540 seconds between starts. In the longest round, CPU and memory pressure repeatedly interrupted a review. Once the competing workload stopped, the reviewer reused the completed checks. Across 22 rounds, 55 interrupted calls lacked usage reports, so the total of 168,353 tokens is a lower bound. The verifier left tokens per accepted change unknown.
+
+These results measure recovery and repeatability on one fixture. The [faulty-change tests](#test-review-accuracy) cover the separate risk of approving incorrect code. The full release trial still needs independent computers and varied projects.
 
 ## Stable release gates
 

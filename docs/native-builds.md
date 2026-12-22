@@ -38,7 +38,11 @@ The [hosted check](../scripts/check_hosted_kvm.sh) builds the musl guest, verifi
 
 Two more guests [exercise interruption](../crates/isolation/tests/support/interruption.rs). One loses permission during a long check. The other loses its controller without a normal shutdown. Each time the runner checks that the service released its slot and removed the jail before starting another guest. A fresh guest repeats the private edit in the same slot. A leftover disk or a cancelled workspace that can still admit a new call fails the job.
 
-The same runner builds a small pinned tool image with `scripts/devkit.py --scripts-only`. It supplies Git, Bash, Make and Python and omits the compiler and package registries. Seven examples exercise known good and defective implementations. The [five-peer exercise](../crates/runtime/src/tests/search.rs) then introduces a faster search that returns equal matches in the wrong order. The peers check the proposed code in private guests, reproduce the defect, resolve a credit dispute and review a correction. The provider responses are scripted. The guest runs, encrypted records and recovery are real.
+The same runner builds a pinned tool image with `scripts/devkit.py --no-compiler --display`. It supplies Git, Bash, Make, Python and a private software display. The compiler, project registries and game engine stay out of this check.
+
+The [appliance tests](../crates/isolation/tests/appliance.rs) compare the guest's files with a pinned commit, leave an uncommitted change on the host and check that unrelated Git objects remain inaccessible. Two workspaces read the same immutable source on demand. The display test verifies actual pixels in a 1024 × 640 X11 session. A planted image file, a near match for a capture cue and a cue printed on the wrong output stream cannot substitute for the requested scene.
+
+Seven examples exercise known good and defective implementations. The [five-peer exercise](../crates/runtime/src/tests/search.rs) then introduces a faster search that returns equal matches in the wrong order. The peers check the proposed code in private guests, reproduce the defect, resolve a credit dispute and review a correction. The provider responses are scripted. The guest runs, encrypted records and recovery are real.
 
 Pull requests, self-hosted runners and other repositories skip this step. Use the [Linux installation procedure](operations.md#linux-host-setup) to qualify the actual worker separately.
 

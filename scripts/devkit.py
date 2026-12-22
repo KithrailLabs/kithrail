@@ -179,8 +179,8 @@ def prepare(args, *, scripts_only=False):
         if pkg["name"] in ["git","bash","make","python3"]:
             entries[pkg["name"]]=pkg["version"].split("-r")[0]
     if scripts_only:
-        # The verifier can run Python and shell checks without downloading
-        # or advertising a compiler, registry, display or project layer.
+        # Python, shell and optional window checks do not need a compiler,
+        # project registry or game engine.
         del data["rust"]
         (args.root/"share").mkdir(exist_ok=True)
         (args.root/"share/devkit.json").write_text(json.dumps(data,indent=2)+"\n")
@@ -269,20 +269,20 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch",choices=["aarch64","x86_64"],required=True)
     parser.add_argument("--offline",action="store_true")
-    parser.add_argument("--scripts-only", action="store_true",
-                        help="Only the small pinned Python, shell, Git and Make layer")
+    parser.add_argument("--no-compiler", "--scripts-only", action="store_true",
+                        help="Small Python, shell, Git and Make layer. Supports --display.")
     layer_options(parser)
     parser.add_argument("--cache",type=Path,required=True)
     parser.add_argument("--root",type=Path,required=True,help="New tool directory")
     parser.add_argument("--lock",type=Path,required=True,help="New inventory path outside the tool directory")
     args=parser.parse_args()
     resolve_layer_options(parser,args,args.arch)
-    if args.scripts_only and (args.cargo_layer or args.display):
-        parser.error("--scripts-only excludes registries, compilers and graphics")
+    if args.no_compiler and (args.cargo_layer or args.game):
+        parser.error("--no-compiler excludes registries and game toolchains")
     require(not os.path.lexists(args.root) and not os.path.lexists(args.lock) and not args.lock.resolve().is_relative_to(args.root.resolve()),"New distinct destinations required")
     args.root.mkdir()
     args.root=args.root.resolve()
-    tools=prepare(args, scripts_only=args.scripts_only)
+    tools=prepare(args, scripts_only=args.no_compiler)
     registry=args.pilot or args.studio_registry
     if registry:tools["studio"]=attach_pilot(args.root,registry,args.pilot_sha256)
     if args.cargo_layer:

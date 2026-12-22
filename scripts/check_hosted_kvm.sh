@@ -29,10 +29,10 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     cargo build --locked --target "$guest" -p kithrail-guest
 python3 -B scripts/build_guest.py --arch x86_64 --binary "target/$guest/debug/kithrail-guest" \
     --output "$work/base" --cache "$work/alpine"
-python3 -B scripts/devkit.py --arch x86_64 --scripts-only --cache "$work/toolcache" \
+python3 -B scripts/devkit.py --arch x86_64 --no-compiler --display --cache "$work/toolcache" \
     --root "$work/tools" --lock "$work/scripts.json"
 python3 -B scripts/build_tools.py build --root "$work/tools" --image "$work/base" \
-    --output "$work/image" --max-mib 192 --lock "$work/scripts.json"
+    --output "$work/image" --max-mib 512 --lock "$work/scripts.json"
 cargo test --locked --target "$target" --workspace --test appliance --lib --no-run --message-format=json > "$work/build.json"
 test_binary() {
     jq -esr --arg name "$1" '[.[] | select(.reason=="compiler-artifact" and .target.name==$name and .executable) |
@@ -107,9 +107,12 @@ check_guest() {
 check_guest "$tests" actual_private_guest actual_installation_diagnostic
 check_guest "$tests" interruption::cancel_running_check
 check_guest "$tests" interruption::lost_controller
-# A final launch in the same slot verifies it can be reused after interruption.
+# A fresh launch in the same slot verifies it can be reused after interruption.
 check_guest "$tests" actual_private_guest
+# Use only synthetic repositories and a guest X11 session. A planted image
+# and an application that never draws the requested scene must both fail.
+check_guest "$tests" actual_pinned_provenance actual_copy_on_write_sources actual_private_display
 # Deterministic provider replies, actual encrypted loopback sync and protected
 # guest checks. No account or publication credentials enter these fixtures.
 check_guest "$runtime" tests::executable_reviewer_challenge tests::search::search_rejection_credit_handoff_and_recovery
-echo "**KVM passed** with private edits, interruption, recovery and a verified five-peer correction." >> "$GITHUB_STEP_SUMMARY"
+echo "**KVM passed** with private edits, interruption, scoped Git input, verified pixels and a five-peer correction." >> "$GITHUB_STEP_SUMMARY"

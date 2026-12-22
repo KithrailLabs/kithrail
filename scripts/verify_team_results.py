@@ -10,6 +10,7 @@ import json
 import math
 from pathlib import Path
 import re
+from statistics import median
 
 from fleet_soak import builds_digest, encode, executable_digest, require, valid_release
 from team_series import digest
@@ -29,6 +30,35 @@ def duration(value):
 def count(value):
     require(type(value) is int and 0 <= value < 2**64, "Invalid counter")
     return value
+
+
+def timings(seconds):
+    """Summarize validated elapsed times without comparing wall clocks."""
+    ordered = sorted(seconds)
+    if not ordered:
+        return None
+    return dict(samples=len(ordered), median=round(median(ordered), 6),
+                p95=ordered[math.ceil(len(ordered)*.95)-1], maximum=ordered[-1])
+
+
+def work_measurements(rows, cycles, accepted, totals):
+    # Three observers report the same outcome. A call is local to its
+    # device. A missing count on any one device affects that whole cycle.
+    rounds = [[rows[i, n] for i in range(3)] for n in range(1, cycles+1)]
+    missing = [n for n, group in enumerate(rounds, 1)
+               if any(row["local"]["unreported"] for row in group)]
+    reported = totals["tokens"] / accepted if accepted else None
+    return dict(
+        round_seconds=timings(max(row["duration_seconds"] for row in group) for group in rounds),
+        restart_seconds=timings(row["restart_seconds"] for row in rows.values()
+                                if row["restart_seconds"] is not None),
+        calls_with_usage=totals["calls"]-totals["unreported"],
+        cycles_with_missing_usage=missing,
+        # Keep the lower bound for older consumers. Only publish a full
+        # rate for comparisons when every call has a token count.
+        reported_tokens_per_acceptance=reported,
+        tokens_per_acceptance=reported if not missing else None,
+    )
 
 
 def identifier(value, length=64):
@@ -258,8 +288,11 @@ def verify(files, kind, local=False, minimum=0, require_decisions=False, release
             local_stats = row["local"]
             for key in LOCAL:
                 totals[key] += count(local_stats[key])
+            reported_calls = local_stats["calls"] - local_stats["unreported"]
             require(local_stats["tokens"] == local_stats["input"] + local_stats["output"]
-                    and local_stats["unreported"] <= local_stats["calls"]
+                    and 0 <= reported_calls <= local_stats["tokens"]
+                    and bool(reported_calls) == bool(local_stats["tokens"])
+                    and local_stats["failures"] + local_stats["interruptions"] <= local_stats["calls"]
                     and (local_stats["calls"] > 0 if kind == "work" else not any(local_stats[k] for k in LOCAL)),
                     "Unexpected model usage")
     for i, entry in sorted(end.items()):
@@ -287,8 +320,7 @@ def verify(files, kind, local=False, minimum=0, require_decisions=False, release
     return dict(consistent=True, kind=kind, local_rehearsal=local, cycles=cycles, systems=systems,
                 builds_sha256=builds, binaries_checked=bool(binaries),
                 project_totals=aggregate, usage_totals=totals, series_sha256=chain, decision_cycles=decision_cycles,
-                reported_tokens_per_acceptance=(totals["tokens"]/aggregate["accepted"]
-                                                if aggregate["accepted"] else None))
+                **work_measurements(rows, cycles, aggregate["accepted"], totals))
 
 
 if __name__ == "__main__":

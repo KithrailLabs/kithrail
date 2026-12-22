@@ -8,7 +8,7 @@ import unittest
 
 from fleet_soak import builds_digest, encode
 from team_series import digest
-from verify_team_results import LOCAL, PROJECT, ROLES, records, verify
+from verify_team_results import LOCAL, PROJECT, ROLES, records, timings, verify
 
 
 def fixtures(local, work, decisions=True):
@@ -206,9 +206,38 @@ class TestLogs(unittest.TestCase):
         combined = self.check(fixtures(False,True))
         self.assertEqual(combined["project_totals"]["accepted"],2)
         self.assertEqual(combined["reported_tokens_per_acceptance"],132)
+        self.assertEqual(combined["tokens_per_acceptance"],132)
+        self.assertEqual(combined["calls_with_usage"],6)
+        self.assertEqual(combined["cycles_with_missing_usage"],[])
         local = self.check(fixtures(True,False), True, "preflight")
         self.assertTrue(local["local_rehearsal"])
         self.assertIsNone(local["reported_tokens_per_acceptance"])
+        self.assertIsNone(local["tokens_per_acceptance"])
+
+    def test_a_single_missing_call_prevents_a_cost_comparison(self):
+        sample = fixtures(False, True)
+        sample[1][1]["local"].update(calls=2, unreported=1, interruptions=1)
+        report = self.check(sample)
+        self.assertEqual(report["calls_with_usage"], 6)
+        self.assertEqual(report["usage_totals"]["calls"], 7)
+        self.assertEqual(report["cycles_with_missing_usage"], [2])
+        self.assertEqual(report["reported_tokens_per_acceptance"], 132)
+        self.assertIsNone(report["tokens_per_acceptance"])
+        for row in sample[1][:2]:
+            row["local"].update(unreported=1, input=0, output=0, tokens=0, calls=1)
+        self.assertEqual(self.check(sample)["cycles_with_missing_usage"], [1, 2])
+
+    def test_timings_use_the_slowest_observer_per_cycle_and_every_actual_restart(self):
+        sample = fixtures(False, True)
+        sample[2][0]["duration_seconds"] = 9
+        sample[0][1]["duration_seconds"] = 7
+        sample[1][1]["restart_seconds"] = 1.5
+        sample[1][-1]["longest_restart_seconds"] = 1.5
+        result = self.check(sample)
+        self.assertEqual(result["round_seconds"], dict(samples=2, median=8, p95=9, maximum=9))
+        self.assertEqual(result["restart_seconds"], dict(samples=3, median=.5, p95=1.5, maximum=1.5))
+        self.assertEqual(timings(reversed(range(1, 21)))["p95"], 19)
+        self.assertIsNone(timings([]))
 
     def test_no_promotion_from_local_or_short_run(self):
         sample = fixtures(False,True)
@@ -228,6 +257,10 @@ class TestLogs(unittest.TestCase):
             lambda s:s[1][1].update(started_offset=6),
             lambda s:s[1][1].update(duration_seconds=float("nan")),
             lambda s:s[1][0]["local"].update(tokens=1),
+            lambda s:s[1][0]["local"].update(interruptions=1, failures=1),
+            lambda s:s[1][0]["local"].update(unreported=1),
+            lambda s:s[1][0]["local"].update(tokens=0, input=0, output=0),
+            lambda s:s[1][0]["local"].update(calls=45),
             lambda s:s[2][1]["project"].update(regressions=1),
             lambda s:s[2][-1].update(device=s[0][-1]["device"]),
             lambda s:s[2].pop(),

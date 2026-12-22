@@ -12,7 +12,7 @@ The [Native builds workflow](../.github/workflows/build.yml) builds the daemon a
 
 ## Read a run
 
-Check the commit SHA and all five conclusions in [Actions](https://github.com/KithrailLabs/kithrail/actions/workflows/build.yml). Each runner installs the locked frontend dependencies without lifecycle scripts, checks and builds the Svelte UI, then links the Rust programs with the lockfile enforced. It links every test binary for that host and runs selected tests. Platform-specific tests use their native APIs. Unix process signals, file modes and guest tests stay on Unix hosts.
+Check the commit SHA and all five conclusions in [Actions](https://github.com/KithrailLabs/kithrail/actions/workflows/build.yml). Each runner installs the locked frontend dependencies without lifecycle scripts, checks and builds the Svelte UI, then links the Rust programs with the lockfile enforced. Linux and macOS run the full standard Cargo suite. Windows links every test binary for its host and runs selected tests, including the planning and review prompts. Unix process signals, file modes and guest tests stay on Unix hosts. Tests marked `ignored` require separate checks with their stated prerequisites.
 
 Each runner builds the TypeScript Cursor adapter and tests cancellation, tool refusal and final receipts with synthetic responses. Four runners also load the SDK without signing in. The pinned SDK lacks a native Windows ARM64 package. A successful import on Windows x86-64 does not grant the Windows daemon permission to launch a provider.
 
@@ -78,8 +78,9 @@ Except on Windows ARM64, use `node workers/cursor/dist/main.js --probe` to verif
 
 ```sh
 cargo build --locked -p kithrail-isolation --bin kithrail-vm
+cargo test --locked --workspace --no-fail-fast -- --test-threads=2
 python3 -B scripts/model_build.py test -- --test-threads=2
 (cd scripts && python3 -B -m unittest test_model_build)
 ```
 
-Use the [workflow](../.github/workflows/build.yml) for the exact runtime, provider and desktop test filters. CI supplies the full matching `--target` explicitly for each Rust command. Keep test data and generated output outside a working checkout.
+Use the [workflow](../.github/workflows/build.yml) for the Windows runtime, provider and desktop test filters. On Linux, run `python3 -B -m unittest discover` from `scripts` to check the packaging and trial tools. CI supplies the full matching `--target` explicitly for each Rust command. Keep test data and generated output outside a working checkout.

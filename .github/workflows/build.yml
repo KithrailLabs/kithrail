@@ -69,10 +69,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config libdbus-1-dev libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
-      - name: Verify installed guides, licenses, peer trials and guest workspaces
+      - name: Test installation, licenses, peer trials and guest workspaces
         if: runner.os == 'Linux'
         working-directory: scripts
-        run: python3 -B -m unittest test_package_guides test_fleet test_self_workspaces test_backlog test_host_kit
+        run: python3 -B -m unittest discover
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
@@ -103,39 +103,51 @@ jobs:
       - name: Build native guest launcher
         if: runner.os != 'Windows'
         run: cargo build --locked --target ${{ matrix.target }} -p kithrail-isolation --bin kithrail-vm
+      - name: Run the standard workspace suite
+        if: runner.os != 'Windows'
+        run: cargo test --locked --target ${{ matrix.target }} --workspace --no-fail-fast -- --test-threads=2
+      # The remaining Windows tests exercise Unix hosts, isolated guests,
+      # POSIX shell fixtures or Unix signal behavior. Link every test target.
       - name: Link all workspace test binaries
+        if: runner.os == 'Windows'
         run: cargo test --locked --target ${{ matrix.target }} --workspace --no-run
       - name: Check private state, partitions and accounting
+        if: runner.os == 'Windows'
         run: >-
           cargo test --locked --target ${{ matrix.target }} --workspace --test organization --
           --test-threads=2
       - name: Check targeted sync, revocation and signed delivery
+        if: runner.os == 'Windows'
         run: >-
           cargo test --locked --target ${{ matrix.target }} --workspace --test peers -- --test-threads=1
           notifications_query_only_the_current_sending_member
           owner_leaving_the_old_topic_prompts_a_membership_check
           pause_delivery_and_custody_survive_disconnect_and_encrypted_recovery
       - name: Check model eligibility, operator independence and recovery
+        if: runner.os == 'Windows'
         run: >-
           cargo test --locked --target ${{ matrix.target }} --workspace --lib -- --test-threads=2
           tests::coverage:: independence:: trials::team:: trials::reports:: network::tests:: outcomes::tests::
           dashboard::efficiency:: tests::review_retry:: benchmark::tests:: benchmark::review::tests::
-          prompts::document::tests::
+          prompts::
           notifications_are_scoped_and_coalesced_until_read
           a_silent_first_handshake_refreshes_the_enrolled_contact
           tests::weight_licenses::restricting_this_computer tests::volunteers::offers_never_grant_membership
           doctor::tests::an_executable_does_not_enable_windows_guests
       - name: Check provider boundaries and resource limits
+        if: runner.os == 'Windows'
         run: >-
           cargo test --locked --target ${{ matrix.target }} --workspace --lib
           -- --test-threads=2 monitor::tests:: tests::offline_model_import tests::verify_exact_model_stream
           codex::tests::local_visual_inputs_stay codex::tests::elapsed_reset
           codex::tests::fail_closed_for_unknown_limits cursor::tests::
       - name: Check desktop publication permissions
+        if: runner.os == 'Windows'
         run: >-
           cargo test --locked --target ${{ matrix.target }} --workspace --bin kithrail-desktop --
           publication::tests::app_keys_cannot_replace
       - name: Run native tests
+        if: runner.os == 'Windows'
         run: >-
           cargo test --locked --target ${{ matrix.target }} --lib -p kithrail-core -p kithrail-protocol -p
           kithrail-scheduler -p kithrail-avatar -p kithrail-store -p kithrail-windows
@@ -144,6 +156,7 @@ jobs:
           cargo test --locked --target ${{ matrix.target }} --lib -p kithrail-inference --
           --ignored --exact monitor::tests::native_resource_sample --nocapture
       - name: Exercise encrypted recovery, contribution receipts and loopback peers
+        if: runner.os == 'Windows'
         run: >-
           cargo test --locked --no-fail-fast --target ${{ matrix.target }} --workspace --test accounts
           --test contribution --test headless -- --test-threads=1

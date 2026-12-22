@@ -619,6 +619,22 @@ impl Benchmark {
         static SUITE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         SUITE.get_or_init(|| kithrail_core::digest(&Self::questions().collect::<Vec<_>>()))
     }
+
+    /// Each question must have exactly one result. An extra pass for one
+    /// skill cannot compensate for an absent, conflicting or unknown result.
+    pub fn complete(&self) -> bool {
+        static SKILLS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+        let skills = SKILLS.get_or_init(|| Self::questions().map(|q| q.0).collect());
+        self.passed.len() + self.failed.len() == skills.len()
+            && skills.iter().all(|&skill| {
+                self.passed
+                    .iter()
+                    .chain(&self.failed)
+                    .filter(|s| s.as_str() == skill)
+                    .count()
+                    == 1
+            })
+    }
 }
 impl Worker {
     pub async fn benchmark(&mut self, cancel: &CancellationToken) -> Result<Benchmark> {

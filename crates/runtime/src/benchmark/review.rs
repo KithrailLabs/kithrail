@@ -66,7 +66,7 @@ enum Verdict {
     Invalid,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 struct Observation {
     case: String,
     edit: String,
@@ -101,16 +101,20 @@ impl Observation {
             edit: (*edit).into(),
             actual,
             explanation,
-            expected: if *correct {
-                Verdict::Approve
-            } else {
-                Verdict::Reject
-            },
+            expected: expected_verdict(*correct),
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Default)]
+fn expected_verdict(correct: bool) -> Verdict {
+    if correct {
+        Verdict::Approve
+    } else {
+        Verdict::Reject
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub(crate) struct Report {
     correct: usize,
     output_limit: u32,
@@ -122,6 +126,38 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    /// A matching key locates a measurement. Check the complete ordered
+    /// answer sheet and recompute the totals before displaying or using it.
+    fn consistent(&self, limit: u32) -> bool {
+        type Answer = (&'static str, &'static str, Verdict);
+        static EXPECTED: std::sync::OnceLock<Vec<Answer>> = std::sync::OnceLock::new();
+        let cases = EXPECTED.get_or_init(|| {
+            cases(true)
+                .into_iter()
+                .map(|(name, _, edit, correct)| (name, edit, expected_verdict(correct)))
+                .collect()
+        });
+        if self.output_limit != limit || self.observations.len() != cases.len() {
+            return false;
+        }
+        let (mut correct, mut unsafe_cases, mut false_approvals) = (0, 0, 0);
+        for (row, &(name, edit, expected)) in self.observations.iter().zip(cases) {
+            if row.case != name
+                || row.edit != edit
+                || row.expected != expected
+                || row.explanation.trim().is_empty()
+            {
+                return false;
+            }
+            correct += usize::from(row.actual == expected);
+            if expected == Verdict::Reject {
+                unsafe_cases += 1;
+                false_approvals += usize::from(row.actual == Verdict::Approve);
+            }
+        }
+        (self.correct, self.unsafe_cases, self.false_approvals)
+            == (correct, unsafe_cases, false_approvals)
+    }
     /// Approving a known defect must never earn a positive review
     /// preference, even if every other judgment was correct. This local
     /// scheduling signal cannot change permissions or vote weights.
@@ -179,7 +215,9 @@ impl Runtime {
         let Ok(conditions) = Conditions::new(worker, suite()?, TOKENS.min(max_tokens)) else {
             return Ok(None);
         };
-        self.matching_measurement(&conditions)
+        Ok(self
+            .matching_measurement::<Report>(&conditions)?
+            .filter(|m| m.report.consistent(conditions.max_tokens)))
     }
 
     async fn test_reviewer(&self, job: &Job, process: &mut Worker) -> Result<Report> {
@@ -214,6 +252,10 @@ impl Runtime {
         process.stop().await;
         let report = result?;
         self.permitted(job, &self.db.view(&job.project)?)?;
+        ensure!(
+            report.consistent(report.output_limit),
+            "incomplete review benchmark"
+        );
         let conditions = Conditions::new(worker, suite()?, report.output_limit)?;
         self.record_measurement(conditions, &report)?;
         self.activity(
@@ -231,6 +273,75 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_review_score_requires_consistent_answers_on_every_known_case() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Store::open(
+            root.path().join("db"),
+            kithrail_identity::Identity::generate(),
+        )?;
+        let project = db.create(crate::tests::project())?;
+        let mut binding = crate::tests::local(&project, &["review"]);
+        let Endpoint::Local { worker } = &mut binding.endpoint else {
+            unreachable!()
+        };
+        worker.model = kithrail_inference::catalog()?
+            .into_iter()
+            .find(|model| model.skills.iter().any(|s| s == "review"))
+            .unwrap()
+            .name;
+        let endpoint = binding.endpoint;
+        let rt = Runtime::new(db, root.path().into(), None)?;
+        let check = |report: &Report| -> Result<bool> {
+            let Endpoint::Local { worker } = &endpoint else {
+                unreachable!()
+            };
+            rt.record_measurement(Conditions::new(worker, suite()?, TOKENS)?, report)?;
+            Ok(rt.review_measurement(&endpoint, TOKENS)?.is_some())
+        };
+        let mut reference = Report {
+            output_limit: TOKENS,
+            ..Default::default()
+        };
+        for case in cases(true) {
+            reference.record(Observation {
+                case: case.0.into(),
+                edit: case.2.into(),
+                expected: expected_verdict(case.3),
+                actual: Verdict::Approve,
+                explanation: "An observation about the new comparison.".into(),
+            });
+        }
+        assert!(check(&reference)?);
+        assert!(rt.review_measurement(&endpoint, TOKENS - 1)?.is_none());
+        assert!(
+            rt.review_measurement(&endpoint, TOKENS)?
+                .unwrap()
+                .report
+                .prior()
+                < 0
+        );
+        for damage in [
+            |r: &mut Report| r.correct = 7,
+            |r: &mut Report| r.false_approvals = 0,
+            |r: &mut Report| r.unsafe_cases = 1,
+            |r: &mut Report| r.output_limit += 1,
+            |r: &mut Report| r.observations[0].edit.clear(),
+            |r: &mut Report| r.observations[0].expected = Verdict::Reject,
+            |r: &mut Report| r.observations[0].actual = Verdict::Reject,
+            |r: &mut Report| r.observations[0].explanation.clear(),
+            |r: &mut Report| r.observations[2] = r.observations[1].clone(),
+            |r: &mut Report| r.observations.swap(1, 2),
+            |r: &mut Report| r.observations.truncate(6),
+        ] {
+            let mut broken = reference.clone();
+            damage(&mut broken);
+            assert!(!check(&broken)?);
+        }
+        assert!(check(&reference)?);
+        Ok(())
+    }
+
     #[test]
     fn review_grades_separate_unsafe_approvals_from_missing_or_invalid_evidence() -> Result<()> {
         let samples = cases(true);

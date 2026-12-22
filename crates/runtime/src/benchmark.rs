@@ -66,7 +66,18 @@ impl Runtime {
         &self,
         conditions: &Conditions,
     ) -> Result<Option<Measurement<T>>> {
-        let stored: Option<Measurement<T>> = self.db.local(&conditions.key())?;
+        // Ignore a legacy or incomplete score instead of disabling unrelated
+        // projects. Database failures and unreadable JSON still surface.
+        let stored: Option<Measurement<T>> = match self.db.local(&conditions.key()) {
+            Err(error)
+                if error
+                    .downcast_ref::<serde_json::Error>()
+                    .is_some_and(|e| e.is_data()) =>
+            {
+                None
+            }
+            other => other?,
+        };
         Ok(stored.filter(|m| m.conditions == *conditions))
     }
 
@@ -89,7 +100,9 @@ impl Runtime {
             // Missing local authority must not hide unrelated dashboard data.
             return Ok(None);
         };
-        self.matching_measurement(&conditions)
+        Ok(self
+            .matching_measurement::<Benchmark>(&conditions)?
+            .filter(|m| m.report.complete()))
     }
     pub(crate) fn start_benchmark(
         self: &Arc<Self>,
@@ -242,7 +255,7 @@ mod tests {
                 peak_mib: 10,
                 generated: 14,
                 millis: 20,
-                passed: vec!["code".into()],
+                passed: vec!["code".into(), "tool".into(), "classify".into()],
                 failed: vec!["reason".into()],
             },
         )?;
@@ -272,6 +285,20 @@ mod tests {
         );
         // An index entry alone cannot attribute different evidence.
         let mut report = check(config.clone())?.unwrap();
+        for incomplete in [
+            vec!["code"],
+            vec!["code", "tool", "unknown"],
+            vec!["code", "tool", "reason"],
+            vec!["code", "tool", "code"],
+        ] {
+            report.report.passed = incomplete.into_iter().map(str::to_owned).collect();
+            rt.db.set_local(&key, &report)?;
+            assert!(check(config.clone())?.is_none());
+        }
+        rt.db
+            .set_local(&key, &json!({"at":now(),"conditions":report.conditions}))?;
+        assert!(check(config.clone())?.is_none());
+        report.report.passed = vec!["code".into(), "tool".into(), "classify".into()];
         report.conditions.suite = "old".into();
         rt.db.set_local(&key, &report)?;
         assert!(check(config)?.is_none());

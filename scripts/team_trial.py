@@ -145,6 +145,27 @@ def verify_scope(state, fixture, owner, *, released=None):
         require(view["spec"] == fixture["spec"], "Scope differs from the local exercise")
 
 
+def approved_proposal(state):
+    """The closed exercise has just two reviewers and no operator retries."""
+    ready = [key for key, gate in state["gates"].items()
+             if gate == "approved" and not state["pending_evidence"].get(key)]
+    require(len(ready) <= 1, "Ambiguous winning proposal")
+    if ready:
+        return ready[0]
+    for key in state.get("preferred_candidates", {}).values():
+        queue = state["review_queue"].get(key)
+        if not queue or state["gates"].get(key) != "review":
+            continue
+        # Lack of connectivity or a busy reviewer is temporary. Only the
+        # reviewing device can know that its own evidence limit was reached.
+        votes = len(state["view"]["candidates"][key]["reviews"])
+        needed = votes + queue["remaining"]
+        require(needed <= 2, "A third independent reviewer is needed outside the trial roster")
+        held = sum(bool(row.get("hold")) for row in queue["local"])
+        require(needed + held <= 2, "A trial reviewer exhausted its evidence prompts")
+    return None
+
+
 def assess(node, project, view, candidate, members, *, adopted=False):
     """Reopen the three different proof objects before agreeing on a candidate."""
     change = view["candidates"][candidate]
@@ -351,11 +372,7 @@ class Team(Series):
                millis=check["millis"])
 
     def development(self):
-        def approved(s):
-            ids = [c for c,gate in s["gates"].items() if gate == "approved" and not s["pending_evidence"].get(c)]
-            require(len(ids) <= 1, "Ambiguous winning proposal")
-            return ids[0] if ids else None
-        candidate = self.until("approved proposal and evidence", approved)
+        candidate = self.until("approved proposal and evidence", approved_proposal)
         state = self.state()
         proof = assess(self.node, self.project, state["view"], candidate, self.members)
         self.send("evidence", digest=proof)

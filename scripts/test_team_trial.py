@@ -7,8 +7,41 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from team_trial import assess, decision_receipt, participants, verify_scope
+from team_trial import approved_proposal, assess, decision_receipt, participants, verify_scope
 from verify_peer_os import Linux, goal_progress, launch
+
+
+class ReviewCapacity(unittest.TestCase):
+    def setUp(self):
+        self.queue = dict(remaining=1, eligible=0, remote_online=0, local=[])
+        self.votes = {"a": {}}
+        self.state = dict(gates={"c": "review"}, pending_evidence={},
+                          preferred_candidates={"t": "c"}, review_queue={"c": self.queue},
+                          view={"candidates": {"c": {"reviews": self.votes}}})
+
+    def test_unavailable_reviewers_and_missing_proofs_can_recover(self):
+        self.assertIsNone(approved_proposal(self.state))
+        self.queue["local"] = [{"hold": None, "retry_at": 100}]
+        self.assertIsNone(approved_proposal(self.state))
+        self.state["gates"]["c"] = "approved"
+        self.state["pending_evidence"]["c"] = ["rerun"]
+        self.assertIsNone(approved_proposal(self.state))
+        self.state["pending_evidence"].clear()
+        self.assertEqual(approved_proposal(self.state), "c")
+        self.state["gates"]["other"] = "approved"
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+            approved_proposal(self.state)
+
+    def test_closed_roster_can_neither_retry_a_hold_nor_break_a_split(self):
+        self.queue["local"] = [{"hold": "local-only"}]
+        with self.assertRaisesRegex(RuntimeError, "exhausted"):
+            approved_proposal(self.state)
+        self.queue["local"] = []
+        self.votes["b"] = {}
+        with self.assertRaisesRegex(RuntimeError, "third independent"):
+            approved_proposal(self.state)
+        self.state["preferred_candidates"] = {"t": "replacement"}
+        self.assertIsNone(approved_proposal(self.state))
 
 
 class LinuxPeer(unittest.TestCase):

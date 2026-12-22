@@ -164,12 +164,50 @@ def build_details(entry):
     return dict(release=entry["release"], daemon_sha256=entry["daemon_sha256"])
 
 
-def network(files, local, minimum, release=None, binaries=()):
+def local_cpu(row, run, plan, systems, notes, required):
+    """Check child process accounting against the restored trial, once per host."""
+    matched = row is not None and "run" in row
+    require(not required or matched, "Missing CPU measurement with a trial ID")
+    if row is None:
+        return None
+    require(not matched or row["run"] == run, "CPU measurement belongs to a different trial")
+    binary = identifier(row.get("daemon_sha256"))
+    require(all(s.get("daemon_sha256") == binary for s in systems),
+            "CPU measurement used a different daemon")
+    require(count(row["decisions"]) == notes and
+            all(count(row[k]) == plan[k] for k in ("size", "interval", "disrupt_every")),
+            "CPU measurement differs from the trial schedule")
+    elapsed, cpu = duration(row["elapsed"]), duration(row["cpu_seconds"])
+    # The writer and catch-up durations are each rounded to hundredths.
+    require(cpu > 0 and elapsed > 0 and all(
+        elapsed + .011 >= s["elapsed_seconds"] + s["final_sync_seconds"] for s in systems
+    ), "CPU measurement does not span the trial")
+    cores, per_note = duration(row["mean_cores"]), duration(row["cpu_ms_per_decision"])
+    if matched:
+        consistent = cores == round(cpu / elapsed, 3) and per_note == round(cpu * 1000 / notes, 3)
+    else:
+        # Older drivers rounded the totals and rates independently. Allow
+        # half of the final decimal place on each recorded measurement.
+        consistent = (abs(cores * elapsed - cpu) <= .0005 * (cores + elapsed + 1) + 1e-8
+                      and abs(per_note * notes - cpu * 1000) <= .0005 * notes + .5 + 1e-8)
+    require(consistent, "CPU rates disagree with child time and decision count")
+    return dict(run_matched=matched, elapsed_seconds=elapsed, cpu_seconds=cpu,
+                mean_cores=cores, cpu_ms_per_decision=per_note)
+
+
+def network(files, local, minimum, release=None, binaries=(), require_cpu=False):
     require(len(files) == 1 if local else 3 <= len(files) <= 8,
             "Use one log for a local rehearsal or one log per participating device")
-    end = {}
+    end, cpu = {}, None
     for path in files:
-        entries = [e for e in records(path) if "result" in e]
+        entries = []
+        for entry in records(path):
+            require(cpu is None, "Only one CPU measurement is allowed at the end of a local trial")
+            if entry.get("phase") == "local_cpu":
+                require(local and "result" not in entry, "Expected CPU data from a local trial only")
+                cpu = entry
+            elif "result" in entry:
+                entries.append(entry)
         require(3 <= len(entries) <= 8 if local else len(entries) == 1, "Missing or duplicate result")
         for row in entries:
             index = count(row["index"])
@@ -214,15 +252,18 @@ def network(files, local, minimum, release=None, binaries=()):
                             longest_restart_seconds=longest,worst_round_lag=row["worst_round_lag"],
                             final_sync_seconds=duration(row["final_sync_seconds"])))
     return dict(consistent=True,kind="sync",local_rehearsal=local,run=run,systems=systems,
+                local_cpu=local_cpu(cpu, run, plan, systems, n*writes, require_cpu),
                 builds_sha256=builds, binaries_checked=bool(binaries),
                 decisions_sha256=history,notes=n*writes,restarts=sum(s["restarts"] for s in systems))
 
 
-def verify(files, kind, local=False, minimum=0, require_decisions=False, release=None, binaries=()):
+def verify(files, kind, local=False, minimum=0, require_decisions=False, release=None, binaries=(),
+           require_cpu=False):
     require(not require_decisions or kind == "work", "Decision receipts require a development run")
+    require(not require_cpu or (local and kind == "sync"), "CPU receipts require a local sync trial")
     count(minimum)
     if kind == "sync":
-        return network(files, local, minimum, release, binaries)
+        return network(files, local, minimum, release, binaries, require_cpu)
     require(len(files) == (1 if local else 3),
             "Use three separate peer logs or --local with one rehearsal log")
     rows, end = {}, {}
@@ -335,11 +376,14 @@ if __name__ == "__main__":
                         help="Compare daemon bytes with the receipts. Supply one file for all peers or repeat in participant index order")
     parser.add_argument("--require-decisions", action="store_true",
                         help="Require matching plan and acceptance receipts for every development cycle")
+    parser.add_argument("--require-cpu", action="store_true",
+                        help="Require a child CPU measurement matching this local sync run ID")
     args = parser.parse_args()
     if args.minimum_seconds < 0:
         parser.error("Use a nonnegative minimum")
     try:
         print(json.dumps(verify(args.logs, args.kind, args.local, args.minimum_seconds,
-                                args.require_decisions, args.require_release, args.require_binary), indent=2))
+                                args.require_decisions, args.require_release, args.require_binary,
+                                args.require_cpu), indent=2))
     except (ValueError, RuntimeError, KeyError, IndexError, TypeError, OSError, OverflowError) as problem:
         parser.exit(1, f"Could not verify trial records. {problem}\n")

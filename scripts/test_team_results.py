@@ -40,14 +40,15 @@ def fixtures(local, work, decisions=True):
 
 
 class TestLogs(unittest.TestCase):
-    def check(self, events, local=False, kind="work", minimum=0, decisions=False, release=None, binaries=()):
+    def check(self, events, local=False, kind="work", minimum=0, decisions=False, release=None, binaries=(),
+              cpu=False):
         with tempfile.TemporaryDirectory(prefix="kr-results-") as d:
             paths = []
             for i, records in enumerate([sum(events, [])] if local else events):
                 path = Path(d)/str(i)
                 path.write_text("Operator prompt\n"+"\n".join(map(json.dumps, records))+"\n")
                 paths.append(path)
-            return verify(paths[::-1], kind, local, minimum, decisions, release, binaries)
+            return verify(paths[::-1], kind, local, minimum, decisions, release, binaries, cpu)
 
     def with_builds(self, events, shared=False):
         copy = deepcopy(events)
@@ -159,7 +160,7 @@ class TestLogs(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.check(preflight, kind="preflight")
 
-    def test_full_network_receipts(self):
+    def network_sample(self):
         devices=[str(i)*64 for i in range(1,6)]
         members=hashlib.sha256(encode(devices).encode()).hexdigest()
         sample=[[dict(result="passed",index=i,restored=True,local_rehearsal=False,run="e"*32,
@@ -169,6 +170,11 @@ class TestLogs(unittest.TestCase):
                       notes=55,elapsed=41.2,restarts=(11+i)//7,restart_seconds=1.2,final_sync_seconds=.12,
                       peak_bytes=512,initial_bytes=100,profile_limit_bytes=4096,worst_round_lag=4)]
                 for i,device in enumerate(devices)]
+        return sample
+
+    def test_full_network_receipts(self):
+        sample = self.network_sample()
+        devices = [rows[0]["device"] for rows in sample]
         with self.assertRaises(RuntimeError):
             self.check(sample,kind="sync",minimum=41,release="0.1.2")
         current=self.with_builds(sample)
@@ -201,6 +207,47 @@ class TestLogs(unittest.TestCase):
         for rows in sample:
             rows[0]["local_rehearsal"]=True
         self.assertTrue(self.check(sample,local=True,kind="sync")["local_rehearsal"])
+
+    def test_child_cpu_must_match_the_restored_run_and_every_daemon(self):
+        sample = self.with_builds(self.network_sample(), shared=True)
+        row = sample[0][0]
+        measure = dict(phase="local_cpu", run=row["run"], daemon_sha256=row["daemon_sha256"],
+                       decisions=55, size=5, interval=4, disrupt_every=7, elapsed=50,
+                       cpu_seconds=60, mean_cores=1.2, cpu_ms_per_decision=1090.909)
+        with self.assertRaisesRegex(RuntimeError, "local trial"):
+            self.check(sample+[[measure]], kind="sync")
+        for peer in sample:
+            peer[0]["local_rehearsal"] = True
+
+        def checked(*reports, required=True):
+            return self.check(sample + [list(reports)], kind="sync", local=True, cpu=required)["local_cpu"]
+
+        self.assertIsNone(checked(required=False))
+        self.assertTrue(checked(measure)["run_matched"])
+        legacy = measure.copy()
+        legacy.pop("run")
+        legacy["cpu_ms_per_decision"] += .005  # independent rounding in older logs
+        self.assertFalse(checked(legacy, required=False)["run_matched"])
+        for reports in [(), (legacy,), (measure, measure)]:
+            with self.assertRaises(RuntimeError):
+                checked(*reports)
+        for edit in (dict(run="a"*32), dict(run=None), dict(daemon_sha256="d"*64),
+                     dict(size=4), dict(decisions=54), dict(interval=3), dict(disrupt_every=8),
+                     dict(elapsed=41.3, mean_cores=round(60/41.3, 3)),
+                     dict(cpu_seconds=True), dict(cpu_seconds=float("inf")),
+                     dict(mean_cores=1.201), dict(cpu_ms_per_decision=1090.91)):
+            with self.subTest(edit=edit), self.assertRaises(RuntimeError):
+                checked(dict(measure, **edit), required=False)
+        with self.assertRaises(RuntimeError):
+            checked(dict(legacy, cpu_seconds=20), required=False)
+        sample[1][0].update(daemon_sha256="c"*64)
+        digest = builds_digest((p[0]["device"], p[0]) for p in sample)
+        for peer in sample:
+            peer[0]["builds_sha256"] = digest
+        with self.assertRaisesRegex(RuntimeError, "different daemon"):
+            checked(measure)
+        with self.assertRaisesRegex(RuntimeError, "local sync"):
+            self.check(fixtures(True, True), local=True, cpu=True)
 
     def test_preflight_and_live_summary(self):
         combined = self.check(fixtures(False,True))

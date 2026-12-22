@@ -70,12 +70,20 @@ class TestInputs(unittest.TestCase):
         args = SimpleNamespace(size=8, interval=15, seconds=119, disrupt_every=8)
         before = SimpleNamespace(children_user=9, children_system=2, user=0)
         after = SimpleNamespace(children_user=129, children_system=42, user=230)
-        result = cpu_report(args, "test", 128, before, after)
+        runs = ["a"*32]*args.size
+        result = cpu_report(args, "test", runs, 128, before, after)
+        self.assertEqual(result["run"], runs[0])
         self.assertEqual(result["decisions"], 64)
         self.assertEqual(result["mean_cores"], 1.25)
         self.assertEqual(result["cpu_ms_per_decision"], 2500)
         with self.assertRaises(RuntimeError):
-            cpu_report(args, "test", 128, after, before)
+            cpu_report(args, "test", runs, 128, after, before)
+        for broken in (runs[1:], runs[1:]+["b"*32], [None]*args.size):
+            with self.assertRaises(RuntimeError):
+                cpu_report(args, "test", broken, 128, before, after)
+        rounded = cpu_report(args, "test", runs, 128.0004, before,
+                             SimpleNamespace(children_user=129.0004, children_system=42))
+        self.assertEqual(rounded, result)
 
     def test_restart_trial_rotates_the_latest_peer_and_requires_all_receipts(self):
         from verify_peer_restart import stagger, summary

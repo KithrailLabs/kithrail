@@ -466,6 +466,7 @@ class Trial:
                restart_seconds=round(self.longest_restart, 2),
                final_sync_seconds=round(catchup, 2), worst_round_lag=self.worst_lag,
                initial_bytes=baseline, peak_bytes=self.peak, decisions_sha256=proof[1])
+        return self.run_id
 
 
 @contextlib.contextmanager
@@ -497,21 +498,24 @@ def rehearse(args, stop, *, prepare=temporary_node, create_project=create, trial
             tasks = [pool.submit(trial(n, project, owner.device["id"], args, stop).exercise)
                      for n in nodes]
             try:
-                for future in concurrent.futures.as_completed(tasks):
-                    future.result()
+                return [future.result() for future in concurrent.futures.as_completed(tasks)]
             finally:
                 stop.set()
 
 
-def cpu_report(args, binary, elapsed, before, after):
+def cpu_report(args, binary, runs, elapsed, before, after):
     """Include every reaped test child, even a daemon that crashed mid-round."""
+    require(len(runs) == args.size and runs[0] and len(set(runs)) == 1,
+            "CPU measurement must cover one complete trial")
     cpu = ((after.children_user - before.children_user)
            + (after.children_system - before.children_system))
     decisions = args.size * math.ceil(args.seconds / args.interval)
-    require(cpu >= 0 and elapsed > 0 and decisions > 0, "Invalid process accounting")
-    return dict(phase="local_cpu", daemon_sha256=binary, size=args.size, decisions=decisions,
+    # Derive rates from the published totals so the verifier can reproduce them.
+    elapsed, cpu = round(elapsed, 3), round(cpu, 3)
+    require(cpu > 0 and elapsed > 0 and decisions > 0, "Invalid process accounting")
+    return dict(phase="local_cpu", run=runs[0], daemon_sha256=binary, size=args.size, decisions=decisions,
                 interval=args.interval, disrupt_every=args.disrupt_every,
-                elapsed=round(elapsed, 3), cpu_seconds=round(cpu, 3),
+                elapsed=elapsed, cpu_seconds=cpu,
                 mean_cores=round(cpu / elapsed, 3), cpu_ms_per_decision=round(cpu * 1000 / decisions, 3))
 
 
@@ -557,11 +561,11 @@ def main():
         if args.measure_cpu:
             binary = executable_digest(args.binary)
             started, before = time.monotonic(), os.times()
-        rehearse(args, stop)
+        runs = rehearse(args, stop)
         if args.measure_cpu:
             elapsed, after = time.monotonic() - started, os.times()
             require(binary == executable_digest(args.binary), "Rehearsal binary changed")
-            output(**cpu_report(args, binary, elapsed, before, after))
+            output(**cpu_report(args, binary, runs, elapsed, before, after))
     else:
         with temporary_node(args) as node:
             project = enroll(node, args)

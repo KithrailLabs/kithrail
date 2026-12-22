@@ -44,13 +44,19 @@ For a larger comparison, add `--initial 2016` and reserve a quiet window. This u
 
 ### Compare synchronization costs
 
-On macOS or Linux, use the same machine, build profile and timing for each local run. Let one run finish before starting the next.
+On macOS or Linux, use the same machine, build profile and timing for each local run. Let one run finish before starting the next. Keep the combined output in a new private directory on the system drive.
 
 ```sh
-python3 -B scripts/fleet_soak.py local --binary "$BIN/kithraild" --size 8 --seconds 120 --interval 15 --disrupt-every 8 --measure-cpu
+RUN=$(mktemp -d "$TMPDIR/kr-cpu.XXXXXXXX") || exit 1
+python3 -B scripts/fleet_soak.py local --binary "$BIN/kithraild" --size 8 \
+  --seconds 120 --interval 15 --disrupt-every 8 --measure-cpu > "$RUN/sync.log" &&
+python3 -B scripts/verify_team_results.py --kind sync --local --minimum-seconds 120 \
+  --require-binary "$BIN/kithraild" --require-cpu "$RUN/sync.log"
 ```
 
 The final `local_cpu` line reports cumulative user and system CPU time from test children through shutdown, including pairing, restarts, backup and restore. It excludes the Python driver and unrelated applications. One mean core corresponds to one second of CPU time per second of elapsed time. Compare CPU milliseconds per signed decision only across equivalent runs with all receipts verified. A local run cannot measure the cost of a physical network.
+
+The verifier checks that this line follows every restore, matches all daemon hashes and covers the full write and catch-up periods. It recalculates both rates using the number of decisions in the verified histories. With `--require-cpu`, a missing measurement or one without the matching run ID fails verification. Older logs with a CPU summary but no ID can still be checked without that flag. They report `local_cpu.run_matched` as false. Logs with no measurement return `null` for `local_cpu`. Remove the private log and directory when you finish comparing the runs.
 
 On one Apple Silicon Mac, six consecutive trials used the command above with a 240-second catch-up deadline and a 512 MiB ceiling per profile. The two daemon builds ran in the order A, B, B, A, A, B. Each trial delivered the same 64 signed decisions to all eight local peers, forced eight restarts and verified eight offline restores. Each trial created its own keys and history.
 

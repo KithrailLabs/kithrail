@@ -315,7 +315,7 @@ export interface Snapshot {
   validation_queue?:MapOf<{reason:string;needs_another_device:boolean;remote:number;remote_online:number}>;
   review_queue:MapOf<{remaining:number;eligible:number;remote:number;remote_online:number;need_family:boolean;split:boolean;
     local:{agent:string;reason:string;retry_at:number|null;hold?:string|null}[]}>;
-  metrics:MapOf<number>;waiting:MapOf<string[]>;bids:{task:string;agent:string;score:number;probability:number;exploring:boolean;continuing?:boolean;estimated_tokens:number;estimated_seconds:number;first_pass:number;review_effort:number;funding:{route:'local'|'included'|'metered';scarcity:number}}[];
+  metrics:MapOf<number>;waiting:MapOf<string[]>;bids:{task:string;agent:string;score:number;probability:number;exploring:boolean;continuing?:boolean;edit_evidence?:{correction:boolean;exact:number};estimated_tokens:number;estimated_seconds:number;first_pass:number;review_effort:number;funding:{route:'local'|'included'|'metered';scarcity:number}}[];
   model_usage:{agent:string;model:string;provider:string;activity:string;calls:number;failures:number;interruptions:number;
     outcomes?:{kind:'implementation'|'review';successful:number;assessed:number;per_100_calls:number|null;tokens_per_success:number|null};
     input:number;output:number;unreported:number;millis:number;peak_mib:number;updated:number}[];
@@ -329,7 +329,7 @@ export interface Snapshot {
   account_usage?:MapOf<AccountUsage>;
   accounts:MapOf<{capacity:number;spent:number;reserve_percent:number;emergency_percent:number;outstanding:MapOf<Exposure>;batch?:MeteredBatch;
     cap_micros:number;billed_micros:number;reset:number|null;estimated:boolean}>;
-  bindings:{id:string;agent:string;registered?:boolean;personal_blocked?:boolean;provider:string;model:string;review_benchmark?:ReviewBenchmark|null;retry_at?:number|null;retry_threads?:number|null;load_ms?:number|null;gpu:boolean;benchmark:{conditions?:BenchmarkConditions;at:number;load_ms:number;peak_mib:number;millis:number;generated:number;passed:string[];failed:string[]}|null;disabled:boolean;budget:boolean;funding_hold?:string|null;directed_budget?:boolean;skills:string[];projects:string[];account:string|null}[];
+  bindings:{id:string;agent:string;registered?:boolean;personal_blocked?:boolean;provider:string;model:string;review_benchmark?:ReviewBenchmark|null;edit_benchmark?:EditBenchmark|null;retry_at?:number|null;retry_threads?:number|null;load_ms?:number|null;gpu:boolean;benchmark:{conditions?:BenchmarkConditions;at:number;load_ms:number;peak_mib:number;millis:number;generated:number;passed:string[];failed:string[]}|null;disabled:boolean;budget:boolean;funding_hold?:string|null;directed_budget?:boolean;skills:string[];projects:string[];account:string|null}[];
   local_backend:'cpu'|'metal'|'cuda';contribution:Contribution;resource_limits:ResourceLimits;limits_hash:string;assigned:boolean;enrolled:boolean;shared_sources?:boolean;replicated_input:boolean;example:boolean;validation:boolean;blocked:string|null;automatic_guest_blocked?:string|null;disk_bytes:number;cache_mib:number;artifact_bytes:number;cache_disk_allowance?:number;sync_mib:number;missing:string[];
   catalog:LocalModel[];
   volunteer?:OfferStatus;
@@ -378,7 +378,7 @@ type Intent = 'model_trials' | 'set_model_trials' | 'trial_terms' | 'inspect_int
   | 'note' | 'answer' | 'reopen' | 'cancel' | 'permit' | 'pause' | 'stop_local' | 'contribute' | 'account' | 'billing_history' | 'withdraw' | 'thread' | 'decisions' | 'decision' | 'search'
   | 'preview_compute' | 'offer_compute' | 'end_offer' | 'verify_holdings' | 'review_groups' | 'retry_review'
   | 'outcome' | 'challenge_finding' | 'resolve_finding' | 'change_trial'
-  | 'withdraw_publisher' | 'symbols' | 'evidence' | 'visual_assessment' | 'patch' | 'invite' | 'join' | 'revoke' | 'ticket' | 'pair' | 'profile' | 'refresh' | 'setup_environment' | 'setup_local' | 'setup_team' | 'project_focus' | 'set_project_focus' | 'model_licenses' | 'set_model_licenses' | 'inspect_ollama' | 'ollama_terms' | 'import_ollama' | 'test_ollama' | 'inspect_cargo' | 'prepare_cargo' | 'remove_cargo' | 'cancel_install' | 'detach' | 'baseline' | 'benchmark_model' | 'adoption' | 'preview_share' | 'share' | 'provider_models' | 'codex_login' | 'codex_logout' | 'cancel_login' | 'setup_provider';
+  | 'withdraw_publisher' | 'symbols' | 'evidence' | 'visual_assessment' | 'patch' | 'invite' | 'join' | 'revoke' | 'ticket' | 'pair' | 'profile' | 'refresh' | 'setup_environment' | 'setup_local' | 'setup_team' | 'project_focus' | 'set_project_focus' | 'model_licenses' | 'set_model_licenses' | 'inspect_ollama' | 'ollama_terms' | 'import_ollama' | 'test_ollama' | 'inspect_cargo' | 'prepare_cargo' | 'remove_cargo' | 'cancel_install' | 'detach' | 'baseline' | 'benchmark_model' | 'benchmark_edits' | 'adoption' | 'preview_share' | 'share' | 'provider_models' | 'codex_login' | 'codex_logout' | 'cancel_login' | 'setup_provider';
 
 export function request<T = unknown>(op:Intent, args:Record<string,unknown> = {}):Promise<T> {
   return invoke<T>('control', {request:{...args,op}});
@@ -410,6 +410,11 @@ export interface BenchmarkConditions {
   model:string; weights_sha256:string; license:string; license_sha256:string[];
   formatter:string|null; suite:string; system:string; architecture:string;
   gpu:boolean; threads:number; max_tokens:number;
+}
+export interface EditBenchmark {
+  at:number; generated:number; millis:number; peak_mib:number;
+  conditions:BenchmarkConditions;
+  observations:{case:string;correction:boolean;verdict:'exact'|'unchanged'|'different'|'invalid'}[];
 }
 export interface ReviewBenchmark {
   conditions?:BenchmarkConditions;

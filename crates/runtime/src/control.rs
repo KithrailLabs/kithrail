@@ -550,6 +550,10 @@ pub enum Control {
         #[serde(default)]
         review: bool,
     },
+    BenchmarkEdits {
+        project: Id,
+        binding: Id,
+    },
     Assign {
         project: Id,
         #[serde(default)]
@@ -1950,7 +1954,16 @@ impl Runtime {
                 review,
             } => {
                 self.settings().require_current_installation()?;
-                self.start_benchmark(&self.access(&project)?, &binding, review)?
+                let suite = if review {
+                    benchmark::Suite::Review
+                } else {
+                    benchmark::Suite::General
+                };
+                self.start_benchmark(&self.access(&project)?, &binding, suite)?
+            }
+            BenchmarkEdits { project, binding } => {
+                self.settings().require_current_installation()?;
+                self.start_benchmark(&self.access(&project)?, &binding, benchmark::Suite::Edits)?
             }
             Detach { project, binding } => self.detach(&project, binding.as_deref())?,
             Assign {

@@ -28,6 +28,40 @@ pub struct Fit {
     pub review: Rating,
     pub assist: Rating,
     pub discover: Rating,
+    /// Device-local calibration. Only a relevant bid exposes one sample count.
+    #[serde(skip)]
+    pub edits: Option<EditScores>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EditScores {
+    pub first: u8,
+    pub correction: u8,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub struct EditEvidence {
+    pub correction: bool,
+    pub exact: u8,
+}
+
+impl EditScores {
+    pub(super) fn evidence(self, correction: bool) -> Option<EditEvidence> {
+        let exact = if correction {
+            self.correction
+        } else {
+            self.first
+        };
+        (exact <= 3).then_some(EditEvidence { correction, exact })
+    }
+}
+
+impl EditEvidence {
+    /// Three small exercises can move the multiplier by at most 0.0288.
+    /// The queue further discounts this as project outcomes accrue.
+    pub(super) fn prior(self) -> f64 {
+        (2. * f64::from(self.exact) - 3.) * 300.
+    }
 }
 
 impl Rating {

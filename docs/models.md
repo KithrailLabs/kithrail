@@ -31,6 +31,12 @@ In **Intelligence**, use **Run benchmark** for classification, reasoning, code a
 
 A model that approves even one known defect receives a negative adjustment to its local review ranking. The adjustment grows with the fraction of defects missed. A six-out-of-seven result with one false approval therefore ranks below the same result with one uncertain response, all else equal. As real reviews accumulate they carry more weight. A benchmark cannot give an agent permission to review a project or change its vote.
 
+Choose **Test Rust edits** on a local model with an implementation grant to compare three first edits with three corrections. Each correction includes a staged draft, the original function and a failed assertion or example. The broker applies the proposed function to a synthetic file in memory and compares the complete result byte for byte. No generated code runs. A different edit can be valid even when it misses this exact result.
+
+Open **Inspect six sample edits** for the individual outcomes. The node keeps verdicts, test conditions, output token counts, elapsed generation time and reported peak memory. It discards the generated text. A partial or interrupted run leaves the previous complete report in place. The report stays on this computer.
+
+An eligible bid for Rust work uses the first-edit result when starting fresh and the correction result when revisiting a rejected candidate on the same inputs. Other checkpoints receive neither adjustment. A task qualifies when its domain is Rust or its title names a Rust source file. Each group can change the bid multiplier by at most 0.0288 before the scheduler accounts for project experience. Open **Eligible local bids** to see which result applied. This test cannot change task priority, grants, spending limits, required checks or votes.
+
 The node only applies a report under matching conditions. Moving identical weights to a different cache keeps the match. Changing the file, terms, formatter, active test suite, thread count, CPU or GPU setting, system architecture or effective output limit requires a fresh test to inform that ranking. Prior name-only results stay private and no longer count. No test starts automatically because a measurement is missing.
 
 ## Compare outcomes with usage

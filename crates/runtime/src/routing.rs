@@ -137,6 +137,11 @@ impl Runtime {
             if let Some(test) = self.review_measurement(&binding.endpoint, max_tokens)? {
                 fit.review.prior(test.report.prior());
             }
+            if !view.spec.repos.is_empty()
+                && let Some(test) = self.edit_measurement(&binding.endpoint, max_tokens)?
+            {
+                fit.edits = test.report.scores();
+            }
         }
         for row in usage {
             let rating = match row.activity.as_str() {

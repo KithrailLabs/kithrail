@@ -1,7 +1,14 @@
 //! Synthetic calibration tasks. No repository, project context or remote API.
+pub(crate) mod edits;
 pub(crate) mod review;
 use super::*;
 use kithrail_inference::{Benchmark, Worker, WorkerConfig};
+
+pub(crate) enum Suite {
+    General,
+    Review,
+    Edits,
+}
 
 /// Local evidence follows the authorized artifact, test suite and execution
 /// conditions. No path, private registry reference or raw prompt is stored.
@@ -88,7 +95,7 @@ impl Runtime {
         self: &Arc<Self>,
         v: &View,
         id: &str,
-        review: bool,
+        suite: Suite,
     ) -> Result<()> {
         ensure!(
             !v.paused && self.db.pending(&v.project)? == 0,
@@ -115,7 +122,11 @@ impl Runtime {
             spec: digest(&v.spec),
             epoch: v.epoch,
             start: now(),
-            op: Operation::Benchmark { review },
+            op: match suite {
+                Suite::General => Operation::Benchmark { review: false },
+                Suite::Review => Operation::Benchmark { review: true },
+                Suite::Edits => Operation::BenchmarkEdits,
+            },
             provider: Some(worker.clone()),
             token: self.stop.child_token(),
         };
@@ -146,7 +157,7 @@ impl Runtime {
         self.bump("");
         Ok(())
     }
-    pub(crate) async fn run_benchmark(&self, job: &Job, review: bool) -> Result<()> {
+    pub(crate) async fn run_benchmark(&self, job: &Job) -> Result<()> {
         let binding = job
             .provider
             .as_ref()
@@ -155,8 +166,13 @@ impl Runtime {
         let Endpoint::Local { worker } = &binding.endpoint else {
             bail!("local model required")
         };
-        if review {
-            return self.run_review_benchmark(job, worker).await;
+        match job.op {
+            Operation::BenchmarkEdits => return self.run_edit_benchmark(job, worker).await,
+            Operation::Benchmark { review: true } => {
+                return self.run_review_benchmark(job, worker).await;
+            }
+            Operation::Benchmark { review: false } => {}
+            _ => bail!("expected a benchmark job"),
         }
         let mut process = Worker::launch(worker, &job.token).await?;
         let result = process.benchmark(&job.token).await;

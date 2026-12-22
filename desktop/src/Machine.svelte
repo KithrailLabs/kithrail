@@ -5,6 +5,7 @@
   import ReviewGroups from './ReviewGroups.svelte';
   import AccountUsage from './AccountUsage.svelte';
   import ReviewMeasurement from './ReviewMeasurement.svelte';
+  import EditMeasurement from './EditMeasurement.svelte';
   import BenchmarkEvidence from './BenchmarkEvidence.svelte';
   import { Laptop, CircleStop, Pause, Play, UserRoundPlus, KeyRound, Network, Cpu, Activity, HardDrive,
     Radio, ShieldCheck, RefreshCw, Gauge, ArrowRight, Fingerprint, Link2, Clock3, LockKeyhole, CircleAlert } from '@lucide/svelte';
@@ -53,7 +54,11 @@
           <button class="list-item bare" onclick={()=>ws.open('task',bid.task)}>
             <div class="grow"><strong>{view?.tasks[bid.task]?.work.title}</strong>
               <small>{ws.name(bid.agent)} · {Math.round(bid.probability/100)}% estimated success · {number(bid.estimated_tokens)} tokens · {bid.estimated_seconds}s</small>
-              <small>{Math.round(bid.first_pass/100)}% estimated first pass · {bid.review_effort<2500?'Low':bid.review_effort<5000?'Moderate':'High'} review effort · {bid.funding.route==='local'?'Local model':bid.funding.route==='metered'?'Capped metered use':'Included allowance'}{bid.funding.scarcity>=6000?' · Conserving calls':''}{bid.continuing?' · Returning author':''}</small></div>
+              <small>{Math.round(bid.first_pass/100)}% estimated first pass · {bid.review_effort<2500?'Low':bid.review_effort<5000?'Moderate':'High'} review effort · {bid.funding.route==='local'?'Local model':bid.funding.route==='metered'?'Capped metered use':'Included allowance'}{bid.funding.scarcity>=6000?' · Conserving calls':''}{bid.continuing?' · Returning author':''}</small>
+              {#if bid.edit_evidence}
+                <small>Rust {bid.edit_evidence.correction?'corrections':'first edits'} · {bid.edit_evidence.exact} of 3 exact matches in local tests</small>
+              {/if}
+            </div>
             <Badge value={bid.exploring?'exploring':'score'} text={bid.exploring?'Exploration':(bid.score/10000).toFixed(1)+' pts'}/>
           </button>
         {:else}<p>{d.blocked||'No eligible unclaimed tasks for this node.'}</p>{/each}
@@ -117,6 +122,7 @@
           {#each localModels as model}
             {@const report=model.benchmark}
             {@const reviewer=model.skills.includes('review')&&policy?.grants[d.device.id]?.trusted}
+            {@const editJob=d.jobs.find(job=>job.agent===model.agent&&job.operation?.kind==='benchmark_edits')}
             {@const trial=d.jobs.find(job=>job.agent===model.agent&&job.operation?.kind==='benchmark'&&job.operation.review)}
             {@const unavailable=ws.working||d.jobs.length>0||!!d.blocked||model.disabled||view?.paused||!d.enrolled}
             {@const busy=d.jobs.some(job=>job.agent===model.agent&&job.label==='Benchmarking local model')}
@@ -137,6 +143,16 @@
                 onclick={()=>ws.act('benchmark_model',{project:ws.project,binding:model.id},'Started local benchmark')}>
                 <Play size={13}/>{busy?'Running benchmark…':report?'Run again':'Run benchmark'}
               </button>
+              {#if model.edit_benchmark}
+                <EditMeasurement report={model.edit_benchmark} time={d.time}/>
+              {/if}
+              {#if model.skills.includes('implement')}
+                <small>Try three Rust edits and three corrections using synthetic examples. Takes several minutes. No project files are used.</small>
+                <button class="text-btn" disabled={unavailable||!!d.model_licenses?.blocked[model.model]}
+                  onclick={()=>ws.act('benchmark_edits',{project:ws.project,binding:model.id},'Started local Rust edit test')}>
+                  <Play size={13}/>{editJob?(editJob.progress?.step||'Testing Rust edits…'):model.edit_benchmark?'Retest Rust edits':'Test Rust edits'}
+                </button>
+              {/if}
               {#if model.review_benchmark}
                 <ReviewMeasurement report={model.review_benchmark} time={d.time}/>
               {/if}

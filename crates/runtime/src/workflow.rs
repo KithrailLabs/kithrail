@@ -10,6 +10,7 @@ pub(super) mod review_retry;
 pub(crate) enum Operation {
     Baseline,
     Benchmark { review: bool },
+    BenchmarkEdits,
     Connect,
     Plan { objective: Id, revision: u32 },
     Implement { attempt: Id, score: u32 },
@@ -32,7 +33,11 @@ impl Operation {
             | Self::Discover { .. } => true,
             // A requested baseline is interactive. Local benchmarks and
             // model connections keep the inference activity policy.
-            Self::Baseline | Self::Benchmark { .. } | Self::Connect | Self::Publish { .. } => false,
+            Self::Baseline
+            | Self::Benchmark { .. }
+            | Self::BenchmarkEdits
+            | Self::Connect
+            | Self::Publish { .. } => false,
         }
     }
 }
@@ -212,6 +217,7 @@ impl Operation {
             Operation::Baseline => "Testing pinned inputs",
             Operation::Benchmark { review: false } => "Benchmarking local model",
             Operation::Benchmark { review: true } => "Testing review accuracy",
+            Operation::BenchmarkEdits => "Testing Rust edits",
             Operation::Connect => "Connecting",
             Operation::Plan { .. } => "Planning",
             Operation::Implement { .. } => Self::IMPLEMENTING,
@@ -1059,10 +1065,14 @@ impl Runtime {
             }
             if inner.testing_hardware()
                 || inner.jobs.len() >= usize::from(rules.slots)
-                || inner
-                    .jobs
-                    .values()
-                    .any(|j| matches!(j.op, Operation::Baseline | Operation::Benchmark { .. }))
+                || inner.jobs.values().any(|j| {
+                    matches!(
+                        j.op,
+                        Operation::Baseline
+                            | Operation::Benchmark { .. }
+                            | Operation::BenchmarkEdits
+                    )
+                })
             {
                 break;
             }

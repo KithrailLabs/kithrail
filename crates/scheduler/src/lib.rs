@@ -3,7 +3,7 @@
 use kithrail_core::*;
 pub mod focus;
 mod matching;
-pub use matching::{Fit, Rating};
+pub use matching::{EditEvidence, EditScores, Fit, Rating};
 mod priority;
 use priority::bid_urgency;
 pub use priority::{DispatchRank, WorkStep, urgency};
@@ -231,6 +231,8 @@ pub struct Bid {
     pub exploring: bool,
     /// A small preference for reusing an author and preserving the review pool.
     pub continuing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_evidence: Option<EditEvidence>,
     pub estimated_tokens: u32,
     pub estimated_seconds: u32,
     pub urgency: u64,
@@ -364,6 +366,7 @@ fn rank(
     Ok(Bid {
         agent: id,
         continuing,
+        edit_evidence: None,
         task: t.id.clone(),
         funding,
         first_pass: (first * 10000.) as u32,
@@ -404,6 +407,14 @@ pub fn geometry_domain(domain: &str) -> bool {
     )
 }
 
+fn rust_task(work: &Work) -> bool {
+    work.domain.eq_ignore_ascii_case("rust")
+        || work
+            .title
+            .split(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '_' | '-'))
+            .any(|word| word.trim_end_matches('.').ends_with(".rs"))
+}
+
 /// The dispatcher and dashboard supply the same optional device evidence.
 /// Domain outcomes and allocation limits remain primary. The small general
 /// prior fades as a worker establishes a record in this particular domain.
@@ -421,6 +432,8 @@ pub fn matched_queue(
     // Every bid in this pass sees the same immutable history. Calculate a
     // prior once per eligible agent and domain, without caching across views.
     let mut profiles = BTreeMap::new();
+    let measured_spec = (!view.spec.repos.is_empty() && fit.values().any(|f| f.edits.is_some()))
+        .then(|| digest(&view.spec));
     let waiting: BTreeSet<_> = view
         .unanswered()
         .into_iter()
@@ -450,6 +463,16 @@ pub fn matched_queue(
         }
         let urgency = bid_urgency(view, t, at);
         let previous = view.recovery(t);
+        // A resumed checkpoint can be an unfinished first edit. Use the
+        // correction samples only for a rejected candidate on these inputs.
+        let edit_phase = measured_spec
+            .as_ref()
+            .filter(|_| rust_task(&t.work))
+            .and_then(|spec| match previous {
+                None => Some(false),
+                Some(a) if &a.basis == spec && view.correction(a).is_some() => Some(true),
+                Some(_) => None,
+            });
         for (index, (a, c)) in agents.iter().enumerate() {
             if !view.spec.allowed_providers.contains(&a.provider)
                 || view.spec.check_agent_license(a).is_err()
@@ -469,7 +492,13 @@ pub fn matched_queue(
                     } else {
                         0.
                     };
-                    let bias = (f64::from(rating.implement.score) - 5000. + geometry) / 10000.;
+                    bid.edit_evidence = rating
+                        .edits
+                        .zip(edit_phase)
+                        .and_then(|(scores, phase)| scores.evidence(phase));
+                    let edit = bid.edit_evidence.map_or(0., EditEvidence::prior);
+                    let bias =
+                        (f64::from(rating.implement.score) - 5000. + geometry + edit) / 10000.;
                     let factor = 1. + bias * 0.32 * 4. / (4. + exp.personal.attempts as f64);
                     bid.score = (bid.score as f64 * factor).round().min(1_000_000.) as u32;
                 }

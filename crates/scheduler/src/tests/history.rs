@@ -273,10 +273,9 @@ fn shared_bid_history_matches_individual_scores_in_each_domain() {
     }
 }
 
-#[test]
-fn continuity_preserves_reviewers_without_overriding_budget_or_hardware() {
+fn correction_fixture() -> (View, Agent, Capacity, Task) {
     let (mut view, agent) = recorded();
-    let (_, mut cap, t) = fixtures();
+    let (_, cap, t) = fixtures();
     view.spec = ProjectSpec::observe("Timetable", "Keep timetables concise");
     view.spec.repos.push(Repository {
         name: "demo".into(),
@@ -308,11 +307,78 @@ fn continuity_preserves_reviewers_without_overriding_budget_or_hardware() {
     );
     let a = view.attempts.get_mut("a").unwrap();
     a.basis = digest(&view.spec);
+    view.candidates.get_mut("c").unwrap().spec = a.basis.clone();
+    view.recovery_points.insert(t.id.clone(), a.id.clone());
+    (view, agent, cap, t)
+}
+
+#[test]
+fn local_rust_edit_samples_only_affect_matching_eligible_bids() {
+    let (mut view, agent, mut cap, task) = correction_fixture();
+    let mut fit = Fit {
+        edits: Some(EditScores {
+            first: 3,
+            correction: 0,
+        }),
+        ..Default::default()
+    };
+    let offer = |v: &View, f: Fit, c: &Capacity| {
+        matched_queue(
+            v,
+            &[(agent.clone(), c.clone())],
+            70,
+            1,
+            &Map::from([(agent.id(), f)]),
+        )
+        .pop()
+    };
+    let plain = offer(&view, Fit::default(), &cap).unwrap();
+    let retry = offer(&view, fit, &cap).unwrap();
+    assert_eq!(
+        retry.edit_evidence,
+        Some(EditEvidence {
+            correction: true,
+            exact: 0
+        })
+    );
+    assert!(retry.score < plain.score);
+    assert_eq!(retry.probability, plain.probability);
+    assert_eq!(retry.urgency, plain.urgency);
+    view.tasks.get_mut(&task.id).unwrap().work.domain = "art".into();
+    assert_eq!(offer(&view, fit, &cap), offer(&view, Fit::default(), &cap));
+    view.tasks.get_mut(&task.id).unwrap().work.title =
+        "Fix the size function in src/draw.rs.".into();
+    assert_eq!(
+        offer(&view, fit, &cap).unwrap().edit_evidence,
+        retry.edit_evidence
+    );
+    view.candidates.clear();
+    view.attempts.clear();
+    view.recovery_points.clear();
+    let first = offer(&view, fit, &cap).unwrap();
+    assert_eq!(
+        first.edit_evidence,
+        Some(EditEvidence {
+            correction: false,
+            exact: 3
+        })
+    );
+    assert!(first.score > offer(&view, Fit::default(), &cap).unwrap().score);
+    cap.funding = None;
+    assert!(offer(&view, fit, &cap).is_none());
+    cap.funding = Some(Funding::LOCAL);
+    fit.edits.as_mut().unwrap().first = 4;
+    assert_eq!(offer(&view, fit, &cap), offer(&view, Fit::default(), &cap));
+}
+
+#[test]
+fn continuity_preserves_reviewers_without_overriding_budget_or_hardware() {
+    let (mut view, agent, mut cap, t) = correction_fixture();
+    let a = view.attempts.get_mut("a").unwrap();
     a.result = None;
     a.artifact = Some("f".repeat(64));
     a.suspended = true;
     view.continuations.push(a.id.clone());
-    view.recovery_points.insert(t.id.clone(), a.id.clone());
     view.candidates.clear();
     let mut other = agent.clone();
     other.node = "b".repeat(64);

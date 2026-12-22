@@ -275,10 +275,12 @@ impl Runtime {
                 Some("Preparing the offline registry")
             } else if testing_hardware {
                 Some("Testing this computer")
-            } else if jobs
-                .values()
-                .any(|j| matches!(j.op, Operation::Baseline | Operation::Benchmark { .. }))
-            {
+            } else if jobs.values().any(|j| {
+                matches!(
+                    j.op,
+                    Operation::Baseline | Operation::Benchmark { .. } | Operation::BenchmarkEdits
+                )
+            }) {
                 Some("A baseline or benchmark is running on this computer")
             } else {
                 None
@@ -711,6 +713,7 @@ impl Runtime {
             let retry_at = retry.get(&format!("provider/{id}")).filter(|t| **t > now());
             bindings.push(json!({"retry_at":retry_at,"retry_threads":retry_threads,"id":id,"agent":agent,"registered":registered,"provider":b.endpoint.kind(),"model":b.model,"family":b.family,"context":b.context,
                 "personal_blocked":personal_blocked,"funding_hold":funding_hold,"skills":local_roles,"benchmark":self.measurement(&b.endpoint)?,
+                "edit_benchmark":self.edit_measurement(&b.endpoint,settings.max_tokens)?,
                 "review_benchmark":self.review_measurement(&b.endpoint,settings.max_tokens)?,"gpu":matches!(&b.endpoint,Endpoint::Local{worker} if worker.gpu),"disabled":b.disabled,"account":b.payment.account(),"budget":budget.general,"directed_budget":budget.directed,
                 "load_ms":workers.get(id).map(|(_,millis)|*millis),"available":available.get(id),"projects":b.projects}));
         }

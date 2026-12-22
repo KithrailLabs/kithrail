@@ -119,6 +119,7 @@ enum Intent {
     Detach,
     Baseline,
     BenchmarkModel,
+    BenchmarkEdits,
     Adoption,
     Share,
 }

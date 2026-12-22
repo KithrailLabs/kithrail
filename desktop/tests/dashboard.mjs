@@ -232,7 +232,14 @@ try{
           ];
         }
         if(full)reply.bindings.push({id:'bench-probe',model:'Offline reviewer',agent:'sample',provider:'local',
-          skills:['review'],projects:[reply.view.project],disabled:true,benchmark:null,gpu:false,budget:true,account:null,
+          skills:['implement','review'],projects:[reply.view.project],disabled:true,benchmark:null,gpu:false,budget:true,account:null,
+          edit_benchmark:{at:reply.time-30,generated:615,millis:27000,peak_mib:1350,
+            conditions:{model:'Offline reviewer',weights_sha256:'1d'.repeat(32),license:'Apache-2.0',
+              license_sha256:[],formatter:null,suite:'ac'.repeat(32),
+              system:'linux',architecture:'x86_64',gpu:false,threads:2,max_tokens:512},
+            observations:['admit','fare','width','reserve','retry','fare_class'].map((name,i)=>({
+              case:name,correction:i>=3,verdict:['exact','different','exact','unchanged','exact','invalid'][i]
+            }))},
           review_benchmark:{at:reply.time-15,correct:1,false_approvals:1,unsafe_cases:1,output_limit:384,
             conditions:{model:'Offline reviewer',weights_sha256:'1d'.repeat(32),license:'Apache-2.0',
               license_sha256:['ef'.repeat(32)],formatter:null,suite:'ae'.repeat(32),
@@ -1390,6 +1397,18 @@ try{
           await fit();
           await capture('work-per-call');
           await page.getByText('Flawed changes approved · 1 of 1',{exact:true}).waitFor();
+          const edits=page.getByRole('region',{name:'Rust edit results'});
+          await edits.getByText('2 of 3 exact',{exact:true}).waitFor();
+          await edits.getByText('1 of 3 exact',{exact:true}).waitFor();
+          assert(await page.getByRole('button',{name:'Retest Rust edits'}).isDisabled());
+          await edits.getByText('Inspect six sample edits',{exact:true}).click();
+          await edits.getByText('Unchanged',{exact:true}).waitFor();
+          await edits.getByText('Different edit',{exact:true}).waitFor();
+          await edits.getByText('Invalid response',{exact:true}).waitFor();
+          await edits.getByText('Test conditions',{exact:true}).click();
+          await edits.getByText('ac'.repeat(32),{exact:true}).waitFor();
+          await fit();
+          await edits.getByText('Inspect six sample edits',{exact:true}).click();
           const review=page.locator('.review-measurement');
           await review.getByText('This result lowers the model’s local review ranking.',{exact:false}).waitFor();
           await review.getByText('Test conditions',{exact:true}).click();

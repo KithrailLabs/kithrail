@@ -4041,28 +4041,83 @@ async fn diagnostic_cannot_upgrade_a_classifier_to_reviewer() -> Result<()> {
     let before = db.record_ids(&p)?;
     let err = rt.control(command(true)?).await.unwrap_err();
     assert!(err.to_string().contains("project access"), "{err}");
+    let edits = json!({"op":"benchmark_edits","project":p,"binding":"local"});
+    let err = rt
+        .control(serde_json::from_value(edits.clone())?)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("project access"), "{err}");
+    let mut injection = edits;
+    injection["source"] = json!("untrusted");
+    assert!(serde_json::from_value::<Control>(injection).is_err());
     assert_eq!(db.record_ids(&p)?, before);
     assert!(rt.state.lock().jobs.is_empty());
     assert!(rt.dashboard(Some(&p))?["bindings"][0]["review_benchmark"].is_null());
+    assert!(rt.dashboard(Some(&p))?["bindings"][0]["edit_benchmark"].is_null());
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a signed local reviewer and the inference sandbox"]
 async fn reviewer_challenge_local_receipt() -> Result<()> {
+    let report = local_calibration_receipt(false).await?;
+    println!(
+        "Local review trial {} / 7, {} false approvals, {} tokens in {} ms",
+        report["correct"], report["false_approvals"], report["generated"], report["millis"]
+    );
+    assert_eq!(report["unsafe_cases"], 4);
+    assert_eq!(report["observations"].as_array().unwrap().len(), 7);
+    assert_eq!(report["output_limit"], 384);
+    assert_eq!(report["conditions"]["max_tokens"], 384);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a verified local coding model and the inference sandbox"]
+async fn edit_challenge_local_receipt() -> Result<()> {
+    let report = local_calibration_receipt(true).await?;
+    let rows = report["observations"]
+        .as_array()
+        .context("missing edit results")?;
+    assert_eq!(rows.len(), 6);
+    assert_eq!(report["conditions"]["max_tokens"], 512);
+    for row in rows {
+        println!(
+            "Edit test {} correction={} result={}",
+            row["case"], row["correction"], row["verdict"]
+        );
+    }
+    println!(
+        "Local edit trial {} tokens in {} ms, peak {} MiB",
+        report["generated"], report["millis"], report["peak_mib"]
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r.as_object().is_some_and(|o| o.len() == 3))
+    );
+    Ok(())
+}
+
+async fn local_calibration_receipt(edits: bool) -> Result<Value> {
     let root = tempfile::tempdir()?;
     let db = Store::open(root.path().join("db"), Identity::generate())?;
     let p = db.create(project())?;
     let rt = Runtime::new(db.clone(), root.path().into(), None)?;
-    let mut reviewer = local(&p, &["review"]);
+    let mut binding = local(&p, &[if edits { "implement" } else { "review" }]);
     let model = std::env::var("KITHRAIL_MODEL_ID")?;
-    reviewer.model = model.clone();
-    if let Endpoint::Local { worker } = &mut reviewer.endpoint {
+    let selected = kithrail_inference::catalog()?
+        .into_iter()
+        .find(|m| m.name == model)
+        .context("unknown sample model")?;
+    binding.family = selected.family;
+    binding.context = selected.context;
+    binding.model = model.clone();
+    if let Endpoint::Local { worker } = &mut binding.endpoint {
         worker.model = model;
     }
     rt.configure(Settings {
         contribution: enabled(),
-        bindings: Map::from([("local".into(), reviewer)]),
+        bindings: Map::from([("local".into(), binding)]),
         projects: Map::from([(p.clone(), Assignment::new(db.view(&p)?.spec))]),
         ..Default::default()
     })?;
@@ -4075,10 +4130,19 @@ async fn reviewer_challenge_local_receipt() -> Result<()> {
         on_ac: Some(true),
         ..Default::default()
     };
-    let run = || Control::BenchmarkModel {
-        review: true,
-        binding: "local".into(),
-        project: p.clone(),
+    let run = || {
+        if edits {
+            Control::BenchmarkEdits {
+                project: p.clone(),
+                binding: "local".into(),
+            }
+        } else {
+            Control::BenchmarkModel {
+                review: true,
+                binding: "local".into(),
+                project: p.clone(),
+            }
+        }
     };
     let before = db.record_ids(&p)?;
     rt.control(run()).await?;
@@ -4090,16 +4154,13 @@ async fn reviewer_challenge_local_receipt() -> Result<()> {
     })
     .await?;
     let dash = rt.dashboard(Some(&p))?;
-    let report = &dash["bindings"][0]["review_benchmark"];
+    let key = if edits {
+        "edit_benchmark"
+    } else {
+        "review_benchmark"
+    };
+    let report = &dash["bindings"][0][key];
     ensure!(!report.is_null(), "{}", dash["activity"]);
-    println!(
-        "Local review trial {} / 7, {} false approvals, {} tokens in {} ms",
-        report["correct"], report["false_approvals"], report["generated"], report["millis"]
-    );
-    assert_eq!(report["unsafe_cases"], 4);
-    assert_eq!(report["observations"].as_array().unwrap().len(), 7);
-    assert_eq!(report["output_limit"], 384);
-    assert_eq!(report["conditions"]["max_tokens"], 384);
     assert!(valid_hash(
         report["conditions"]["weights_sha256"].as_str().unwrap()
     ));
@@ -4109,11 +4170,8 @@ async fn reviewer_challenge_local_receipt() -> Result<()> {
     rt.stop_local()?;
     assert!(rt.control(run()).await.is_err());
     let again = Runtime::new(db, root.path().into(), None)?;
-    assert_eq!(
-        &again.dashboard(Some(&p))?["bindings"][0]["review_benchmark"],
-        report
-    );
-    Ok(())
+    assert_eq!(&again.dashboard(Some(&p))?["bindings"][0][key], report);
+    Ok(report.clone())
 }
 
 #[tokio::test]

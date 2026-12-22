@@ -475,7 +475,9 @@ impl Runtime {
         }
         match &job.op {
             Operation::Baseline => self.run_baseline(job, &v).await,
-            Operation::Benchmark { review } => self.run_benchmark(job, *review).await,
+            Operation::Benchmark { .. } | Operation::BenchmarkEdits => {
+                self.run_benchmark(job).await
+            }
             Operation::Connect => self.connect(job).await,
             Operation::Plan {
                 objective,

@@ -68,6 +68,50 @@ fn decoded(bytes: &[u8]) -> Result<(png::OutputInfo, Vec<u8>)> {
     ensure!(diff > 128, "empty screenshot");
     Ok((out, pixels))
 }
+/// Present a bounded part of an already failed run to its next author.
+/// These hints affect presentation only. Verification always reads the report.
+fn diagnostic(stream: &str, len: usize, budget: usize) -> String {
+    if len <= budget {
+        return stream.into();
+    }
+    if budget < 8 {
+        return stream.chars().take(budget).collect();
+    }
+    let anchor = stream.lines().find(|line| {
+        let line = line.trim_start();
+        [
+            "error[",
+            "error:",
+            "AssertionError:",
+            "assertion failed:",
+            "FAIL:",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+            || line.contains(" panicked at ")
+    });
+    if let Some(at) = anchor.and_then(|line| stream.find(line)) {
+        // Leave room to mark omitted output on both sides. When the
+        // diagnostic is near the end include the preceding context.
+        let width = budget - 4;
+        let start = stream[..at].chars().count().min(len - width);
+        let mut result = String::new();
+        if start > 0 {
+            result.push_str("…\n");
+        }
+        result.extend(stream.chars().skip(start).take(width));
+        if start + width < len {
+            result.push_str("\n…");
+        }
+        return result;
+    }
+    let head = budget / 3;
+    let mut result = stream.chars().take(head).collect::<String>();
+    result.push_str("\n…\n");
+    result.extend(stream.chars().skip(len - (budget - head - 3)));
+    result
+}
+
 /// Compare outside the guest. Keep spaces and empty lines significant.
 /// Only line ending style and one final newline may vary.
 fn compare_stdout(check: &str, expected: &str, actual: &str) -> Result<()> {
@@ -152,11 +196,17 @@ impl Report {
         let error = self.verify_result(check).err()?;
         let mut text = error.to_string();
         if self.status != 0 {
-            for stream in [&self.stderr, &self.stdout] {
-                let remaining = 768_usize.saturating_sub(text.chars().count() + 1);
-                if remaining > 0 && !stream.trim().is_empty() {
+            let (err, out) = (self.stderr.trim(), self.stdout.trim());
+            let (a, b) = (err.chars().count(), out.chars().count());
+            // Reserve space for each nonempty stream, redistributing the
+            // spare space from a short one. Progress must not hide a failure.
+            let room = 768_usize
+                .saturating_sub(text.chars().count() + usize::from(a > 0) + usize::from(b > 0));
+            let first = a.min((room / 2).max(room.saturating_sub(b)));
+            for (stream, size, budget) in [(err, a, first), (out, b, room - first)] {
+                if size > 0 && budget > 0 {
                     text.push('\n');
-                    text.extend(stream.trim().chars().take(remaining));
+                    text.push_str(&diagnostic(stream, size, budget));
                 }
             }
         }
@@ -524,6 +574,36 @@ mod tests {
         let message = report.failure_excerpt(&spec, "candidate").unwrap();
         assert!(message.contains("status 1\nerror: wrong boundary\n列"));
         assert_eq!(message.chars().count(), 768);
+        // Cargo writes compilation progress on stderr and the failing
+        // assertion on stdout, often among hundreds of other test results.
+        report.stderr = format!(
+            "{}error: test runner exited 101",
+            "   Compiling library\n".repeat(80)
+        );
+        report.stdout = format!(
+            "{}thread 'ordering' panicked at src/order.rs:12:9:\nassertion failed: before > after\n{}",
+            "test another_check ... ok\n".repeat(60),
+            "test following_check ... ok\n".repeat(60)
+        );
+        let before = digest(&report);
+        let excerpt = report.failure_excerpt(&spec, "candidate").unwrap();
+        assert!(
+            excerpt.contains("assertion failed: before > after"),
+            "{excerpt}"
+        );
+        assert!(excerpt.contains("error: test runner exited 101"));
+        assert!(excerpt.contains("src/order.rs:12:9"));
+        assert!(excerpt.chars().count() <= 768);
+        assert_eq!(digest(&report), before);
+        report.stderr = format!(
+            "{}\nerror[E0123]: incorrect type\n{}",
+            "診".repeat(1055),
+            "続".repeat(2056)
+        );
+        report.stdout.clear();
+        let excerpt = report.failure_excerpt(&spec, "candidate").unwrap();
+        assert!(excerpt.contains("error[E0123]: incorrect type"));
+        assert!(excerpt.chars().count() <= 768);
         assert!(report.failure_excerpt(&spec, "other").is_none());
         assert!(report.failure_excerpt(&guarded, "candidate").is_none());
         let mut changed = report.clone();

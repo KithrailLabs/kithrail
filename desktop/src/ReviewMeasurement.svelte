@@ -19,7 +19,7 @@
   <div class="line"><strong>Review accuracy</strong><small>{elapsed(report.at,time)}</small></div>
   <p class:amber={report.false_approvals>0}>Flawed changes approved · {report.false_approvals} of {report.unsafe_cases}</p>
   {#if report.conditions && report.false_approvals>0}
-    <small>This result lowers the model’s local review ranking. Vote weights stay unchanged.</small>
+    <small>This result lowers the model’s local review ranking. Catching real defects helps it recover. Vote weights stay unchanged.</small>
   {/if}
   <small>{report.correct} / {rows.length} correct decisions · {number(report.generated)} tokens · {(report.millis/1000).toFixed(1)} s</small>
   {#if report.conditions}<BenchmarkEvidence conditions={report.conditions}/>{/if}

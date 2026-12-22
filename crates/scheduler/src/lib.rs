@@ -26,6 +26,12 @@ pub struct Stats {
     pub tools: u64,
     pub reviews: u64,
     pub accurate: u64,
+    /// Resolved model judgments where rejecting the change was correct.
+    /// Guest checks which stopped a review before the model ran are separate.
+    #[serde(default)]
+    pub defect_reviews: u64,
+    #[serde(default)]
+    pub false_approvals: u64,
     /// Independently confirmed rejections made by protected guest checks.
     /// These earn credit even though the model never received a prompt.
     #[serde(default)]
@@ -144,6 +150,13 @@ pub fn experience(view: &View, agent: &Agent, domain: Option<&str>) -> Experienc
                     continue;
                 }
                 stats.reviews += 1;
+                // An accurate rejection or an inaccurate approval is an
+                // opportunity to detect a defect. Approving a clean change
+                // tells us nothing about this particular skill.
+                if vote.approve != accurate {
+                    stats.defect_reviews += 1;
+                    stats.false_approvals += u64::from(vote.approve);
+                }
                 if accurate {
                     stats.accurate += 1;
                 }

@@ -237,6 +237,11 @@ try{
         if(full){
           const sample={agent:'sample',model:'Offline reviewer',provider:'local',calls:8,
             input:600,output:200,millis:800,peak_mib:500,failures:1,interruptions:2,unreported:0,updated:reply.time};
+          reply.view.agents.sample={node:reply.device.id,model:sample.model,family:'test',provider:'local',
+            capabilities:['review'],context:4096,profile:{name:'',presentation:'neutral',
+              avatar:{version:1,face:0,hair:1,eyes:0,expression:0,outfit:0,accessory:0,skin:0,hair_color:0,eye_color:0,accent:0}}};
+          reply.experience.sample={personal:{attempts:4,accepted:2,reviews:3,accurate:1,
+            defect_reviews:2,false_approvals:1,confirmed_rejections:3},version:{},family:{}};
           reply.model_usage=[
             {...sample,activity:'Implementing',outcomes:{kind:'implementation',successful:2,assessed:4,
               per_100_calls:25,tokens_per_success:400}},
@@ -1438,6 +1443,8 @@ try{
           assert.equal(await page.locator('.call dd').getByText('400',{exact:true}).count(),1);
           await fit();
           await capture('work-per-call');
+          await page.getByText('Defective changes approved · 1 of 2',{exact:true}).waitFor();
+          await page.getByText('Confirmed by independent rerun · 3',{exact:true}).waitFor();
           await page.getByText('Flawed changes approved · 1 of 1',{exact:true}).waitFor();
           const edits=page.getByRole('region',{name:'Rust edit results'});
           await edits.getByText('2 of 3 exact',{exact:true}).waitFor();
@@ -1453,6 +1460,7 @@ try{
           await edits.getByText('Inspect six sample edits',{exact:true}).click();
           const review=page.locator('.review-measurement');
           await review.getByText('This result lowers the model’s local review ranking.',{exact:false}).waitFor();
+          await review.getByText('Vote weights stay unchanged.',{exact:false}).waitFor();
           await review.getByText('Test conditions',{exact:true}).click();
           await review.getByText('Linux x86-64 · CPU · 2 threads',{exact:true}).waitFor();
           for(const pair of ['1d','ef','ae'])await review.getByText(pair.repeat(32),{exact:true}).waitFor();

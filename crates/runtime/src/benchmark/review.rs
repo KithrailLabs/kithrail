@@ -129,6 +129,10 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    pub(crate) fn defect_sample(&self) -> (u64, u64) {
+        (self.false_approvals as u64, self.unsafe_cases as u64)
+    }
+
     /// A matching key locates a measurement. Check the complete ordered
     /// answer sheet and recompute the totals before displaying or using it.
     fn consistent(&self, limit: u32) -> bool {
@@ -293,7 +297,7 @@ mod tests {
             .find(|model| model.skills.iter().any(|s| s == "review"))
             .unwrap()
             .name;
-        let endpoint = binding.endpoint;
+        let endpoint = binding.endpoint.clone();
         let rt = Runtime::new(db, root.path().into(), None)?;
         let check = |report: &Report| -> Result<bool> {
             let Endpoint::Local { worker } = &endpoint else {
@@ -317,6 +321,21 @@ mod tests {
         }
         assert!(check(&reference)?);
         assert!(rt.review_measurement(&endpoint, TOKENS - 1)?.is_none());
+        let view = rt.db.view(&project)?;
+        let preference = |limit| -> Result<u32> {
+            Ok(rt
+                .fit(
+                    &view,
+                    "test",
+                    &Default::default(),
+                    Some(&binding),
+                    limit,
+                    std::iter::empty(),
+                )?
+                .review_order(1199))
+        };
+        assert_eq!(preference(TOKENS)?, 799);
+        assert_eq!(preference(TOKENS - 1)?, 1199);
         assert!(
             rt.review_measurement(&endpoint, TOKENS)?
                 .unwrap()
@@ -340,6 +359,7 @@ mod tests {
             let mut broken = reference.clone();
             damage(&mut broken);
             assert!(!check(&broken)?);
+            assert_eq!(preference(TOKENS)?, 1199);
         }
         assert!(check(&reference)?);
         Ok(())

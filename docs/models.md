@@ -31,7 +31,13 @@ In **Intelligence**, use **Run benchmark** for classification, reasoning, code a
 
 Before using a saved result, the node checks for one answer per question in the current suite. It recomputes the review score and false approvals from the seven individual judgments and checks the original output limit. A missing, duplicated or mismatched result contributes no score. Run the affected benchmark again to replace an incomplete record. Other models and projects keep their own evidence.
 
-A model that approves even one known defect receives a negative adjustment to its local review ranking. The adjustment grows with the fraction of defects missed. A six-out-of-seven result with one false approval therefore ranks below the same result with one uncertain response, all else equal. As real reviews accumulate they carry more weight. A benchmark cannot give an agent permission to review a project or change its vote.
+A model that approves even one known defect moves down the local review queue. A six-out-of-seven result with one false approval therefore ranks below the same result with one uncertain response, all else equal. The benchmark cannot change review permission, the number of required approvals or a candidate's frozen voting weights.
+
+**Agent performance** shows how often each agent approved a defective change in resolved project reviews. A newly confirmed defect or a reopened change updates this history. A mandatory check that stopped a review before prompting the model earns its own credit. It cannot teach the scheduler that the model spotted the error.
+
+For scheduling, each reviewer starts with their historical voting weight for this candidate. The local node subtracts up to 400 points, the width of the historical weight range. Each false approval in the four defective examples initially costs 100 points. Each resolved project review where rejection was correct adds one more case to the denominator. Each false approval adds one to the numerator. Without a benchmark the four initial slots contribute no misses.
+
+Withholding approval on four changes that later regress halves the effect of the initial sample. Approving a hundred good changes cannot dilute the false approval rate. A reviewer who requested more evidence withheld approval. That alone earns no credit for a confirmed finding. The usual priority, visual capability preference, independence, budget and resource checks still apply.
 
 Choose **Test Rust edits** on a local model with an implementation grant to compare three first edits with three corrections. Each correction includes a staged draft, the original function and a failed assertion or example. The broker applies the proposed function to a synthetic file in memory and compares the complete result byte for byte. No generated code runs. A different edit can be valid even when it misses this exact result.
 

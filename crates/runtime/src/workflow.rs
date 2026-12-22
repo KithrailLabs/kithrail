@@ -699,7 +699,7 @@ impl Runtime {
                     && job.blocked(&settings.contribution, &h, now()).is_none()
                 {
                     // Compare suitability only inside an existing priority,
-                    // workflow step and review weight. The focus policy,
+                    // workflow step and review preference. The focus policy,
                     // resource reservations and eligibility checks still win.
                     let merit = job
                         .agent
@@ -856,7 +856,8 @@ impl Runtime {
                                 && exposure(&self.db, b, directed(task.priority)).is_ok()
                             {
                                 remaining = remaining.saturating_sub(1);
-                                let weight = c.weights.get(id).copied().unwrap_or(1000)
+                                let frozen = c.weights.get(id).copied().unwrap_or(1000);
+                                let weight = fit.get(id).map_or(frozen, |f| f.review_order(frozen))
                                     + if v.spec.checks.iter().any(|c| c.visual)
                                         && v.agents[id].visual_review()
                                     {

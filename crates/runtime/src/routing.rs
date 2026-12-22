@@ -136,6 +136,8 @@ impl Runtime {
             }
             if let Some(test) = self.review_measurement(&binding.endpoint, max_tokens)? {
                 fit.review.prior(test.report.prior());
+                let (missed, tested) = test.report.defect_sample();
+                fit.review_sample(&history.personal, missed, tested);
             }
             if !view.spec.repos.is_empty()
                 && let Some(test) = self.edit_measurement(&binding.endpoint, max_tokens)?

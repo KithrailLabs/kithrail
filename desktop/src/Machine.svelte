@@ -43,6 +43,7 @@
           <button class="list-item bare" onclick={()=>ws.open('agent',id)}>
             <div class="grow"><strong>{ws.name(id)}</strong><small>{a.family} · {a.model}</small>
               {#if stats?.confirmed_rejections}<small>Confirmed by independent rerun · {number(stats.confirmed_rejections)}</small>{/if}
+              {#if stats?.defect_reviews}<small class:amber={stats.false_approvals>0}>Defective changes approved · {number(stats.false_approvals)} of {number(stats.defect_reviews)}</small>{/if}
             </div>
             <span>{stats.accepted} / {stats.attempts} accepted</span><Badge value="score" text={rate(stats.accepted,stats.attempts)} dot={false}/>
           </button>

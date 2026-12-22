@@ -186,6 +186,8 @@ fn confirmed_guest_failures_earn_credit_without_training_model_priors() {
     );
     let after = experience(&v, &reviewer, None);
     assert_eq!(after.personal.confirmed_rejections, 1);
+    assert_eq!(after.personal.defect_reviews, 0);
+    assert_eq!(after.personal.false_approvals, 0);
     assert_eq!((after.personal.accurate, after.personal.reviews), (0, 0));
     let another = experience(&v, &a, None);
     assert_eq!((another.version.accurate, another.version.reviews), (0, 0));
@@ -197,6 +199,47 @@ fn confirmed_guest_failures_earn_credit_without_training_model_priors() {
             .confirmed_rejections,
         0
     );
+}
+
+#[test]
+fn a_later_regression_reclassifies_dissent_without_changing_the_vote() {
+    let (mut v, mut reviewer) = recorded();
+    reviewer.node = "e".repeat(64);
+    let id = reviewer.id();
+    v.agents.insert(id.clone(), reviewer.clone());
+    let change = v.candidates.get_mut("c").unwrap();
+    change.checks[0].passed = true;
+    change.published = true;
+    change.reviews.insert(
+        id.clone(),
+        Vote {
+            reviewer: id.clone(),
+            ..vote(false)
+        },
+    );
+    let observed = |history: &Experience| {
+        let mut fit = Fit::learned(history);
+        fit.review_sample(&history.personal, 4, 4);
+        fit.review_order(1000)
+    };
+    let before = experience(&v, &reviewer, Some("rust"));
+    assert_eq!(
+        (before.personal.accurate, before.personal.defect_reviews),
+        (0, 0)
+    );
+    assert_eq!(observed(&before), 600);
+
+    v.candidates.get_mut("c").unwrap().reopened = true;
+    let after = experience(&v, &reviewer, Some("rust"));
+    assert_eq!(
+        (after.personal.accurate, after.personal.defect_reviews),
+        (1, 1)
+    );
+    assert_eq!(after.personal.false_approvals, 0);
+    assert_eq!(after.personal.confirmed_rejections, 0);
+    assert_eq!(observed(&after), 680);
+    assert_eq!(observed(&experience(&v, &reviewer, Some("writing"))), 600);
+    assert_eq!(v.candidates["c"].reviews[&id].weight, 1000);
 }
 
 #[test]
@@ -218,12 +261,20 @@ fn delayed_regression_recomputes_review_records_and_prediction() {
     );
     let prior = experience(&v, &a, None);
     assert_eq!((prior.version.reviews, prior.version.accurate), (1, 1));
+    assert_eq!(prior.version.defect_reviews, 0);
     assert_eq!(experience(&v, &reviewer, None).personal.accurate, 1);
     let (_, cap, t) = fixtures();
     let before = score(&v, &t, &a, &cap, 100, 0).unwrap();
     v.candidates.get_mut("c").unwrap().reopened = true;
     let later = experience(&v, &a, None);
     assert_eq!((later.version.reviews, later.version.accurate), (1, 0));
+    assert_eq!(
+        (later.version.defect_reviews, later.version.false_approvals),
+        (1, 1)
+    );
+    let personal = experience(&v, &reviewer, None);
+    assert_eq!(Fit::learned(&personal).review_order(1000), 920);
+    assert_eq!(Fit::learned(&later).review_order(1000), 1000);
     assert_eq!(experience(&v, &reviewer, None).personal.accurate, 0);
     assert_eq!(
         (

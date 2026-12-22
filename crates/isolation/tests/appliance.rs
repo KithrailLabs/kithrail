@@ -838,11 +838,8 @@ async fn actual_pilot_source_transfer() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires a signed macOS helper or provisioned Linux jailer and installed guest"]
-async fn actual_installation_diagnostic() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let config = Config {
+fn installed_guest(root: &tempfile::TempDir) -> Result<Config> {
+    Ok(Config {
         image: std::env::var_os("KITHRAIL_IMAGE")
             .context("KITHRAIL_IMAGE")?
             .into(),
@@ -852,7 +849,14 @@ async fn actual_installation_diagnostic() -> Result<()> {
         scratch: root.path().into(),
         diagnostics: false,
         limits: Limits::default(),
-    };
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires a signed macOS helper or provisioned Linux jailer and installed guest"]
+async fn actual_installation_diagnostic() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let config = installed_guest(&root)?;
     let stop = CancellationToken::new();
     stop.cancel();
     assert!(test_guest(config.clone(), stop).await.is_err());
@@ -862,4 +866,43 @@ async fn actual_installation_diagnostic() -> Result<()> {
     assert_eq!((report.memory_mib, report.disk_mib), (512, 128));
     assert!(report.boot_millis.iter().all(|n| *n > 0));
     Ok(())
+}
+
+async fn installed_graphics(blender: bool) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let config = installed_guest(&root)?;
+    let stop = CancellationToken::new();
+    stop.cancel();
+    assert!(
+        test_graphics(config.clone(), blender, true, stop)
+            .await
+            .is_err()
+    );
+    assert_eq!(root.path().read_dir()?.count(), 0);
+    let mut result = test_graphics(config, blender, true, CancellationToken::new()).await?;
+    assert_eq!(root.path().read_dir()?.count(), 0);
+    // Reopen the returned image after the guest and its disk have gone.
+    let image = kithrail_protocol::unb64(&result.preview.take().context("missing frame")?)?;
+    assert_eq!(blake3::hash(&image).to_hex().as_str(), result.png_blake3);
+    let frame = png::Decoder::new(std::io::Cursor::new(image)).read_info()?;
+    assert_eq!((frame.info().width, frame.info().height), (1024, 640));
+    assert_eq!((result.triangles, result.colors), (1380, 9));
+    assert!(result.roof_pixels > 10_000 && result.wall_pixels > 6_000);
+    assert_eq!(result.changed_pixels.is_some(), blender);
+    assert!(result.changed_pixels.is_none_or(|n| n <= 655));
+    assert!(result.memory_mib <= 1536 && result.disk_mib <= 256);
+    println!("Verified sample scene {result:?}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a VM helper and a guest with standard Godot and software graphics"]
+async fn actual_graphics_diagnostic() -> Result<()> {
+    installed_graphics(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires an x86-64 VM helper and a guest with Blender and Godot"]
+async fn actual_blender_diagnostic() -> Result<()> {
+    installed_graphics(true).await
 }

@@ -29,10 +29,6 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     cargo build --locked --target "$guest" -p kithrail-guest
 python3 -B scripts/build_guest.py --arch x86_64 --binary "target/$guest/debug/kithrail-guest" \
     --output "$work/base" --cache "$work/alpine"
-python3 -B scripts/devkit.py --arch x86_64 --no-compiler --display --cache "$work/toolcache" \
-    --root "$work/tools" --lock "$work/scripts.json"
-python3 -B scripts/build_tools.py build --root "$work/tools" --image "$work/base" \
-    --output "$work/image" --max-mib 512 --lock "$work/scripts.json"
 cargo test --locked --target "$target" --workspace --test appliance --lib --no-run --message-format=json > "$work/build.json"
 test_binary() {
     jq -esr --arg name "$1" '[.[] | select(.reason=="compiler-artifact" and .target.name==$name and .executable) |
@@ -41,6 +37,29 @@ test_binary() {
 tests=$(test_binary appliance)
 runtime=$(test_binary kithrail_runtime)
 [[ -x $tests && -x $runtime ]]
+helper="target/$target/debug/kithrail-vm"
+layer=--display
+size=512
+if [[ $GITHUB_REF == refs/heads/ci/native-builds ]]; then
+    # This branch also qualifies the packaged 3D diagnostic. The standard
+    # runner has limited disk. Keep only the executables needed below before
+    # assembling the larger image and leave room for the host safety reserve.
+    install -m 0755 "$tests" "$work/appliance"
+    install -m 0755 "$runtime" "$work/runtime"
+    install -m 0755 "$helper" "$work/kithrail-vm"
+    tests="$work/appliance"
+    runtime="$work/runtime"
+    helper="$work/kithrail-vm"
+    cargo clean --target-dir target
+    layer=--blender
+    size=2560
+fi
+python3 -B scripts/devkit.py --arch x86_64 --no-compiler "$layer" --cache "$work/toolcache" \
+    --root "$work/tools" --lock "$work/scripts.json"
+rm -rf -- "$work/toolcache"
+python3 -B scripts/build_tools.py build --root "$work/tools" --image "$work/base" \
+    --output "$work/image" --max-mib "$size" --lock "$work/scripts.json"
+rm -rf -- "$work/tools"
 
 # Verify the release before reading it. The root installer independently
 # verifies the two individual programs and all guest image files.
@@ -61,8 +80,9 @@ done
 kit=$(sudo -n mktemp -d /root/kithrail.XXXXXXXX)
 sudo -n install -d -m 0755 "$kit/image"
 sudo -n install -m 0644 packaging/linux/install-host.py packaging/linux/kithrail-guest{.socket,@.service} "$kit/"
-sudo -n install -m 0755 "target/$target/debug/kithrail-vm" "$work/firecracker" "$work/jailer" "$kit/"
+sudo -n install -m 0755 "$helper" "$work/firecracker" "$work/jailer" "$kit/"
 sudo -n install -m 0444 "$work/image/"{kernel,image.json,initramfs.gz,tools.ext4} "$kit/image/"
+rm -rf -- "$work/image"
 sudo -n groupadd --system kithrail
 sudo -n /usr/bin/python3 -I -B "$kit/install-host.py" install \
     --firecracker "$kit/firecracker" --firecracker-sha256 "$firecracker" \
@@ -112,6 +132,11 @@ check_guest "$tests" actual_private_guest
 # Use only synthetic repositories and a guest X11 session. A planted image
 # and an application that never draws the requested scene must both fail.
 check_guest "$tests" actual_pinned_provenance actual_copy_on_write_sources actual_private_display
+if [[ $layer == --blender ]]; then
+    check_guest "$tests" actual_graphics_diagnostic
+    check_guest "$tests" actual_blender_diagnostic
+    echo "**3D checks passed** with native Godot rendering and an independent Blender round trip inside Firecracker." >> "$GITHUB_STEP_SUMMARY"
+fi
 # Deterministic provider replies, actual encrypted loopback sync and protected
 # guest checks. No account or publication credentials enter these fixtures.
 check_guest "$runtime" tests::executable_reviewer_challenge tests::search::search_rejection_credit_handoff_and_recovery

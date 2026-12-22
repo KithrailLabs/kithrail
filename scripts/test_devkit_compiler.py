@@ -7,9 +7,27 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from devkit import LOCK, compiler_driver, compiler_file, prepare
+import game_tools
 
 
 class GuestCompiler(unittest.TestCase):
+    def test_render_only_inventory_has_no_compiler_or_header_downloads(self):
+        for arch in ("aarch64", "x86_64"):
+            with self.subTest(arch=arch), patch.object(game_tools, "get", return_value=Path("checked")):
+                runtime = game_tools.fetch(arch, Path("cache"), True, runtime_only=True)
+                self.assertTrue({"godot", "libc6", "libx11-6", "libgl1"} <= runtime.keys())
+                self.assertNotIn("blender", runtime)
+                self.assertFalse(any(k.endswith(("-dev", "-x86-64-linux-gnu")) for k in runtime))
+                build = game_tools.fetch(arch, Path("cache"), True)
+                self.assertTrue(runtime.keys() <= build.keys())
+                if arch == "x86_64":
+                    extra = game_tools.fetch(arch, Path("cache"), True, True, runtime_only=True)
+                    self.assertEqual(extra.keys(), runtime.keys() | {"blender"})
+                    self.assertTrue({"gcc-14-x86-64-linux-gnu", "libssl-dev", "rustc"} <= build.keys() - runtime.keys())
+                else:
+                    with self.assertRaises(ValueError):
+                        game_tools.fetch(arch, Path("cache"), True, True, runtime_only=True)
+
     def test_script_tools_use_only_the_requested_package_sets(self):
         display = json.loads(LOCK.with_name("display-lock.json").read_bytes())
         for arch, data in json.loads(LOCK.read_bytes()).items():

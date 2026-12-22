@@ -179,8 +179,11 @@ def prepare(args, *, scripts_only=False):
         if pkg["name"] in ["git","bash","make","python3"]:
             entries[pkg["name"]]=pkg["version"].split("-r")[0]
     if scripts_only:
-        # Python, shell and optional window checks do not need a compiler,
-        # project registry or game engine.
+        # A diagnostic can render a built-in scene without a project SDK.
+        # Retain the ordinary small image when no renderer was requested.
+        if args.game:
+            import game_tools
+            entries.update(game_tools.install(args, runtime_only=True))
         del data["rust"]
         (args.root/"share").mkdir(exist_ok=True)
         (args.root/"share/devkit.json").write_text(json.dumps(data,indent=2)+"\n")
@@ -251,6 +254,8 @@ def layer_options(parser):
 
 
 def resolve_layer_options(parser,args,arch):
+    if getattr(args, "no_compiler", False) and (args.cargo_layer or args.pilot or args.studio_registry):
+        parser.error("--no-compiler excludes project registries")
     if bool(args.cargo_layer)!=bool(args.cargo_sha256):
         parser.error("Use --cargo-layer with --cargo-sha256")
     if args.pilot or args.studio_registry:
@@ -270,15 +275,13 @@ def main():
     parser.add_argument("--arch",choices=["aarch64","x86_64"],required=True)
     parser.add_argument("--offline",action="store_true")
     parser.add_argument("--no-compiler", "--scripts-only", action="store_true",
-                        help="Small Python, shell, Git and Make layer. Supports --display.")
+                        help="Python, shell, Git and Make without a compiler or registry. Optional --display, --game or --blender.")
     layer_options(parser)
     parser.add_argument("--cache",type=Path,required=True)
     parser.add_argument("--root",type=Path,required=True,help="New tool directory")
     parser.add_argument("--lock",type=Path,required=True,help="New inventory path outside the tool directory")
     args=parser.parse_args()
     resolve_layer_options(parser,args,args.arch)
-    if args.no_compiler and (args.cargo_layer or args.game):
-        parser.error("--no-compiler excludes registries and game toolchains")
     require(not os.path.lexists(args.root) and not os.path.lexists(args.lock) and not args.lock.resolve().is_relative_to(args.root.resolve()),"New distinct destinations required")
     args.root.mkdir()
     args.root=args.root.resolve()

@@ -454,6 +454,23 @@ comparison can report zero changed pixels. Use **Setup guide → Installation
 checks** to see the image or cancel a running test. This checks the packaged
 tools. A project's own visuals still need their own acceptance checks.
 
+To check a provisioned worker directly, set `KITHRAIL_VM` to the signed
+helper or the installed jail client and `KITHRAIL_IMAGE` to its matching
+image directory. These tests use fixed inputs and deliberately cancel a
+first attempt before requesting a new frame. Run the second test only
+on Linux x86-64 with the pinned Blender tool.
+
+```sh
+cargo test --locked -p kithrail-isolation --test appliance -- --ignored --exact actual_graphics_diagnostic --nocapture
+cargo test --locked -p kithrail-isolation --test appliance -- --ignored --exact actual_blender_diagnostic --nocapture
+```
+
+The [native build branch](native-builds.md) runs both inside Firecracker
+when the hosted runner offers KVM. For a smaller diagnostic image,
+`scripts/devkit.py --no-compiler --game` or `--no-compiler --blender`
+omits the compiler and rejects project registries. Use the full development
+image for builds and project-specific validation.
+
 In the 0.1.14 test, all 1,380 triangles and nine colors survived the
 x86-64 round trip. No pixel exceeded the tolerance in the two 1024 × 640
 Godot renders. An independent ARM64 Studio export regenerated 11 outputs

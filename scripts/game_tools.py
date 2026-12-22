@@ -15,13 +15,18 @@ LOCK = Path(__file__).resolve().parents[1] / "packaging/game-lock.json"
 DEBIAN="https://deb.debian.org/debian/"
 
 
-def fetch(arch, cache, offline, blender=False):
+def fetch(arch, cache, offline, blender=False, *, runtime_only=False):
     info=json.loads(LOCK.read_text())[arch]
     require(not blender or arch=="x86_64","The pinned Blender bundle is for Linux x86-64")
     jobs=[]
     for d in info["packages"]:
+        # Rendering uses the runtime libraries. Do not download development
+        # headers, native compiler tools or the Rust distribution for it.
+        if runtime_only and d["package"].endswith(("-dev", "-x86-64-linux-gnu")):
+            continue
         jobs.append((d["package"], DEBIAN+d["file"], d["sha256"], d["bytes"]))
-    for key, entry in [("godot",info["godot"]), *info.get("rust",{}).items()]:
+    rust={} if runtime_only else info.get("rust",{})
+    for key, entry in [("godot",info["godot"]), *rust.items()]:
         jobs.append((key,entry["url"],entry["sha256"],entry.get("bytes",192*1024*1024)))
     if blender:
         b=info["blender"]
@@ -49,7 +54,7 @@ def deb_data(path):
     raise ValueError("Missing data archive")
 
 
-def debian(root,arch,packages):
+def debian(root,arch,packages,*,runtime_only=False):
     triple=arch+"-linux-gnu"
     lib="usr/lib/"+triple+"/"
     prefix=root/"gnu"
@@ -64,6 +69,11 @@ def debian(root,arch,packages):
                 rel=member.name.removeprefix("./")
                 if rel.startswith("usr/share/doc/") and rel.endswith("/copyright") and member.isfile():
                     extract(root,tar,member,"share/licenses/debian/"+key)
+                    continue
+                if runtime_only and not (
+                        (rel.startswith(lib) and ".so" in PurePosixPath(rel).name)
+                        or rel.startswith(("usr/share/glvnd/egl_vendor.d/", "usr/share/fonts/truetype/dejavu/"))
+                        or rel in ("usr/bin/jq", "usr/bin/sha256sum", "usr/bin/cp")):
                     continue
                 if key == "libssl-dev":
                     # A single, ABI-matched prefix also works with the static
@@ -120,7 +130,7 @@ def debian(root,arch,packages):
         exe=prefix/"usr/bin"/command
         require(exe.is_file(),"Missing export utility "+str(exe))
         (root/"bin"/command).symlink_to(os.path.relpath(exe,root/"bin"))
-    if arch=="x86_64":
+    if arch=="x86_64" and not runtime_only:
         for name,command in [("gcc","gcc-14"),("cc","gcc-14"),("cpp","cpp-14"),("ld","ld.bfd"),
                              *[(x,x) for x in ["as","ar","nm","ranlib","objcopy","objdump","readelf","strip"]]]:
             exe=prefix/"usr/bin"/(triple+"-"+command)
@@ -159,9 +169,9 @@ def install_blender(root,path):
     (root/"bin/blender").symlink_to("../blender/blender")
 
 
-def install(args):
-    packages=fetch(args.arch,args.cache/"graphics",args.offline,args.blender)
-    debian(args.root,args.arch,packages)
+def install(args, *, runtime_only=False):
+    packages=fetch(args.arch,args.cache/"graphics",args.offline,args.blender,runtime_only=runtime_only)
+    debian(args.root,args.arch,packages,runtime_only=runtime_only)
     install_godot(args.root,packages["godot"],args.arch)
     tools={"godot":"4.7.2-standard","glibc":"2.41","jq":"1.7.1","sha256sum":"9.7","cp":"9.7"}
     if args.blender:

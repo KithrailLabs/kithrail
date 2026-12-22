@@ -1,0 +1,152 @@
+//! Exercise a production Rust function with one deliberately seeded defect.
+//! The known-good parent stays outside every shared snapshot and prompt.
+use super::*;
+
+pub(super) const FILE: &str = "crates/scheduler/src/priority.rs";
+pub(super) const REQUEST: &str = "Fix the dependency priority regression in the waiting function of crates/scheduler/src/priority.rs.\nAt equal age, dependency work must rank below directed work and above improvements. Keep the other priorities, aging rules and tests unchanged.";
+const TEST: &str = "critical_work_survives_a_stream_of_plans_and_reviews";
+
+fn regress(text: &str) -> Result<String> {
+    let original = "Priority::Dependency => 3,";
+    ensure!(
+        text.matches(original).count() == 1 && text.contains(TEST),
+        "scheduler fixture needs review"
+    );
+    Ok(text.replace(original, "Priority::Dependency => 1,"))
+}
+
+pub(super) fn seed(repo: &Path) -> Result<ProjectSpec> {
+    let mut spec = kithrail_project::Preset::KithrailDevelopment.spec()?;
+    let paths = &mut spec.repos[0].writable;
+    ensure!(
+        paths.iter().any(|s| s == FILE),
+        "scheduler is outside the development scope"
+    );
+    paths.retain(|s| s == FILE);
+    let source = repo.join(FILE);
+    ensure!(
+        source.symlink_metadata()?.is_file(),
+        "expected a regular scheduler source"
+    );
+    let text = fs::read_to_string(&source)?;
+    fs::write(source, regress(&text)?)?;
+    git(repo, &["add", "--", FILE])?;
+    git(
+        repo,
+        &[
+            "commit",
+            "-qm",
+            "Seed a dependency priority regression in the private fixture",
+        ],
+    )?;
+    ensure!(
+        git(repo, &["diff", "--name-only", "HEAD^", "HEAD"])? == FILE,
+        "unexpected local edits"
+    );
+    Ok(spec)
+}
+
+pub(super) fn configure(vm: &mut Config, spec: &ProjectSpec) -> Result<()> {
+    let requirements = &spec.guest_requirements;
+    vm.limits.cores = requirements.cores;
+    vm.limits.memory_mib = requirements.memory_mib;
+    vm.limits.disk_mib = spec.min_disk_mib.try_into()?;
+    vm.limits.seconds = requirements.seconds;
+    vm.limits.transfer_mib = requirements.transfer_mib;
+    vm.require_compatible(spec)
+}
+
+pub(super) async fn prepare(node: &Runtime, project: &str, index: usize) -> Result<()> {
+    let v = node.access(project)?;
+    let locks = &v.spec.dependencies;
+    let preview = node.inspect_cargo(&v, locks).await?;
+    let id = preview["id"].as_str().context("no pinned Cargo plan")?;
+    let downloaded = node.prepare_cargo(&v, locks, id, 96).await?["downloaded"]
+        .as_u64()
+        .context("missing download count")?;
+    ensure!(downloaded <= 96 * 1_048_576, "dependency cap exceeded");
+    ensure!(
+        node.prepare_cargo(&v, locks, id, 0).await?["downloaded"] == 0,
+        "registry was not reusable"
+    );
+    println!("Peer {index} prepared {downloaded} bytes of locked dependencies");
+    if index == 0 {
+        let tree = node.tree(&v).await?;
+        let vm = node.settings().vm.context("no isolated environment")?;
+        let mut guest =
+            kithrail_isolation::Session::for_tree(&vm, CancellationToken::new(), &tree).await?;
+        node.materialize(&mut guest, &v, &tree).await?;
+        let report = guest
+            .reports(&v.spec, "baseline")
+            .await?
+            .pop()
+            .context("no baseline check")?;
+        guest.finish().await?;
+        let excerpt = report
+            .failure_excerpt(&v.spec, "baseline")
+            .context("the seeded bug escaped detection")?;
+        ensure!(
+            !report.truncated
+                && report.status != 0
+                && report.stdout.contains(&format!("{TEST} ... FAILED")),
+            "expected a specific regression before the repair, received {excerpt}"
+        );
+        ensure!(
+            excerpt.contains("assertion failed") && excerpt.contains("priority.rs"),
+            "lost the failed assertion: {excerpt}"
+        );
+        println!(
+            "Reproduced the scheduling failure before dispatch. The handoff retained its source location and assertion."
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn verify_run(stdout: &str) -> Result<()> {
+    ensure!(
+        stdout.contains("Kithrail development 6 crates")
+            && stdout.contains(&format!("{TEST} ... ok"))
+            && stdout.contains("older_work_gets_a_turn_even_after_the_age_cap ... ok")
+            && stdout.contains("Passed workspace checks for"),
+        "missing scheduler or workspace verification"
+    );
+    Ok(())
+}
+
+pub(super) fn verify_tree(repo: &Path, forge: &Fixture) -> Result<()> {
+    let seeded = git(repo, &["rev-parse", "HEAD^{tree}"])?;
+    let clean = git(repo, &["rev-parse", "HEAD~1^{tree}"])?;
+    ensure!(
+        seeded != clean && forge.oid("main^{tree}")? == clean,
+        "the repair did not independently restore the exact original tree"
+    );
+    Ok(())
+}
+
+#[test]
+fn scheduler_repair_limits_the_edit_to_the_named_function() -> Result<()> {
+    let source = include_str!("../../../../scheduler/src/priority.rs");
+    let seeded = regress(source)?;
+    assert!(regress(&seeded).is_err());
+    // The report mentions "work" and "rank", both names of other
+    // functions. Only the task title generated from the headline selects
+    // the edit. The body is reference material, never a path selector.
+    let title = REQUEST.lines().next().unwrap();
+    let plan = crate::prompts::issue_plan(
+        title,
+        &crate::prompts::rules(REQUEST),
+        &kithrail_project::Preset::KithrailDevelopment.spec()?,
+    )?;
+    let [task] = plan.as_slice() else {
+        bail!("expected a single issue task");
+    };
+    let window = kithrail_project::EditWindow::select(FILE, &task.title, seeded, 2048)
+        .context("the issue should fit a bounded function edit")?;
+    assert_eq!(window.function(), Some("waiting"));
+    assert!(!window.original().contains(TEST));
+    let repair = window
+        .original()
+        .replace("Priority::Dependency => 1,", "Priority::Dependency => 3,");
+    assert_eq!(window.apply(repair)?, source);
+    Ok(())
+}

@@ -5,6 +5,7 @@ use super::*;
 use kithrail_project::ChangeSet;
 use kithrail_publisher::{Enrollment, Forge, Protection, Status};
 use std::{fs, sync::atomic::AtomicUsize};
+mod scheduler_repair;
 
 pub(crate) struct Fixture {
     // Keeping the TempDir alive owns the only writable repository.
@@ -19,7 +20,10 @@ pub(crate) struct Fixture {
 impl Fixture {
     fn new(source: &Path, origin: &str, path: &'static str, lose_reply: bool) -> Result<Self> {
         ensure!(
-            matches!(path, "src/express.sh" | "boarding.py" | THREAD_TEST),
+            matches!(
+                path,
+                "src/express.sh" | "boarding.py" | THREAD_TEST | scheduler_repair::FILE
+            ),
             "fixture path"
         );
         let dir = tempfile::tempdir()?;
@@ -93,7 +97,7 @@ impl Forge for Fixture {
     async fn verify_base(&self, repo: &Repository) -> Result<()> {
         ensure!(
             repo.name
-                == if self.path == THREAD_TEST {
+                == if matches!(self.path, THREAD_TEST | scheduler_repair::FILE) {
                     "kithrail"
                 } else {
                     "demo"
@@ -231,7 +235,12 @@ pub(super) fn enroll(
         installation_id: 1,
         project: project.into(),
         node: rt.db.identity().id(),
-        expires: now() + 3600,
+        expires: now()
+            + if path == scheduler_repair::FILE {
+                10_800
+            } else {
+                3600
+            },
         repositories: Map::from([(
             r.name.clone(),
             Protection {
@@ -302,13 +311,13 @@ pub(super) async fn check_peers(peers: &[Arc<Runtime>], v: &View, c: &Candidate)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "uses four signed CPU models, the native VM service and a temporary bare Git repository"]
 async fn model_driven_publication() -> Result<()> {
-    automatic_exercise(false, false).await
+    automatic_exercise(Scenario::Single).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "uses three loopback peers, four CPU models, native VMs and a disposable Git publisher"]
 async fn model_driven_publication_on_three_devices_after_lost_reply() -> Result<()> {
-    automatic_exercise(true, false).await
+    automatic_exercise(Scenario::Distributed).await
 }
 
 const THREAD_TEST: &str = "crates/providers/tests/thread_budget.rs";
@@ -316,12 +325,26 @@ const THREAD_TEST: &str = "crates/providers/tests/thread_budget.rs";
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "pinned Kithrail checkout, three loopback peers, four CPU models, VMs and local Git"]
 async fn model_driven_publication_from_an_issue_on_kithrail_itself() -> Result<()> {
-    automatic_exercise(true, true).await
+    automatic_exercise(Scenario::AddTest).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "three local peers, pinned registry downloads, four CPU models and six-crate Rust guests"]
+async fn model_driven_repair_of_kithrail_scheduler() -> Result<()> {
+    automatic_exercise(Scenario::Repair).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Single,
+    Distributed,
+    AddTest,
+    Repair,
 }
 
 // Only fetch the specified local commit. No upstream remote, hooks, working
 // edits, outside issue service, provider credentials or real publication.
-fn self_fixture(repo: &Path) -> Result<ProjectSpec> {
+fn self_fixture(repo: &Path, repair: bool) -> Result<ProjectSpec> {
     let src = std::path::PathBuf::from(std::env::var("KITHRAIL_SELF_CHECKOUT")?).canonicalize()?;
     let head = git(&src, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     ensure!(
@@ -348,21 +371,28 @@ fn self_fixture(repo: &Path) -> Result<ProjectSpec> {
     ensure!(
         git(repo, &["rev-parse", "HEAD"])? == head
             && git(repo, &["remote"])?.is_empty()
-            && !repo.join(THREAD_TEST).exists(),
-        "expected an independent checkout missing the regression test"
+            && (repair || !repo.join(THREAD_TEST).exists()),
+        "expected an independent checkout with the selected test scope"
     );
     println!("Checking Kithrail commit {head}");
-    kithrail_project::kithrail_template(true)
+    if repair {
+        scheduler_repair::seed(repo)
+    } else {
+        kithrail_project::kithrail_template(true)
+    }
 }
 
-async fn automatic_exercise(distributed: bool, own_source: bool) -> Result<()> {
+async fn automatic_exercise(scenario: Scenario) -> Result<()> {
+    let distributed = scenario != Scenario::Single;
+    let own_source = matches!(scenario, Scenario::AddTest | Scenario::Repair);
+    let repair = scenario == Scenario::Repair;
     let base = PathBuf::from(std::env::var("KITHRAIL_PUBLICATION_WEIGHTS")?);
     let tmp = tempfile::tempdir()?;
     let repo = tmp.path().join("original");
     fs::create_dir(&repo)?;
     git(&repo, &["init", "-q", "-b", "main"])?;
     let mut spec = if own_source {
-        self_fixture(&repo)?
+        self_fixture(&repo, repair)?
     } else {
         for (name, bytes) in [
             (
@@ -382,10 +412,10 @@ async fn automatic_exercise(distributed: bool, own_source: bool) -> Result<()> {
     };
     let original = git(&repo, &["rev-parse", "HEAD"])?;
     let project_source = spec.repos[0].name.clone();
-    let path = if own_source {
-        THREAD_TEST
-    } else {
-        "boarding.py"
+    let path = match scenario {
+        Scenario::AddTest => THREAD_TEST,
+        Scenario::Repair => scheduler_repair::FILE,
+        _ => "boarding.py",
     };
     spec.repos[0].revision = original.clone();
     spec.repos[0].remote = format!("fixture/{project_source}");
@@ -447,6 +477,9 @@ async fn automatic_exercise(distributed: bool, own_source: bool) -> Result<()> {
             // small 180 s fixture cannot take a plan estimated at 300 s.
             environment.limits = Limits::default();
         }
+        if repair {
+            scheduler_repair::configure(&mut environment, &spec)?;
+        }
         let mut settings = Settings {
             vm: Some(environment),
             contribution: Contribution {
@@ -490,6 +523,9 @@ async fn automatic_exercise(distributed: bool, own_source: bool) -> Result<()> {
             settings.bindings.insert(binding.id.clone(), binding);
         }
         node.configure(settings)?;
+        if repair {
+            scheduler_repair::prepare(node, &project, i).await?;
+        }
         if i == 0 {
             enroll(rt, &project, &repo, path, distributed)?;
             if distributed {
@@ -509,12 +545,21 @@ async fn automatic_exercise(distributed: bool, own_source: bool) -> Result<()> {
         crate::intake::tests::submit_fixture(
             rt,
             &project,
-            include_str!("../../../../examples/kithrail-regression.txt").trim(),
+            if repair {
+                scheduler_repair::REQUEST
+            } else {
+                include_str!("../../../../examples/kithrail-regression.txt").trim()
+            },
         )
         .await?;
     }
     let mut services = vec![tokio::spawn(rt.clone().run())];
-    let outcome=tokio::time::timeout(Duration::from_secs(if distributed{3000}else{1800}),async{
+    let deadline = match scenario {
+        Scenario::Single => 1800,
+        Scenario::Repair => 7200,
+        _ => 3000,
+    };
+    let outcome=tokio::time::timeout(Duration::from_secs(deadline),async{
         if !own_source { rt.control(Control::Objective {
             project: project.clone(),
             title: kithrail_project::SAMPLE_TITLE.trim().to_owned(),
@@ -563,8 +608,13 @@ async fn automatic_exercise(distributed: bool, own_source: bool) -> Result<()> {
                     let result=checks.iter().find(|s|s.check==v.spec.checks[0].name && s.passed).context("missing independent test result")?;
                     if own_source {
                         let evidence=rt.control(Control::Evidence{project:project.clone(),object:result.proof.clone(),inspect:true}).await?;
-                        let expected=["Detected rounding down","Detected resuming too early","Detected resuming too late","Detected delayed activation"];
-                        ensure!(evidence["report"]["stdout"].as_str().is_some_and(|s|s.lines().eq(expected)), "incomplete detection across the four mutations");
+                        let stdout=evidence["report"]["stdout"].as_str().context("missing guest output")?;
+                        if repair {
+                            scheduler_repair::verify_run(stdout)?;
+                        } else {
+                            let expected=["Detected rounding down","Detected resuming too early","Detected resuming too late","Detected delayed activation"];
+                            ensure!(stdout.lines().eq(expected), "incomplete detection across the four mutations");
+                        }
                     }
                     ensure!(proofs.insert(&result.proof) && !rt.db.get(&project,&result.proof)?.is_empty(),"repeated or missing proof");
                 }
@@ -576,6 +626,9 @@ async fn automatic_exercise(distributed: bool, own_source: bool) -> Result<()> {
                 let bytes=tree.reader().read(&format!("{project_source}/{path}")).await?;
                 ensure!(forge.oid(&format!("main:{}",forge.path))?==kithrail_project::blob_hash(&bytes),
                     "the signed post-publication snapshot differs from Git");
+                if repair {
+                    scheduler_repair::verify_tree(&repo,forge)?;
+                }
                 ensure!(git(&repo,&["rev-parse","HEAD"])?==original && git(&repo,&["status","--porcelain"])?.is_empty(),
                     "the input checkout changed");
                 ensure!(status["accounts"].as_object().is_some_and(|a|a.is_empty()),"unexpected account");

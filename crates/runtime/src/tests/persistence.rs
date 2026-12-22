@@ -491,36 +491,99 @@ fn only_an_identical_failed_edit_with_bound_evidence_can_skip_validation() -> Re
     Ok(())
 }
 
-#[test]
-fn reopening_a_rejected_change_alone_cannot_spend_a_continuation() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (db, p, task, agent) = fixture(dir.path(), false)?;
+fn submit_boarding(db: &Store, p: &str, task: &str, agent: &str) -> Result<Id> {
     let tree = example_tree()?;
     let cs = ChangeSet::create(
         &tree,
-        &task,
+        task,
         Proposal {
             summary: "Check the original seat count.".into(),
             edits: vec![boarding()],
         },
     )?;
-    start_attempt(&db, &p, &task, &agent, "rejected")?;
+    start_attempt(db, p, task, agent, "rejected")?;
     db.append(
-        &p,
+        p,
         Action::Submit {
             attempt: "rejected".into(),
             changes: cs.repositories(),
-            artifact: db.put(&p, &serde_json::to_vec(&cs)?)?,
+            artifact: db.put(p, &serde_json::to_vec(&cs)?)?,
             coauthors: Default::default(),
             usage: Usage::default(),
             rebased_from: None,
         },
     )?;
+    Ok(db.view(p)?.attempts["rejected"].result.clone().unwrap())
+}
+
+#[test]
+fn correction_keeps_the_blocker_after_replay_without_rewriting_the_vote() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, p, task, agent) = fixture(dir.path(), false)?;
+    let candidate = submit_boarding(&db, &p, &task, &agent)?;
+    let mut binding = local(&p, &["review"]);
+    binding.model = "qwen3-1.7b-q8".into();
+    if let Endpoint::Local { worker } = &mut binding.endpoint {
+        worker.model.clone_from(&binding.model);
+    }
+    let reviewer = profile(&db, &p, &binding)?;
+    let check = &db.view(&p)?.spec.checks[0];
+    let passing = |run: &str| Finding {
+        check: check.name.clone(),
+        passed: true,
+        proof: digest(run),
+        failure: None,
+    };
+    db.append(
+        &p,
+        Action::Validate {
+            candidate: candidate.clone(),
+            checks: vec![passing("first")],
+        },
+    )?;
+    let blocker = "With a closed door and three free seats, boarding is still allowed.";
+    let evidence = format!(
+        "{}{}\n\n“+ return seats > 0”",
+        "The seat count test passed. ".repeat(22),
+        blocker
+    );
+    db.append(
+        &p,
+        Action::Review {
+            candidate: candidate.clone(),
+            reviewer: reviewer.clone(),
+            approve: false,
+            blocking: true,
+            evidence: evidence.clone(),
+            suggestion: None,
+            reruns: vec![passing("independent")],
+        },
+    )?;
+    db.rebuild(&p)?;
+    let rt = Runtime::new(db, dir.path().into(), None)?;
+    let view = rt.db.view(&p)?;
+    let c = &view.candidates[&candidate];
+    assert_eq!(c.gate(view.epoch, &view.spec), Gate::Rejected);
+    assert_eq!(c.reviews[&reviewer].evidence, evidence);
+    let mut t = view.tasks[&task].clone();
+    let notes = rt.previous_findings(&view, &t);
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].ends_with(blocker) && notes[0].chars().count() <= 512);
+    t.round += 1;
+    assert!(rt.previous_findings(&view, &t).is_empty());
+    Ok(())
+}
+
+#[test]
+fn reopening_a_rejected_change_alone_cannot_spend_a_continuation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, p, task, agent) = fixture(dir.path(), false)?;
+    let candidate = submit_boarding(&db, &p, &task, &agent)?;
     let view = db.view(&p)?;
     db.append(
         &p,
         Action::Validate {
-            candidate: view.attempts["rejected"].result.clone().unwrap(),
+            candidate,
             checks: vec![Finding {
                 failure: None,
                 check: view.spec.checks[0].name.clone(),

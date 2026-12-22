@@ -670,7 +670,7 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
         }).await?; }
         let mut last=String::new();
         let mut shown=false;
-        let mut diagnosed=scheduler_repair::Diagnostics::default();
+        let mut diagnosed=repair.then(|| scheduler_repair::Diagnostics::new(&repo)).transpose()?;
         let mut reviews=ReviewProgress::default();
         loop {
             let status=rt.control(Control::Status{project:Some(project.clone()),focus:None}).await?;
@@ -680,8 +680,8 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
             if line!=last {println!("{}s {line}",start.elapsed().as_secs());last=line;}
             let v=rt.db.view(&project)?;
             reviews.observe(&peers,&v,start.elapsed().as_secs())?;
-            if repair {
-                scheduler_repair::report_failures(rt,&v,&mut diagnosed);
+            if let Some(diagnostics) = &mut diagnosed {
+                scheduler_repair::report_failures(rt,&v,diagnostics);
             }
             ensure!(!v.tasks.values().any(|task| task.question.is_some()),
                 "the unattended exercise stopped for guidance");

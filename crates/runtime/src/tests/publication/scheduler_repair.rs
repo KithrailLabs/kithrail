@@ -140,10 +140,23 @@ pub(super) fn verify_tree(repo: &Path, forge: &Fixture) -> Result<()> {
 
 /// Report the bounded diagnostic the next writer actually sees. Do not
 /// print the prompt, model response, or the contents of the checkout.
-#[derive(Default)]
 pub(super) struct Diagnostics {
+    reference: Id,
     attempts: BTreeSet<Id>,
     candidates: BTreeSet<Id>,
+}
+
+impl Diagnostics {
+    pub(super) fn new(repo: &Path) -> Result<Self> {
+        // Keep the answer outside every guest, handoff and reviewer prompt.
+        // Four correct priority levels alone cannot rule out an unrelated edit.
+        let reference = git(repo, &["rev-parse", "--verify", &format!("HEAD~1:{FILE}")])?;
+        Ok(Self {
+            reference,
+            attempts: BTreeSet::new(),
+            candidates: BTreeSet::new(),
+        })
+    }
 }
 
 pub(super) fn report_failures(node: &Runtime, v: &View, seen: &mut Diagnostics) {
@@ -176,6 +189,7 @@ pub(super) fn report_failures(node: &Runtime, v: &View, seen: &mut Diagnostics) 
             continue;
         }
         seen.candidates.insert(c.id.clone());
+        let mut restored = None;
         let levels = node.load_change(v, c).ok().and_then(|changes| {
             let [change] = changes.changes.as_slice() else {
                 return None;
@@ -184,6 +198,7 @@ pub(super) fn report_failures(node: &Runtime, v: &View, seen: &mut Diagnostics) 
                 return None;
             }
             let bytes = change.bytes().ok()??;
+            restored = Some(kithrail_project::blob_hash(&bytes) == seen.reference);
             let text = std::str::from_utf8(&bytes).ok()?;
             Some(
                 ["Directed", "Dependency", "Improvement", "Evolution"].map(|priority| {
@@ -199,7 +214,7 @@ pub(super) fn report_failures(node: &Runtime, v: &View, seen: &mut Diagnostics) 
             )
         });
         println!(
-            "Scheduler rejection {}. Levels (directed, dependency, improvement, evolution) {levels:?}. Last correction evidence: {:?}",
+            "Scheduler rejection {}. Restored original file contents: {restored:?}. Levels (directed, dependency, improvement, evolution) {levels:?}. Last correction evidence: {:?}",
             seen.candidates.len(),
             findings.first()
         );

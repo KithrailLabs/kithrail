@@ -1,7 +1,7 @@
 //! Visual assertions shared by the Studio and offline Blender fixtures.
 use anyhow::{Result, ensure};
 
-pub fn pixels(image: &[u8]) -> Result<Vec<u8>> {
+pub fn pixels(image: &[u8]) -> Result<(Vec<u8>, usize, usize)> {
     let mut reader = png::Decoder::new(std::io::Cursor::new(image)).read_info()?;
     let info = reader.info();
     ensure!(
@@ -11,11 +11,11 @@ pub fn pixels(image: &[u8]) -> Result<Vec<u8>> {
     );
     let mut pixels = vec![0; 1024 * 640 * 3];
     reader.next_frame(&mut pixels)?;
-    check_parts(&pixels)?;
-    Ok(pixels)
+    let (roof, walls) = check_parts(&pixels)?;
+    Ok((pixels, roof, walls))
 }
 
-pub(super) fn check_parts(pixels: &[u8]) -> Result<()> {
+pub(super) fn check_parts(pixels: &[u8]) -> Result<(usize, usize)> {
     ensure!(pixels.len() == 1024 * 640 * 3, "wrong frame size");
     let mut roof = 0;
     let mut walls = 0;
@@ -38,7 +38,6 @@ pub(super) fn check_parts(pixels: &[u8]) -> Result<()> {
                 && b > r,
         );
     }
-    println!("Visible shelter colors, roof {roof}, walls {walls}");
     ensure!(roof > 10_000 && walls > 6_000, "missing roof or walls");
-    Ok(())
+    Ok((roof, walls))
 }

@@ -370,11 +370,10 @@ impl Runtime {
         };
         let status = tokio::select! {
             biased;
-            _=revision.cancelled()=>bail!("Model test interrupted. Check activity, power and memory limits."),
+            _=revision.cancelled()=>Err(anyhow::anyhow!("Model test interrupted")),
             _=self.stop.cancelled()=>bail!("Node stopping"),
             result=tokio::time::timeout(Duration::from_secs(240),run)=>result.context("Model test exceeded four minutes. Try a smaller model.")?,
         };
-        drop(progress);
-        status
+        progress.hardware_result(status)
     }
 }

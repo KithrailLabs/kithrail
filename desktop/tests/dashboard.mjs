@@ -1106,27 +1106,73 @@ try{
   await dialog().getByText('Provider software',{exact:true}).waitFor();
   await dialog().getByText('Claude Messages',{exact:true}).waitFor();
   await dialog().getByText('Adapter missing',{exact:true}).waitFor();
-  const software=(await rpc({op:'doctor',verify:false})).provider_files;
+  const installed=await rpc({op:'doctor',verify:false});
+  const software=installed.provider_files;
   assert.equal(typeof software.codex_cli,'boolean');
   assert(software.claude_messages&&!software.cursor_adapter);
   assert.deepEqual((await rpc({op:'status'})).accounts,{});
   if(testGuest){
     page.setDefaultTimeout(180000);
+    // Let hash checks and transient host load settle. Never loosen the
+    // profile's operating limits or silently retry a failed diagnostic.
+    const waitForCapacity=async kind=>{
+      const deadline=Date.now()+240000;
+      let quiet=0,reason;
+      while(Date.now()<deadline){
+        const state=await rpc({op:'status'});
+        reason=state.installation?'Setup in progress':state.diagnostic_wait[kind];
+        if(reason===null){
+          quiet||=Date.now();
+          if(Date.now()-quiet>=15000)return;
+        }else quiet=0;
+        await delay(1000);
+      }
+      throw Error('No quiet interval for the '+kind+' test · '+(reason||'intermittent pressure'));
+    };
+    await waitForCapacity('guest');
     await click('Test private VM');
     await button('Cancel test').first().click({timeout:15000});
     await dialog().getByRole('alert').first().waitFor({timeout:35000});
     assert.equal((await rpc({op:'status'})).contribution.enabled,false);
+    await waitForCapacity('guest');
     await click('Test private VM');
     const passed=dialog().getByText(/Both guests passed/);
     const trouble=dialog().getByRole('alert');
     await passed.or(trouble).first().waitFor();
     if(!await passed.isVisible())throw Error('Private VM test failed · '+await trouble.first().textContent());
     assert.equal(await button('Cancel test').count(),0);
-    assert(await button('Test private VM').isEnabled());
     const after=await rpc({op:'status'});
     assert(!after.installation&&!after.contribution.enabled&&!after.projects.length&&!after.jobs.length);
+    if(!after.diagnostic_wait.guest)assert(await button('Test private VM').isEnabled());
     await capture('vm-result');
     console.log('Dashboard cancelled a private VM test and completed a fresh pair without enrolling');
+    const tools=installed.guest_tools;
+    const canRender=tools.godot==='4.7.2-standard'&&tools.display==='xvfb-software';
+    const canCompare=canRender&&installed.arch==='x86_64'&&tools.blender==='5.1.2';
+    assert.equal(await button('Render test scene').count(),Number(canRender));
+    assert.equal(await button('Compare Blender export').count(),Number(canCompare));
+    for(const [available,action,success] of [
+      [canRender,'Render test scene',/Godot render verified/],
+      [canCompare,'Compare Blender export',/Blender export verified/]
+    ]){
+      if(!available)continue;
+      await waitForCapacity('graphics');
+      await click(action);
+      const label=dialog().getByText(success);
+      await label.or(trouble).first().waitFor();
+      if(!await label.isVisible())throw Error('Graphics test failed · '+await trouble.first().textContent());
+      const frame=dialog().getByAltText('Station shelter rendered by Godot inside the private guest');
+      await frame.waitFor();
+      assert.deepEqual(await frame.evaluate(async img=>{
+        await img.decode();
+        return [img.naturalWidth,img.naturalHeight,img.clientWidth<=img.parentElement.clientWidth];
+      }),[1024,640,true]);
+      const current=await rpc({op:'status'});
+      assert(!current.installation&&!current.contribution.enabled&&!current.projects.length&&!current.jobs.length);
+      assert.deepEqual(current.accounts,{});
+      await capture(canCompare&&action==='Compare Blender export'?'blender-result':'graphics-result');
+      console.log(action+' passed with a fresh 1024 by 640 frame and no signed-in accounts.');
+    }
   }
   await click('Verify installed files');
   // A full offline team can include several GiB of model weights.

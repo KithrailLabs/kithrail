@@ -17,6 +17,8 @@ The dashboard starts or reconnects to the personal daemon. Starting `kithraild s
 
 `kithraild doctor` inspects the default installation with no running daemon, profile initialization, credentials or network. Use `doctor --verify` to read and hash the guest files and installed models. The dashboard’s **Setup guide → Installation checks** uses the currently configured VM and resource limits. The host checks detect the platform components. For a direct test use **Test private VM** or `kithraild check-guest` with the daemon running. The test reserves a single local slot and runs only when the machine has no other job in progress. It can run while background contributions are disabled. It honors the node's power, schedule, thermal, memory, CPU and storage limits. It starts two guests one after another using up to one core, 512 MiB of memory and a 128 MiB writable disk each. Each guest runs the same fixed check on random sample data. This checks a non-root user, loopback, writable private storage and removal. Cancel from the dashboard or use `kithraild stop` for an emergency stop. A separate project baseline tests actual project inputs and tools. Missing optional weights are reported separately from invalid files.
 
+With a `--game` image, select **Render test scene** in the same panel or run `kithraild check-graphics`. A private guest builds the sample station shelter and renders it in Godot. The dashboard shows the verified frame. The CLI returns the frame digest, visible roof and wall pixel counts, geometry and resource limits. On a Linux x86-64 worker built with `--blender`, **Compare Blender export** or `kithraild check-graphics --blender` also checks the exported geometry and compares two renders. Each run uses up to one core, 1.5 GiB of memory, 256 MiB of writable disk and 180 seconds within your limits. No project, provider account or local weights are required. The panel shows when a test must wait. A cancelled test must be started again.
+
 `kithraild status` shows this node. `kithraild status --project PROJECT` includes the selected project. On large projects a response with `compact` set to true carries board summaries. Use `kithraild status --project PROJECT --focus ID` to fetch the complete details of a task or candidate. The dashboard does this when you open an item. `kithraild stop` interrupts work and keeps synchronization online. `kithraild shutdown` stops the daemon. Closing the dashboard does not revoke grants. The Mac bundle does not install a login item. Start it after login if you want to contribute again.
 
 ## Build from source
@@ -34,7 +36,7 @@ Before testing, [choose a quiet test window](verification.md#choose-a-quiet-test
 ```sh
 rustup target add aarch64-unknown-linux-musl
 python3 -B scripts/package.py --backend metal --game --output "$HOME/Applications/Kithrail.app"
-python3 -B scripts/verify_install.py "$HOME/Applications/Kithrail.app" --guest --baseline
+python3 -B scripts/verify_install.py "$HOME/Applications/Kithrail.app" --guest --graphics godot --baseline
 ```
 
 Add `--draft` to the verification command only when you built with `--weights`, `--team-weights` or `--include-orchestrator`. The draft test requires a verified local orchestration model and never provisions one.

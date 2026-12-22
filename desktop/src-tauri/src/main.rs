@@ -33,6 +33,7 @@ enum Intent {
     IntakeStatus,
     DismissIntake,
     CheckGuest,
+    CheckGraphics,
     Portrait,
     LocalTemplate,
     PreviewCheckouts,

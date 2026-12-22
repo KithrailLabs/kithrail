@@ -1,7 +1,7 @@
 //! Exercises the real, pinned Studio exporter. Only its selected files
 //! and the minimal dependencies of Studio's shared-code selection enter
 //! the guest. The receiver is a tiny disposable test repository.
-#[path = "support/shelter.rs"]
+#[path = "../src/graphics/shelter.rs"]
 mod shelter;
 mod support;
 use anyhow::{Context, Result, ensure};

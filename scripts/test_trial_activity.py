@@ -40,6 +40,32 @@ class TrialActivity(unittest.TestCase):
         self.assertFalse(parser.parse_args([]).while_active)
         self.assertTrue(parser.parse_args(["--while-active"]).while_active)
 
+    def test_graphics_check_does_not_grant_work(self):
+        for mode in ("godot", "blender"):
+            args = ["verify_install.py", "unused", "--headless", "--graphics", mode]
+            with patch("sys.argv", args), patch.object(verify_install, "verify") as runner:
+                verify_install.main()
+            self.assertFalse(any(runner.call_args.args[2:8]))
+            self.assertFalse(runner.call_args.kwargs["while_active"])
+            self.assertEqual(runner.call_args.kwargs["graphics"], mode)
+
+    def test_graphics_evidence_requires_the_requested_comparison(self):
+        frame = dict(arch="x86_64", memory_mib=1536, disk_mib=256, triangles=1380, colors=9,
+                     roof_pixels=59900, wall_pixels=44681, changed_pixels=None, png_blake3="a"*64)
+        verify_install.verify_graphics(frame, "x86_64", False)
+        for pixels in (0, 655):
+            verify_install.verify_graphics(dict(frame, changed_pixels=pixels), "x86_64", True)
+        for change in (dict(changed_pixels=False), dict(changed_pixels=None),
+                       dict(changed_pixels=656), dict(changed_pixels=-1), dict(preview="data"),
+                       dict(arch="aarch64"), dict(png_blake3=10**63), dict(colors=8),
+                       dict(triangles=0), dict(roof_pixels=10000), dict(wall_pixels=6000),
+                       dict(memory_mib=1537), dict(disk_mib=257)):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                before = dict(frame, changed_pixels=0)
+                verify_install.verify_graphics(dict(before, **change), "x86_64", True)
+        with self.assertRaises(RuntimeError):
+            verify_install.verify_graphics(dict(frame, changed_pixels=0), "x86_64", False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@
   let setup=$derived(ws.data?.installation);
   let cancelling=$state('');
   let issue=$state('');
-  const phase={copying:'Copying local weights',testing:'Testing the Rust worker',preparing:'Preparing local models',downloading:'Downloading weights',verifying:'Verifying model integrity',finalizing:'Checking the environment'};
+  const phase={godot:'Rendering the test scene',blender:'Comparing the Blender export',copying:'Copying local weights',testing:'Testing the Rust worker',preparing:'Preparing local models',downloading:'Downloading weights',verifying:'Verifying model integrity',finalizing:'Checking the environment'};
   async function cancel(){
     if(!setup)return;
     cancelling=setup.id;issue='';
@@ -19,7 +19,7 @@
   <section class="install" aria-label="Private VM test">
     <div class="row">
       <ShieldCheck size={18}/>
-      <div class="space"><strong role="status">Testing private VMs</strong>
+      <div class="space"><strong role="status">{setup.phase==='godot'||setup.phase==='blender'?phase[setup.phase]:'Testing private VMs'}</strong>
         <small>Checking fresh workspaces and cleanup on this computer</small>
       </div>
       <button type="button" disabled={cancelling===setup.id} onclick={cancel}>{cancelling===setup.id?'Cancelling…':'Cancel test'}</button>

@@ -3,9 +3,9 @@
   import HostLimits from './HostLimits.svelte';
   import ClaudeConnection from './ClaudeConnection.svelte';
   import {onMount} from 'svelte';
-  import {ArrowUpRight, Check, ChevronRight, FileCheck2, Download, Copy, LoaderCircle, MonitorCheck, ShieldCheck, TriangleAlert} from '@lucide/svelte';
+  import {ArrowUpRight, Box, Check, ChevronRight, FileCheck2, Download, Copy, LoaderCircle, MonitorCheck, ShieldCheck, TriangleAlert} from '@lucide/svelte';
   import type {Desk} from './workspace.svelte';
-  import {inFocus, label, request, size, type GuestTest, type InstallationReport, type ReleaseCheck} from './client';
+  import {inFocus, label, request, size, type GuestTest, type GraphicsTest, type InstallationReport, type ReleaseCheck} from './client';
   import {operatorSummary, roleSummary, roleNotes} from './team';
   import Badge from './Badge.svelte';
 
@@ -22,16 +22,25 @@
     catch(e){releaseIssue=String(e);}
     finally {querying=false;}
   }
-  let testing=$state(false);
+  let testing=$state<'vm'|'godot'|'blender'|null>(null);
   let result=$state<GuestTest>();
+  let render=$state<GraphicsTest>();
   let issue=$state('');
   let test=$derived(ws.data?.installation?.kind==='guest'?ws.data.installation:null);
-  async function checkGuest(){
+  async function checkGuest(mode:'vm'|'godot'|'blender'){
     if(testing||checking||ws.data?.installation)return;
-    issue=''; result=undefined; testing=true;
-    try{result=await request<GuestTest>('check_guest');}
+    issue=''; result=undefined; render=undefined; testing=mode;
+    try{
+      if(mode==='vm')result=await request<GuestTest>('check_guest');
+      else{
+        const scene=await request<GraphicsTest>('check_graphics',{blender:mode==='blender',preview:true});
+        if(!scene.preview?.startsWith('iVBORw0KGgo')||(mode==='blender')!==(scene.changed_pixels!==null))
+          throw Error('The graphics check returned incomplete evidence. Run the test again.');
+        render=scene;
+      }
+    }
     catch(e){issue=String(e);}
-    finally{testing=false;await ws.refresh();}
+    finally{testing=null;await ws.refresh();}
   }
   async function cancelTest(){
     if(!test)return;
@@ -154,14 +163,35 @@
         <div class="line"><strong>Guest disk</strong><span class:amber={!diskOk}>{report.disk_free_mib===null?'Unknown':size(report.disk_free_mib*1048576)+' free'}</span></div>
         <small>At least {size(report.disk_required_mib*1048576)} needed for a standard guest including the safety reserve.</small>
         {#if guest}
+          {@const canRender=report.guest_tools.godot==='4.7.2-standard'&&report.guest_tools.display==='xvfb-software'}
+          {@const mode=testing??test?.phase}
+          {@const busy=checking||!!d.installation||!!d.jobs.length}
           <small>Start two private guests in sequence. Each uses up to 512 MiB of memory and 128 MiB of disk. This one-time test can run with contributions paused and uses no project data or models.</small>
           {#if test||testing}
-            <div class="line"><span role="status"><LoaderCircle class="spinner" size={14}/> Testing private VMs…</span>
+            <div class="line"><span role="status"><LoaderCircle class="spinner" size={14}/> {mode==='blender'?'Comparing the Blender export…':mode==='godot'?'Rendering the test scene…':'Testing private VMs…'}</span>
               <button type="button" disabled={!test} onclick={cancelTest}>Cancel test</button>
             </div>
           {:else}
-            <button type="button" disabled={checking||!!d.installation||!!d.jobs.length} onclick={checkGuest}><MonitorCheck size={15}/>Test private VM</button>
-            {#if d.jobs.length||d.installation}<small>Wait for the current work to finish before starting a test.</small>{/if}
+            <button type="button" disabled={busy||!!d.diagnostic_wait?.guest} onclick={()=>checkGuest('vm')}><MonitorCheck size={15}/>Test private VM</button>
+            {#if canRender}
+              <div class="graphics-check">
+                <strong>3D workspace</strong>
+                <small>Render Kithrail’s station shelter in Godot using software graphics. One private guest uses up to 1.5 GiB of memory and 256 MiB of disk within your limits. No project files or accounts are needed.</small>
+                <div class="line">
+                  <button type="button" disabled={busy||!!d.diagnostic_wait?.graphics} onclick={()=>checkGuest('godot')}><Box size={15}/>Render test scene</button>
+                  {#if report.arch==='x86_64'&&report.guest_tools.blender==='5.1.2'}
+                    <button type="button" disabled={busy||!!d.diagnostic_wait?.graphics} onclick={()=>checkGuest('blender')}>Compare Blender export</button>
+                  {/if}
+                </div>
+              </div>
+            {/if}
+            {#if d.jobs.length||d.installation}
+              <small>Wait for the current work to finish before starting a test.</small>
+            {:else if d.diagnostic_wait?.guest}
+              <small class="amber">Hardware tests paused · {d.diagnostic_wait.guest}</small>
+            {:else if canRender&&d.diagnostic_wait?.graphics}
+              <small class="amber">Graphics tests paused · {d.diagnostic_wait.graphics}</small>
+            {/if}
           {/if}
           {#if result&&!testing&&!test}
             <div class="hint vm-result" role="status">
@@ -172,6 +202,17 @@
                 <small>Checked guest privileges, loopback, fresh disks and workspace removal. Run a project baseline separately.</small>
               </div>
             </div>
+          {/if}
+          {#if render?.preview&&!testing&&!test}
+            <figure class="graphics-result">
+              <img src={'data:image/png;base64,'+render.preview} width="1024" height="640" alt="Station shelter rendered by Godot inside the private guest"/>
+              <figcaption role="status">
+                <strong class="mint">{render.changed_pixels===null?'Godot render verified':'Blender export verified'} · {(render.elapsed_millis/1000).toFixed(1)}s</strong>
+                <small>{render.arch} · {render.triangles.toLocaleString()} triangles · {render.colors} colors · 1024 × 640</small>
+                {#if render.changed_pixels!==null}<small>Pixels outside the color tolerance · {render.changed_pixels.toLocaleString()} of 655,360</small>{/if}
+                <small>This checks the sample scene. Run your game’s own visual checks separately.</small>
+              </figcaption>
+            </figure>
           {/if}
           {#if issue&&!test}<div class="warning" role="alert"><TriangleAlert size={16}/>{issue}</div>{/if}
         {/if}
@@ -241,7 +282,7 @@
       </div>
     {/if}
     <p>Verify installed model files against the signed catalog and guest disks against the image manifest. This reads files locally and may take a moment. Run a project baseline separately to test the VM.</p>
-    <button class="wide" disabled={checking||testing||!!test} onclick={()=>inspect(true)}>{#if checking}<LoaderCircle size={16} class="spinner"/>Checking files…{:else}<ShieldCheck size={16}/>Verify installed files{/if}</button>
+    <button class="wide" disabled={checking||!!testing||!!test} onclick={()=>inspect(true)}>{#if checking}<LoaderCircle size={16} class="spinner"/>Checking files…{:else}<ShieldCheck size={16}/>Verify installed files{/if}</button>
   {/if}
 </div>
 <style>
@@ -257,6 +298,10 @@
   .guide .copy-hash{font-size:11px;white-space:normal;overflow-wrap:anywhere;text-align:left;justify-content:space-between;height:auto;padding:6px 0;gap:12px}
   .guide .copy-hash code{white-space:normal;min-width:0}
   .guide .model-size{display:inline;margin-left:5px;color:var(--muted)}
+  .graphics-check,.graphics-result figcaption{display:grid;gap:7px}
+  .graphics-check{border-top:1px solid var(--border);padding-top:12px}
+  .graphics-result{margin:0;display:grid;gap:8px;min-width:0}
+  .graphics-result img{display:block;width:100%;height:auto;max-width:100%;border-radius:9px}
   .vm-result div{display:grid;gap:4px}
   .vm-result :global(svg){flex:none}
   .guide fieldset{display:grid;gap:11px}

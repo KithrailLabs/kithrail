@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import secrets
 from pathlib import Path
 import subprocess
@@ -33,7 +34,7 @@ def verify_limits(before, after, while_active):
         raise RuntimeError("Unexpected contribution limits in the test profile")
 
 
-def wait_for_capacity(rpc, project=None, *, timeout=240):
+def wait_for_capacity(rpc, project=None, *, timeout=240, diagnostic=None):
     """Wait for a real quiet interval after hashing the model and VM files."""
     quiet = None
     last = None
@@ -42,7 +43,9 @@ def wait_for_capacity(rpc, project=None, *, timeout=240):
         state = rpc("status",project=project)
         health = state["health"]
         rules = state["contribution"]
-        if not health["total_mib"]:
+        if diagnostic and "diagnostic_wait" in state:
+            reason = "Setup in progress" if state.get("installation") else state["diagnostic_wait"][diagnostic]
+        elif not health["total_mib"]:
             reason = "Waiting for first system reading"
         elif health.get("memory_pressure") or health.get("memory_retry_secs") or (
                 health["free_mib"]<rules["min_free_mib"]+512):
@@ -202,7 +205,26 @@ if (os.path.lexists({str(outside)!r}) or os.path.lexists('../another-project')
     raise RuntimeError("Baseline check timed out")
 
 
-def verify(package, scratch, check_desktop, with_draft, with_baseline, with_guest=False, crash_guest=False, crash_worker=False, upgrade_to=None, while_active=False):
+def verify_graphics(result, arch, blender):
+    """Check the CLI evidence without accepting a screenshot as a substitute."""
+    if result.get("arch") != arch or "preview" in result:
+        raise RuntimeError("Unexpected graphics host or inline screenshot")
+    bounds = {"memory_mib": (1, 1536), "disk_mib": (1, 256), "triangles": (1380, 1380),
+              "colors": (9, 9), "roof_pixels": (10001, 700*233), "wall_pixels": (6001, 490*188)}
+    if blender:
+        bounds["changed_pixels"] = (0, 655)
+    elif result.get("changed_pixels", "missing") is not None:
+        raise RuntimeError("Godot alone cannot attest to an export comparison")
+    for field, (low, high) in bounds.items():
+        value = result.get(field)
+        if type(value) is not int or not low <= value <= high:
+            raise RuntimeError(f"Unexpected graphics test value for {field}")
+    digest = result.get("png_blake3")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise RuntimeError("Missing screenshot digest")
+
+
+def verify(package, scratch, check_desktop, with_draft, with_baseline, with_guest=False, crash_guest=False, crash_worker=False, upgrade_to=None, while_active=False, graphics=None):
     if (crash_guest or crash_worker) and check_desktop:
         raise ValueError("Crash testing requires the private headless daemon")
     apple=sys.platform=="darwin"
@@ -225,7 +247,7 @@ def verify(package, scratch, check_desktop, with_draft, with_baseline, with_gues
         raise RuntimeError("Inspection must not initialize an identity or profile")
     if not inventory["vm_helper"] or not inventory["model_worker"]:
         raise RuntimeError("Missing packaged worker or VM helper")
-    if apple or with_baseline or with_draft or with_guest or crash_guest:
+    if apple or with_baseline or with_draft or with_guest or crash_guest or graphics:
         if not inventory["image_present"] or not inventory["host_present"]:
             raise RuntimeError(f"Image verification failed {inventory}")
     if with_draft and not inventory["sandbox"]:
@@ -484,22 +506,38 @@ def verify(package, scratch, check_desktop, with_draft, with_baseline, with_gues
             raise RuntimeError("Dashboard inventory and command-line preflight differ")
         if initial["network"] or initial["projects"] or initial["contribution"]["enabled"]:
             raise RuntimeError("Unexpected initial profile")
-        if with_guest:
-            # One explicit local diagnostic, before enrollment or a project.
-            wait_for_capacity(rpc)
-            test=json.loads(output([daemon,"check-guest"],timeout=240))
-            if test["arch"]!=inventory["arch"] or len(test["boot_millis"])!=2:
-                raise RuntimeError("Expected two native guests")
+        def check_cleanup():
             after=rpc("status")
             if (after.get("installation") or after["projects"] or after["jobs"]
+                    or after["network"] or after["accounts"]
                     or after["contribution"]!=initial["contribution"]
                     or list((home/"guests").glob("kithrail-vm-*"))):
                 raise RuntimeError("Guest diagnostic changed local settings or left work behind")
+        if with_guest:
+            wait_for_capacity(rpc,diagnostic="guest")
+            test=json.loads(output([daemon,"check-guest"],timeout=240))
+            if test["arch"]!=inventory["arch"] or len(test["boot_millis"])!=2:
+                raise RuntimeError("Expected two native guests")
+            check_cleanup()
             print("Two private guests passed before enrollment",test,flush=True)
+        if graphics:
+            tools=inventory["guest_tools"]
+            blender=graphics=="blender"
+            if tools.get("godot")!="4.7.2-standard" or tools.get("display")!="xvfb-software":
+                raise RuntimeError("Graphics verification requires a package built with --game")
+            if blender and (inventory["arch"]!="x86_64" or tools.get("blender")!="5.1.2"):
+                raise RuntimeError("Blender verification requires the Linux x86-64 --blender package")
+            wait_for_capacity(rpc,diagnostic="graphics")
+            command=[daemon,"check-graphics"]+(["--blender"] if blender else [])
+            result=json.loads(output(command,timeout=240))
+            verify_graphics(result,inventory["arch"],blender)
+            check_cleanup()
+            print("Private graphics test passed before enrollment",result,flush=True)
         if with_baseline or crash_guest:baseline(rpc,scratch,initial,interrupt if crash_guest else None)
         project=rpc("create",spec={"version":1,"name":"Test railway","vision":"A railway across a small valley",
                                    "allowed_providers":["local"]})["project"]
-        print("Fresh encrypted daemon responds after dashboard exit",flush=True)
+        startup = "after dashboard exit" if check_desktop else "in headless mode"
+        print(f"Fresh encrypted daemon responds {startup}",flush=True)
         if not with_draft:
             if upgrade_to:
                 spec_hash=rpc("status",project=project)["spec_hash"]
@@ -575,6 +613,7 @@ def main():
     parser.add_argument("--headless",action="store_true",help="Skip the dashboard. This does not override idle requirements.")
     add_activity_option(parser)
     parser.add_argument("--guest",action="store_true",help="test private VMs before creating a project")
+    parser.add_argument("--graphics",choices=("godot","blender"),help="render the built-in scene or compare a Blender export before enrollment")
     parser.add_argument("--draft",action="store_true")
     parser.add_argument("--baseline",action="store_true")
     parser.add_argument("--crash-guest",action="store_true",help="interrupt a private daemon during a baseline check, restart and repeat (requires --headless and pgrep)")
@@ -587,7 +626,7 @@ def main():
         parser.error("Crash testing requires --headless")
     with tempfile.TemporaryDirectory(prefix="krt-") as folder:
         verify(args.package.resolve(),Path(folder).resolve(),not args.headless,args.draft or args.crash_worker,args.baseline,args.guest,args.crash_guest,args.crash_worker,
-               args.upgrade_to.resolve(strict=True) if args.upgrade_to else None, while_active=args.while_active)
+               args.upgrade_to.resolve(strict=True) if args.upgrade_to else None, while_active=args.while_active, graphics=args.graphics)
 
 
 if __name__=="__main__":

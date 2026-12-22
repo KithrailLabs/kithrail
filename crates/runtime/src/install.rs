@@ -15,6 +15,8 @@ pub(crate) struct Installation {
     pub phase: &'static str,
     #[serde(skip)]
     token: CancellationToken,
+    #[serde(skip)]
+    interrupted: Option<&'static str>,
 }
 pub(super) struct SetupGuard<'a> {
     runtime: &'a Runtime,
@@ -33,6 +35,18 @@ impl Inner {
         limits.enabled = true;
         limits.blocked(&self.health, now(), false)
     }
+    // Report the same launch conditions in the dashboard and at reservation.
+    // Check headroom once. A running guest already occupies its allocation.
+    pub(super) fn diagnostic_wait(&self, mib: u32) -> Option<&'static str> {
+        if !self.jobs.is_empty() {
+            return Some("wait for the current jobs to finish before a hardware test");
+        }
+        self.test_blocked().or_else(|| {
+            (self.health.free_mib
+                < u64::from(mib) + u64::from(self.settings.contribution.min_free_mib))
+            .then_some("insufficient free memory for the hardware test")
+        })
+    }
     pub(super) fn trial_active(&self) -> bool {
         self.installation
             .as_ref()
@@ -47,25 +61,27 @@ impl Inner {
             active.token.cancel();
         }
     }
-    pub(super) fn interrupt_unsafe_test(&self) {
+    pub(super) fn interrupt_unsafe_test(&mut self) {
         if self.trial_active() {
             if self.trial_hold().is_some() {
                 self.interrupt_trial(None);
             }
             return;
         }
-        if let Some(test) = self
-            .installation
-            .as_ref()
-            .filter(|v| matches!(v.kind, "guest" | "model_test" | "trial"))
-            && self.test_blocked().is_some()
+        if self.testing_hardware()
+            && let Some(reason) = self.test_blocked()
+            && let Some(test) = self.installation.as_mut()
+            && !test.token.is_cancelled()
         {
+            // A fresh pressure reading may arrive while the guest or the
+            // model worker is shutting down. Preserve the first reason.
+            test.interrupted = Some(reason);
             test.token.cancel();
         }
     }
 }
 impl Runtime {
-    pub(super) async fn check_guest(&self) -> Result<kithrail_isolation::GuestTest> {
+    fn diagnostic_guest(&self) -> Result<(kithrail_isolation::Config, CancellationToken)> {
         let (settings, token) = {
             let state = self.state.lock();
             (state.settings.clone(), state.configuration.child_token())
@@ -74,10 +90,26 @@ impl Runtime {
             Some(config) => config,
             None => self.bundled_vm(&settings.guest_defaults)?,
         };
+        Ok((config, token))
+    }
+    pub(super) async fn check_guest(&self) -> Result<kithrail_isolation::GuestTest> {
+        let (config, token) = self.diagnostic_guest()?;
         let vm = kithrail_isolation::diagnostic_config(config)?;
-        let _active = self.reserve_setup("", 2, &token, Some(vm.limits.memory_mib))?;
+        let active = self.reserve_setup("", 2, &token, Some(vm.limits.memory_mib))?;
         std::fs::create_dir_all(&vm.scratch).context("could not prepare guest storage")?;
-        kithrail_isolation::test_guest(vm, token).await
+        active.hardware_result(kithrail_isolation::test_guest(vm, token).await)
+    }
+    pub(super) async fn check_graphics(
+        &self,
+        blender: bool,
+        preview: bool,
+    ) -> Result<kithrail_isolation::GraphicsTest> {
+        let (config, token) = self.diagnostic_guest()?;
+        let vm = kithrail_isolation::graphics_config(config, blender)?;
+        let active = self.reserve_setup("", 1, &token, Some(vm.limits.memory_mib))?;
+        active.update(|item| item.phase = if blender { "blender" } else { "godot" });
+        std::fs::create_dir_all(&vm.scratch).context("could not prepare guest storage")?;
+        active.hardware_result(kithrail_isolation::test_graphics(vm, blender, preview, token).await)
     }
     pub(super) fn diagnostic_model(
         &self,
@@ -126,19 +158,10 @@ impl Runtime {
             !token.is_cancelled() && !self.stop.is_cancelled(),
             "setup cancelled"
         );
-        if let Some(mib) = diagnostic_mib {
-            ensure!(
-                state.jobs.is_empty(),
-                "wait for the current jobs to finish before a hardware test"
-            );
-            if let Some(reason) = state.test_blocked() {
-                bail!("Hardware test unavailable · {reason}")
-            }
-            ensure!(
-                state.health.free_mib
-                    >= u64::from(mib) + u64::from(state.settings.contribution.min_free_mib),
-                "insufficient free memory for the hardware test"
-            );
+        if let Some(mib) = diagnostic_mib
+            && let Some(reason) = state.diagnostic_wait(mib)
+        {
+            bail!("Hardware test unavailable · {reason}")
         }
         let id = uuid::Uuid::new_v4().to_string();
         state.installation = Some(Installation {
@@ -156,6 +179,7 @@ impl Runtime {
             total: 0,
             phase: "preparing",
             token: token.clone(),
+            interrupted: None,
         });
         self.revision.fetch_add(1, Ordering::AcqRel);
         Ok(SetupGuard { runtime: self, id })
@@ -173,6 +197,20 @@ impl Runtime {
     }
 }
 impl SetupGuard<'_> {
+    pub(super) fn hardware_result<T>(&self, result: Result<T>) -> Result<T> {
+        let state = self.runtime.state.lock();
+        let setup = state
+            .installation
+            .as_ref()
+            .filter(|i| i.id == self.id)
+            .context("hardware test no longer active")?;
+        if let Some(reason) = setup.interrupted {
+            bail!("Hardware test interrupted · {reason}");
+        }
+        ensure!(!setup.token.is_cancelled(), "Hardware test cancelled");
+        result
+    }
+
     fn update(&self, set: impl FnOnce(&mut Installation)) {
         let mut state = self.runtime.state.lock();
         if let Some(item) = state.installation.as_mut().filter(|v| v.id == self.id) {
@@ -280,6 +318,13 @@ mod tests {
         sample.free_mib = 1200;
         runtime.pressure(sample.clone());
         assert!(reserve(&first).is_err());
+        sample.free_mib = u64::from(runtime.settings().contribution.min_free_mib) + 512;
+        runtime.pressure(sample.clone());
+        assert_eq!(runtime.state.lock().diagnostic_wait(512), None);
+        assert_eq!(
+            runtime.state.lock().diagnostic_wait(1536),
+            Some("insufficient free memory for the hardware test")
+        );
         sample.free_mib = 8192;
         runtime.pressure(sample.clone());
         let active = reserve(&first)?;
@@ -290,6 +335,13 @@ mod tests {
         sample.memory_pressure = true;
         runtime.pressure(sample.clone());
         assert!(first.is_cancelled());
+        let mut later = sample.clone();
+        later.on_ac = Some(false);
+        runtime.pressure(later);
+        assert_eq!(
+            active.hardware_result(Ok(())).unwrap_err().to_string(),
+            "Hardware test interrupted · Memory pressure"
+        );
         drop(active);
         assert!(reserve(&token()).is_err());
         sample.memory_pressure = false;
@@ -298,6 +350,10 @@ mod tests {
         let active = reserve(&next)?;
         runtime.stop_local()?;
         assert!(next.is_cancelled());
+        assert_eq!(
+            active.hardware_result(Ok(())).unwrap_err().to_string(),
+            "Hardware test cancelled"
+        );
         drop(active);
         assert!(!runtime.state.lock().testing_hardware());
         assert!(!runtime.settings().contribution.enabled);
@@ -305,6 +361,30 @@ mod tests {
         assert!(
             serde_json::from_value::<Control>(json!({"op":"check_guest","argv":["make"]})).is_err()
         );
+        for field in [
+            "argv",
+            "script",
+            "source",
+            "project",
+            "output",
+            "image",
+            "helper",
+            "path",
+            "memory_mib",
+        ] {
+            assert!(
+                serde_json::from_value::<Control>(json!({"op":"check_graphics",(field):"other"}))
+                    .is_err(),
+                "{field}"
+            );
+        }
+        assert!(matches!(
+            serde_json::from_value::<Control>(json!({"op":"check_graphics"}))?,
+            Control::CheckGraphics {
+                blender: false,
+                preview: false
+            }
+        ));
         Ok(())
     }
 }

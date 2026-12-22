@@ -148,6 +148,12 @@ pub enum Control {
         approved_spec: Option<Id>,
     },
     CheckGuest {},
+    CheckGraphics {
+        #[serde(default)]
+        blender: bool,
+        #[serde(default)]
+        preview: bool,
+    },
     Revision,
     Identity,
     Portrait {
@@ -1022,6 +1028,10 @@ impl Runtime {
             CheckGuest {} => {
                 self.settings().require_current_installation()?;
                 return Ok(json!(self.check_guest().await?));
+            }
+            CheckGraphics { blender, preview } => {
+                self.settings().require_current_installation()?;
+                return Ok(json!(self.check_graphics(blender, preview).await?));
             }
             Revision => return Ok(json!(self.revision())),
             Portrait { avatar } => return Ok(json!(kithrail_avatar::portrait(&avatar)?)),

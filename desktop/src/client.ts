@@ -286,7 +286,8 @@ export interface Snapshot {
   fit?:MapOf<Fit>;
   compact:boolean;focus:string|null;passed_checks:MapOf<number>;
   cargo?:CargoLayer|null;package_bytes?:number;
-  installation?:{kind:'models'|'cargo'|'guest'|'snapshot'|'ollama'|'model_test'|'trial';id:string;project:string;model:string;phase:'preparing'|'downloading'|'verifying'|'finalizing'|'copying'|'testing';index:number;count:number;received:number;total:number}|null;
+  diagnostic_wait?:{guest:string|null;graphics:string|null};
+  installation?:{kind:'models'|'cargo'|'guest'|'snapshot'|'ollama'|'model_test'|'trial';id:string;project:string;model:string;phase:'godot'|'blender'|'preparing'|'downloading'|'verifying'|'finalizing'|'copying'|'testing';index:number;count:number;received:number;total:number}|null;
   relocation?:{id:string;from:string;to:string;models:string[]}|null;
   upgrade_backup?:{name:string;bytes:number;created:number;previous_schema:number}|null;
   release?:string;upgrade?:{running:string;installed:string;older:boolean};
@@ -357,6 +358,11 @@ export interface InstallationReport {
   disk_free_mib:number|null;disk_required_mib:number;model_backend:string;model_worker:boolean;
   sandbox:boolean;models:{name:string;state:'invalid'|'present'|'missing'|'verified';bytes:number}[]
 }
+export interface GraphicsTest {
+  arch:string; elapsed_millis:number; memory_mib:number; disk_mib:number;
+  triangles:number; colors:number; roof_pixels:number; wall_pixels:number;
+  changed_pixels:number|null; png_blake3:string; preview?:string;
+}
 export interface GuestTest {
   arch:string; memory_mib:number; disk_mib:number; boot_millis:[number,number]; elapsed_millis:number;
 }
@@ -376,7 +382,7 @@ export interface OfferStatus {
 export interface ReleaseCheck {
   installed:string;latest:string|null;state:'available'|'current'|'ahead'|'unpublished';page:string
 }
-type Intent = 'model_trials' | 'set_model_trials' | 'trial_terms' | 'inspect_intake' | 'enable_intake' | 'check_intake' | 'disable_intake' | 'intake_status' | 'dismiss_intake' | 'doctor' | 'check_release' | 'relocate' | 'check_guest' | 'local_template' | 'preview_checkouts' | 'connect_checkouts' | 'game_template' | 'kithrail_template' | 'create_example' | 'create_team_example' | 'inspect_repository' | 'inspect_revisions' | 'update_revisions' | 'preview_repository' | 'import_repository' | 'status' | 'portrait' | 'create' | 'update_project' | 'objective' | 'steer' | 'plan' | 'audience' | 'announce' | 'message' | 'mention' | 'respond'
+type Intent = 'model_trials' | 'set_model_trials' | 'trial_terms' | 'inspect_intake' | 'enable_intake' | 'check_intake' | 'disable_intake' | 'intake_status' | 'dismiss_intake' | 'doctor' | 'check_release' | 'relocate' | 'check_guest' | 'check_graphics' | 'local_template' | 'preview_checkouts' | 'connect_checkouts' | 'game_template' | 'kithrail_template' | 'create_example' | 'create_team_example' | 'inspect_repository' | 'inspect_revisions' | 'update_revisions' | 'preview_repository' | 'import_repository' | 'status' | 'portrait' | 'create' | 'update_project' | 'objective' | 'steer' | 'plan' | 'audience' | 'announce' | 'message' | 'mention' | 'respond'
   | 'note' | 'answer' | 'reopen' | 'cancel' | 'permit' | 'pause' | 'stop_local' | 'contribute' | 'account' | 'billing_history' | 'withdraw' | 'thread' | 'decisions' | 'decision' | 'search'
   | 'preview_compute' | 'offer_compute' | 'end_offer' | 'verify_holdings' | 'review_groups' | 'retry_review'
   | 'outcome' | 'challenge_finding' | 'resolve_finding' | 'change_trial'

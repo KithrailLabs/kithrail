@@ -437,6 +437,23 @@ Set `KITHRAIL_PILOT_SPEC` to the [reviewed private preview](operations.md#run-th
 
 #### Compare the original shelter and the Blender export
 
+For an installed package, use a temporary profile and run one of the
+following checks before enrolling a node. The first requires `--game`.
+The second requires `--blender` on Linux x86-64.
+
+```sh
+python3 -B scripts/verify_install.py "$PACKAGE" --headless --graphics godot
+python3 -B scripts/verify_install.py "$PACKAGE" --headless --graphics blender
+```
+
+The test waits for 15 seconds of stable capacity and checks the reported
+geometry, visible surfaces, screenshot digest and removal of guest workspaces.
+It verifies that accounts, permissions and project lists stay empty during
+the diagnostic. A single render leaves `changed_pixels` null. Only a real
+comparison can report zero changed pixels. Use **Setup guide → Installation
+checks** to see the image or cancel a running test. This checks the packaged
+tools. A project's own visuals still need their own acceptance checks.
+
 In the 0.1.14 test, all 1,380 triangles and nine colors survived the
 x86-64 round trip. No pixel exceeded the tolerance in the two 1024 × 640
 Godot renders. An independent ARM64 Studio export regenerated 11 outputs

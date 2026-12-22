@@ -18,6 +18,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 mod diagnose;
 pub use diagnose::{GuestTest, diagnostic_config, test_guest};
+mod graphics;
+pub use graphics::{GraphicsTest, graphics_config, test_graphics};
 mod evidence;
 mod prop;
 mod studio;

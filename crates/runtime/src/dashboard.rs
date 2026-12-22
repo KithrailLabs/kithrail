@@ -912,7 +912,15 @@ impl Runtime {
         dashboard["peer_work"] = json!(peer_work);
         dashboard["goal_status"] = json!(goal_status);
         dashboard["resumptions"] = json!(resumptions);
-        let installation = self.state.lock().installation.clone();
+        let (installation, diagnostic_wait) = {
+            let state = self.state.lock();
+            let mib = resource_limits.guest.memory_mib;
+            let wait = json!({
+                "guest":state.diagnostic_wait(mib.min(512)),
+                "graphics":state.diagnostic_wait(mib.min(1536)),
+            });
+            (state.installation.clone(), wait)
+        };
         let cargo = selected_view
             .as_ref()
             .map(|v| self.cargo_status(&v.project))
@@ -932,6 +940,7 @@ impl Runtime {
         } else {
             false
         };
+        dashboard["diagnostic_wait"] = diagnostic_wait;
         let local = json!({
             "replicated_input":replicated_input,"example":example,"suggested_objective":suggested_objective,"relocation":settings.relocation()?,
             "installation":installation,"cargo":cargo,"cargo_problem":cargo_problem,"package_bytes":self.db.package_usage()?,"local_backend":self.local_backend(),"catalog":models,"ollama":labels,"model_licenses":licenses,"installed":installed,"upgrade_backup":self.db.upgrade_backup()?,"restored_at":self.db.local::<u64>("restored-at")?,"accounts":accounts,"account_usage":account_usage,"bindings":bindings,"contribution":limits,"validation":validation,"assigned":selected_view.as_ref().is_some_and(|v|settings.projects.contains_key(&v.project)),"enrolled":enrolled,"shared_sources":shared_sources,"vm":vm,"disk_bytes":storage,"artifact_bytes":self.db.cache_usage()?,"cache_disk_allowance":self.db.cache_disk_allowance()?,"cache_mib":settings.max_cache_mib,"sync_mib":settings.max_sync_mib,

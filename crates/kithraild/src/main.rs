@@ -394,6 +394,12 @@ enum Commands {
     },
     /// Start and discard two empty private VMs on the running node. No project enrollment required.
     CheckGuest,
+    /// Render the built-in shelter in a private Godot guest without any project inputs.
+    CheckGraphics {
+        /// Also round-trip the model through the guest's pinned Blender and compare both renders.
+        #[arg(long)]
+        blender: bool,
+    },
     /// Copy the bundled Linux worker, without any private node data, to a new archive.
     ExportWorker {
         output: PathBuf,
@@ -845,6 +851,7 @@ async fn main() -> Result<()> {
         }
         Commands::Relocate { confirm } => json!({"op":"relocate","expected":confirm}),
         Commands::CheckGuest => json!({"op":"check_guest"}),
+        Commands::CheckGraphics { blender } => json!({"op":"check_graphics","blender":blender}),
         Commands::CheckRelease => return print_json(&kithrail_runtime::check_release().await?),
         Commands::Doctor { verify } => {
             return print_json(

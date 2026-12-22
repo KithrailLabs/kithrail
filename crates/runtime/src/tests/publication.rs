@@ -732,7 +732,7 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
                 ensure!(forge.oid(&format!("main:{}",forge.path))?==kithrail_project::blob_hash(&bytes),
                     "the signed post-publication snapshot differs from Git");
                 if repair {
-                    scheduler_repair::verify_tree(&repo,forge)?;
+                    scheduler_repair::verify_tree(&repo,forge,rt,&v,c)?;
                 }
                 ensure!(git(&repo,&["rev-parse","HEAD"])?==original && git(&repo,&["status","--porcelain"])?.is_empty(),
                     "the input checkout changed");

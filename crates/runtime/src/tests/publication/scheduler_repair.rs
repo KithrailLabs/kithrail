@@ -128,13 +128,43 @@ pub(super) fn verify_run(stdout: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn verify_tree(repo: &Path, forge: &Fixture) -> Result<()> {
+pub(super) fn verify_tree(
+    repo: &Path,
+    forge: &Fixture,
+    node: &Runtime,
+    view: &View,
+    accepted: &Candidate,
+) -> Result<()> {
     let seeded = git(repo, &["rev-parse", "HEAD^{tree}"])?;
     let clean = git(repo, &["rev-parse", "HEAD~1^{tree}"])?;
     ensure!(
         seeded != clean && forge.oid("main^{tree}")? == clean,
         "the repair did not independently restore the exact original tree"
     );
+    // A correct Git tree is insufficient if a second submission merely
+    // obtained different votes on the same repair. Check the published
+    // blob directly, independently of the runtime's comparison.
+    let published = forge.oid(&format!("main:{FILE}"))?;
+    for old in view.candidates.values().filter(|old| {
+        old.task == accepted.task
+            && old.round == accepted.round
+            && old.epoch == accepted.epoch
+            && old.spec == accepted.spec
+            && old.reviews.values().any(|vote| vote.blocking)
+    }) {
+        let previous: kithrail_project::ChangeSet =
+            serde_json::from_slice(&node.db.get(&view.project, &old.artifact)?)?;
+        for file in previous.changes {
+            if file.path == FILE
+                && let Some(bytes) = file.bytes()?
+            {
+                ensure!(
+                    kithrail_project::blob_hash(&bytes) != published,
+                    "the fixture published an identical repair after a blocking review"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -213,8 +243,9 @@ pub(super) fn report_failures(node: &Runtime, v: &View, seen: &mut Diagnostics) 
                 }),
             )
         });
+        let vetoes = c.reviews.values().filter(|vote| vote.blocking).count();
         println!(
-            "Scheduler rejection {}. Restored original file contents: {restored:?}. Levels (directed, dependency, improvement, evolution) {levels:?}. Last correction evidence: {:?}",
+            "Scheduler rejection {}. Restored original file contents: {restored:?}. Blocking reviews: {vetoes}. Levels (directed, dependency, improvement, evolution) {levels:?}. Last correction evidence: {:?}",
             seen.candidates.len(),
             findings.first()
         );

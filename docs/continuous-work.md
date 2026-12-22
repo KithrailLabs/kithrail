@@ -39,6 +39,8 @@ The publisher reads the [public GitHub issues API](https://docs.github.com/en/re
 
 **Review follow-ups.** Enable this source on its own or alongside issues. An independent reviewer can approve a correct routine change and suggest a separate improvement with a concrete verification criterion. After every task in the objective has been accepted, at most one suggestion per accepted change becomes a new lower-priority request. The reviewer’s suggested change becomes the task and its verification instruction becomes a required acceptance criterion. Kithrail reuses the original task’s domain and resource requirements without another planning call. Follow-ups cannot generate another chain. A defect that affects correctness still blocks acceptance and goes back for correction.
 
+Kithrail skips common English declines such as “No further changes are needed” when looking for new work. This leaves the slot open for another reviewer’s suggestion and preserves the original vote. The filter cannot recognize every way to decline or assess how useful a suggested task will be.
+
 ## While the team works
 
 - The default cap is three open requests **per source**, adjustable from one to eight. Direct requests use their own lane. The default priority favors critical problems, then human direction, then eligible improvements and optional follow-ups. Project focus and work weights influence allocation.

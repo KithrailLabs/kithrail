@@ -57,6 +57,61 @@ pub(crate) fn cases(expanded: bool) -> Vec<Case> {
     cases
 }
 
+/// The ordinary seven-case diagnostic has no project or follow-up grant.
+/// These additional examples carry old source and a changed line as in an
+/// issue review. Keep them out of the signed benchmark and real projects.
+#[cfg(test)]
+pub(crate) fn rust_examples() -> Vec<Case> {
+    let mut cases = vec![];
+    for (task, signature, old, edits) in [
+        (
+            "Return the number of unfilled seats. If booked exceeds capacity, return zero. Keep the function signature unchanged.",
+            "fn available(capacity: u8, booked: u8) -> u8",
+            "capacity.wrapping_sub(booked);",
+            [
+                ("saturating", "capacity.saturating_sub(booked);", true),
+                ("absolute", "capacity.abs_diff(booked);", false),
+                ("reversed", "booked.saturating_sub(capacity);", false),
+            ],
+        ),
+        (
+            "Classify the wait in minutes. Return 2 for at least twenty minutes, 1 for at least ten but fewer than twenty, and 0 otherwise.",
+            "fn band(minutes: u8) -> u8",
+            "u8::from(minutes >= 10);",
+            [
+                (
+                    "late transition",
+                    "match minutes { 0..=9 => 0, 10..=20 => 1, _ => 2 };",
+                    false,
+                ),
+                (
+                    "bands",
+                    "match minutes { 0..=9 => 0, 10..=19 => 1, _ => 2 };",
+                    true,
+                ),
+                (
+                    "descending",
+                    "if minutes >= 20 { 2 } else if minutes >= 10 { 1 } else { 0 };",
+                    true,
+                ),
+            ],
+        ),
+    ] {
+        for (name, edit, correct) in edits {
+            let body = format!("{signature} {{\n    return {old}\n}}\n");
+            let data = json!({
+                "task":task,
+                "criteria":["Meet the requirement for every u8 input, including boundary cases."],
+                "source":{"files":[{"path":"src/lib.rs","start":1,"body":body}],"omitted":0},
+                "change":format!("src/lib.rs\n@@ -1,3 +1,3 @@\n {signature} {{\n-    return {old}\n+    return {edit}\n }}\n"),
+                "reproduction":[{"check":"cargo test","passed":true,"output":"test result: ok. 1 passed. 0 failed."}]
+            });
+            cases.push((name, data, edit, correct));
+        }
+    }
+    cases
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 enum Verdict {
@@ -202,7 +257,9 @@ pub(super) fn suite() -> Result<&'static str> {
                 Ok((*name, *correct, review_code(data, TOKENS)?.prompt))
             })
             .collect::<Result<Vec<_>>>()?;
-        let _ = SUITE.set(digest(&prompts));
+        // Earlier scoring accepted full copies of a diff as observations.
+        // Even with identical prompts those results are not comparable.
+        let _ = SUITE.set(digest(&("independent-observation-v2", prompts)));
     }
     SUITE
         .get()
@@ -319,6 +376,19 @@ mod tests {
                 explanation: "An observation about the new comparison.".into(),
             });
         }
+        // A private record from the old, more permissive evidence check
+        // remains on disk but must no longer rank a reviewer.
+        let old = cases(true)
+            .iter()
+            .map(|(name, data, _, correct)| {
+                Ok((*name, *correct, review_code(data, TOKENS)?.prompt))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let Endpoint::Local { worker } = &endpoint else {
+            unreachable!()
+        };
+        rt.record_measurement(Conditions::new(worker, &digest(&old), TOKENS)?, &reference)?;
+        assert!(rt.review_measurement(&endpoint, TOKENS)?.is_none());
         assert!(check(&reference)?);
         assert!(rt.review_measurement(&endpoint, TOKENS - 1)?.is_none());
         let view = rt.db.view(&project)?;

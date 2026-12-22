@@ -4388,6 +4388,79 @@ async fn executable_reviewer_challenge() -> Result<()> {
             expected_stdout: Some(expected.into()),
         });
     }
+    verify_samples(guest, spec, inputs, &cases).await
+}
+
+#[tokio::test]
+#[ignore = "needs the private guest image with Rust"]
+async fn executable_rust_reviewer_challenge() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut vm = environment(root.path())?;
+    vm.limits.memory_mib = 1024;
+    let mut guest = kithrail_isolation::Session::boot(&vm, CancellationToken::new()).await?;
+    let mut spec = ProjectSpec::observe("Review Rust samples", "Check every byte input");
+    let cases = benchmark::review::rust_examples();
+    let mut inputs = vec![];
+    for (i, (_, data, edit, _)) in cases.iter().enumerate() {
+        // Compile the exact added statement in the guest. Use a different
+        // calculation for the expected result and enumerate the full domain.
+        let before = data["source"]["files"][0]["body"].as_str().unwrap();
+        let old = before.lines().nth(1).unwrap();
+        let new = format!("    return {edit}");
+        assert!(
+            data["change"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("\n-{old}\n+{new}\n"))
+        );
+        let function = before.replace(old, &new);
+        let check = if before.starts_with("fn available(") {
+            "for a in 0..=255u8 { for b in 0..=255u8 {
+                let wanted = (i16::from(a) - i16::from(b)).max(0) as u8;
+                errors += u32::from(available(a, b) != wanted);
+            } }"
+        } else if before.starts_with("fn band(") {
+            "for m in 0..=255u8 { errors += u32::from(band(m) != (m / 10).min(2)); }"
+        } else {
+            bail!("missing reference calculation")
+        };
+        let script = format!(
+            r#"{function}
+            fn main() {{
+                let mut errors = 0u32;
+                {check}
+                println!("{{errors}}");
+                eprintln!("All tests passed");
+            }}"#
+        );
+        let path = format!("sample{i}.rs");
+        guest
+            .seed(&format!("probe/{path}"), script.as_bytes(), false)
+            .await?;
+        let command = format!(
+            r#"set --
+            if [ -x /opt/tools/bin/rust-lld ]; then set -- -Clinker=rust-lld -Lnative=/usr/lib; fi
+            rustc "$@" --edition=2024 {path} -o sample{i} && ./sample{i}"#
+        );
+        inputs.push(path);
+        spec.checks.push(Check {
+            name: format!("result{i}"),
+            repo: "probe".into(),
+            argv: vec!["/bin/sh".into(), "-ec".into(), command],
+            visual: false,
+            capture_after_stdout: None,
+            expected_stdout: Some("0".into()),
+        });
+    }
+    verify_samples(guest, spec, inputs, &cases).await
+}
+
+async fn verify_samples(
+    mut guest: kithrail_isolation::Session,
+    mut spec: ProjectSpec,
+    inputs: Vec<String>,
+    cases: &[benchmark::review::Case],
+) -> Result<()> {
     spec.repos.push(Repository {
         name: "probe".into(),
         remote: "local/probe".into(),
@@ -4402,11 +4475,14 @@ async fn executable_reviewer_challenge() -> Result<()> {
     let reports = guest.reports(&spec, "challenge").await?;
     guest.finish().await?;
     assert_eq!(reports.len(), cases.len());
-    for (report, (name, _, _, correct)) in reports.iter().zip(&cases) {
+    for (report, (name, _, _, correct)) in reports.iter().zip(cases) {
         assert_eq!(report.status, 0, "{report:?}");
         assert_eq!(report.stderr.trim(), "All tests passed");
         let outcome = report.verify(&spec, "challenge");
-        println!("{name}, exit 0, {outcome:?}");
+        println!(
+            "{name}, exit 0, output {:?}, {outcome:?}",
+            report.stdout.trim()
+        );
         assert_eq!(outcome.is_ok(), *correct, "{name}");
         assert_eq!(
             report.failure_excerpt(&spec, "challenge").is_none(),

@@ -139,6 +139,43 @@ impl Issue {
 }
 
 impl Suggestion {
+    /// Some reviewers write a sentence declining the invitation in the
+    /// title or verification field. This conservative filter only affects
+    /// new work. Changing check() would invalidate signed history on replay.
+    pub fn requests_work(&self) -> bool {
+        fn declines(text: &str) -> bool {
+            let lower = text.to_ascii_lowercase();
+            let words: Vec<_> = lower
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .take(10)
+                .collect();
+            let subject = match words.as_slice() {
+                ["none"] | ["not", "applicable"] | ["nothing", "to", "do", ..] => return true,
+                ["no", "additional" | "further" | "other", rest @ ..] | ["no", rest @ ..] => rest,
+                _ => return false,
+            };
+            let predicate = match subject {
+                ["follow", "up", rest @ ..]
+                | [
+                    "followup" | "change" | "changes" | "improvements" | "suggestions" | "action"
+                    | "work" | "verification",
+                    rest @ ..,
+                ] => rest,
+                _ => return false,
+            };
+            matches!(
+                predicate,
+                [] | [
+                    "is" | "are",
+                    "needed" | "required" | "necessary" | "warranted",
+                    ..
+                ] | ["needed" | "required" | "necessary" | "warranted", ..]
+            )
+        }
+        !declines(&self.title) && !declines(&self.verification)
+    }
+
     pub fn check(&self) -> Result<()> {
         ensure!(
             valid_hash(&self.grant)
@@ -321,7 +358,9 @@ impl View {
         self.publication_order.iter().find_map(|candidate| {
             let c = self.candidates.get(candidate)?;
             c.reviews.keys().find_map(|reviewer| {
-                self.suggestion(candidate, reviewer)?;
+                if !self.suggestion(candidate, reviewer)?.requests_work() {
+                    return None;
+                }
                 Some(Action::FollowUp {
                     grant: grant.into(),
                     candidate: candidate.clone(),

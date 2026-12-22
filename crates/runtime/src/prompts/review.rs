@@ -12,6 +12,7 @@ enum Sources {
     Document(Vec<String>),
     Code {
         excerpts: Vec<String>,
+        supplied: Vec<String>,
         outputs: Vec<String>,
     },
 }
@@ -157,7 +158,11 @@ impl Readings {
                     passages,
                 )
             }
-            Sources::Code { excerpts, outputs } => {
+            Sources::Code {
+                excerpts,
+                supplied,
+                outputs,
+            } => {
                 let r: CodeReading =
                     serde_json::from_str(reply).map_err(|_| ReviewProblem::Format)?;
                 let suggestion = if matches!(r.verdict, Verdict::Approve)
@@ -169,7 +174,7 @@ impl Readings {
                         verification: r.verification.trim().to_owned(),
                     };
                     idea.check().map_err(|_| ReviewProblem::FollowUp)?;
-                    Some(idea)
+                    idea.requests_work().then_some(idea)
                 } else {
                     None
                 };
@@ -182,6 +187,9 @@ impl Readings {
                     .any(|output| normalized(output).contains(&explanation))
                 {
                     return Err(ReviewProblem::CopiedCheck);
+                }
+                if supplied.iter().any(|input| input.contains(&explanation)) {
+                    return Err(ReviewProblem::CopiedSource);
                 }
                 (
                     Assessment {
@@ -277,6 +285,19 @@ fn numbered_change(body: &str) -> Result<(String, Vec<String>)> {
 pub fn review_code(data: &Value, max_tokens: u32) -> Result<Readings> {
     let body = data["change"].as_str().context("missing change")?;
     let (change, excerpts) = numbered_change(body)?;
+    // A model can copy an entire diff (including the broker's numbers)
+    // or the old file. Checking just the single cited line misses both.
+    let supplied = [body, change.as_str()]
+        .into_iter()
+        .chain(
+            data["source"]["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|excerpt| excerpt["body"].as_str()),
+        )
+        .map(normalized)
+        .collect();
     let mut input = data.clone();
     input["change"] = json!(change);
     let mut outputs = vec![];
@@ -303,7 +324,11 @@ pub fn review_code(data: &Value, max_tokens: u32) -> Result<Readings> {
     );
     Ok(Readings {
         prompt,
-        sources: Sources::Code { excerpts, outputs },
+        sources: Sources::Code {
+            excerpts,
+            supplied,
+            outputs,
+        },
         grant: None,
     })
 }
@@ -377,6 +402,9 @@ mod tests {
         let (hold, _) = reading.decode(&vote.to_string())?;
         assert!(!hold.approve && hold.suggestion.is_none());
         vote["verdict"] = json!("approve");
+        vote["follow_up"] = json!("No further changes are needed.");
+        let (declined, _) = reading.decode(&vote.to_string())?;
+        assert!(declined.approve && !declined.blocking && declined.suggestion.is_none());
         vote["verification"] = json!("");
         assert_eq!(
             reading.decode(&vote.to_string()).err(),
@@ -447,6 +475,34 @@ mod tests {
     }
 
     #[test]
+    fn repeating_a_diff_or_pre_edit_source_is_not_an_observation() -> Result<()> {
+        let before =
+            "fn remaining(capacity: u8, booked: u8) -> u8 { capacity.wrapping_sub(booked) }";
+        let diff = "src/lib.rs\n@@ -1,3 +1,3 @@\n fn remaining(capacity: u8, booked: u8) -> u8 {\n-    capacity.wrapping_sub(booked)\n+    capacity.saturating_sub(booked)\n }\n";
+        let data = json!({"change":diff, "source":{"files":[{"path":"src/lib.rs","body":before}]}});
+        let reading = review_code(&data, 512)?;
+        let shown: Value = serde_json::from_str(&reading.prompt.prompt)?;
+        let decode = |evidence: &str, verdict: &str| {
+            reading
+                .decode(&json!({"source_line":1,"verdict":verdict,"evidence":evidence}).to_string())
+        };
+        for verdict in ["approve", "reject", "incomplete"] {
+            for echo in [diff, shown["change"].as_str().unwrap(), before] {
+                let reply = format!("**{}**", echo.to_uppercase().replace('\n', " "));
+                assert_eq!(
+                    decode(&reply, verdict).err(),
+                    Some(ReviewProblem::CopiedSource)
+                );
+            }
+            let independent = "With 3 seats and 5 bookings, capacity.saturating_sub(booked) returns 0 instead of wrapping to 254.";
+            let (assessment, _) = decode(independent, verdict)?;
+            assert_eq!(assessment.approve, verdict == "approve");
+            assert_eq!(assessment.blocking, verdict == "reject");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn code_sections_keep_every_line_and_bound_choice_count() -> Result<()> {
         for (patch, line) in [
             ("--- old\n-removed\n", "-removed"),
@@ -476,94 +532,13 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod trials;
+
 /// Opt in with a signed model that has the review role. This is an
 /// evaluation of independent judgment, not a source of project approvals.
 #[tokio::test]
 #[ignore = "requires a sandboxed local reviewer and its signed model weights"]
 async fn reviewer_challenge() -> Result<()> {
-    use kithrail_inference::{Worker, WorkerConfig};
-    let config = WorkerConfig {
-        imported: None,
-        executable: std::env::var("KITHRAIL_WORKER")?.into(),
-        model: std::env::var("KITHRAIL_MODEL_ID")?,
-        weights: std::env::var("KITHRAIL_WEIGHTS")?.into(),
-        threads: 4,
-        gpu: std::env::var("KITHRAIL_TEST_GPU").as_deref() == Ok("1"),
-    };
-    ensure!(
-        kithrail_inference::catalog()?
-            .iter()
-            .any(|m| m.name == config.model && m.skills.iter().any(|s| s == "review")),
-        "select a review model"
-    );
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let mut worker = Worker::launch(&config, &cancel).await?;
-    let mut misses = vec![];
-    // Compare two independent changes to the prompt without altering real votes.
-    let experiment = std::env::var("KITHRAIL_REVIEW_TRIAL").unwrap_or_else(|_| "standard".into());
-    ensure!(
-        matches!(
-            experiment.as_str(),
-            "standard" | "blind" | "trace" | "cases"
-        ),
-        "unknown review experiment"
-    );
-    let cases =
-        crate::benchmark::review::cases(std::env::var_os("KITHRAIL_REVIEW_HOLDOUT").is_some());
-    for (case, data, edit, correct) in cases {
-        let mut request = review_code(&data, 384)?;
-        if experiment != "standard" {
-            let mut payload: Value = serde_json::from_str(&request.prompt.prompt)?;
-            payload.as_object_mut().unwrap().remove("reproduction");
-            request.prompt.prompt = payload.to_string();
-            if experiment == "cases" {
-                request.prompt.system = format!(
-                    "{RULES}\nIndependently look for defects in the added (+) code. The removed (-) code is gone. Pick three different concrete examples to expose likely errors. Include exact limits and cases where only one requirement is violated. For each example, first state the input values, then the required result, then evaluate the new code literally. Compare the two results. Base your explanation on these examples and the edited operation. Cite its number in source_line. Reject if any example exposes a defect. Approve only if all requirements hold. Use incomplete if you cannot tell."
-                );
-                let sample = object(json!({"input":text(),"required":text(),"result":text()}));
-                let schema = request.prompt.schema.as_mut().unwrap();
-                schema["properties"]["cases"] =
-                    json!({"type":"array","items":sample,"minItems":3,"maxItems":3});
-                schema["required"]
-                    .as_array_mut()
-                    .unwrap()
-                    .insert(0, json!("cases"));
-                request.prompt.max_tokens = 512;
-            } else if experiment == "trace" {
-                request.prompt.system = format!(
-                    "{RULES}\nCheck the added (+) lines for a counterexample. Ignore removed (-) lines. Test each condition separately by hand. For comparisons, try the exact limit as well as values on each side. Hold other conditions true so they cannot hide an error. Start evidence with a concrete input, what the requirement expects, and what the changed code actually returns. Check each missing guard. Cite the numbered edit in source_line. Set verdict last. Reject for any mismatch. Approve only if the new behavior meets every requirement. Choose incomplete if you cannot tell."
-                );
-            }
-        }
-        let response = worker.generate(&request.prompt, &cancel).await?;
-        let observation = if experiment == "cases" {
-            let mut body: Value = serde_json::from_str(&response.text)?;
-            let samples = body
-                .as_object_mut()
-                .context("missing observation")?
-                .remove("cases")
-                .context("missing examples")?;
-            ensure!(
-                samples.as_array().is_some_and(|x| x.len() == 3),
-                "expected three examples"
-            );
-            request.decode(&body.to_string())
-        } else {
-            request.decode(&response.text)
-        };
-        println!(
-            "{} | {experiment} | {case} | {} tokens | {} ms | {}",
-            config.model, response.output, response.millis, response.text
-        );
-        if !observation.is_ok_and(|(decision, citation)| {
-            citation == format!("+    return {edit}")
-                && decision.approve == correct
-                && (correct || decision.blocking)
-        }) {
-            misses.push(case);
-        }
-    }
-    worker.stop().await;
-    ensure!(misses.is_empty(), "missed cases: {misses:?}");
-    Ok(())
+    trials::run().await
 }

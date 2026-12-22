@@ -377,7 +377,19 @@ Run `KITHRAIL_REVIEW_HOLDOUT=1 cargo test --release --locked -p kithrail-runtime
 
 Set `KITHRAIL_REVIEW_TRIAL=cases` with `KITHRAIL_REVIEW_HOLDOUT=1` to repeat the experiment. **All five trials failed the perfect accuracy requirement.** A line citation confirms that a reviewer referred to the change. Keep executable boundary tests mandatory. These model trials used no project data or real votes. The experimental prompt does not determine real votes.
 
+In a paired CPU trial, `KITHRAIL_REVIEW_TRIAL=compare` changed only the instruction. Both versions retained the same seven examples, positive test summaries, output schema and 384-token cap. The alternative asked for concrete expected and actual behavior. The counts below describe the original verdicts, before tightening the evidence check.
+
+| Reviewer | Correct changes approved out of 3, standard → comparison | Defects approved out of 4, standard → comparison | Total output tokens, standard → comparison |
+| --- | ---: | ---: | ---: |
+| Qwen3 1.7B | 3 → 3 | 4 → 2 | 808 → 695 |
+| Qwen2.5 Coder 1.5B | 2 → 3 | 2 → 4 | 1,195 → 595 |
+| Qwen3 4B | 3 → 2 | 3 → 3 | 693 → 662 |
+
+Both instructions produced nine false approvals across twelve faulty inputs. All six runs failed. The 744-token saving did not justify adopting the alternative. A reviewer also copied a complete numbered diff in place of an explanation. Kithrail now refuses observations consisting solely of text copied from the diff, the numbered version or a source excerpt. Local scores from the older check no longer influence reviewer selection. The change does not reinterpret any signed vote.
+
 With the private guest settings above, run `cargo test --locked --release -p kithrail-runtime --lib executable_reviewer_challenge -- --ignored --nocapture`. This evaluates the same seven Python expressions on fixed inputs inside a networkless VM and [compares standard output](operations.md#check-the-result-of-a-command) outside it. On the Mac, all seven commands returned zero and printed “All tests passed” to standard error. The verifier passed all three correct expressions and blocked the four broken ones. The comparison identified a mismatch on the empty train, closed doors, six-person group and uncancelled reservation respectively. These examples measure the selected inputs. They do not establish general review accuracy.
+
+Run `cargo test --locked -p kithrail-runtime --lib executable_rust_reviewer_challenge -- --ignored --nocapture` with the compiler image to check six [Rust edits](../crates/runtime/src/benchmark/review.rs). Each sample exits successfully and claims success on standard error. Three correct edits matched on every input in an ARM64 guest. Taking the absolute difference instead of flooring at zero failed on 32,640 of 65,536 pairs. Reversing the subtraction failed on 65,280 pairs. One late transition failed on just one of 256 values. The verifier rejected all three. These are fixed examples with independent reference calculations.
 
 The `failed_check_returns_to_author_before_independent_review` regression uses three local peers and a scripted provider. Its first patch printed the wrong destination and a misleading success message with exit code zero. Kithrail blocked that patch, routed the comparison error back to the author and accepted the corrected destination after independent checks. Both the failed and successful reports were still verifiable against their original settings after recording the local commit.
 
@@ -627,7 +639,11 @@ Two runs with the 4B author used three local peers and private ARM64 Linux guest
 | `14021cd` | 4 | 30 min 21 s |
 | `dec3576` | 1 | 12 min 5 s |
 
-The earlier run exposed a retry bug. A pause after a rejected response could start the reviewer over. The later run consumed one guided retry. Host load differed between runs, so these timings do not measure the change in isolation. The [restart test](../crates/runtime/src/tests/volunteers.rs) interrupts that retry deliberately, reopens the database and checks that a second invalid answer places the reviewer on hold. It verifies the hold without depending on a model to produce a particular mistake. The rehearsal also stops when the two available reviewers cannot meet the voting requirement. An earlier build waited two hours for an additional reviewer who could never join.
+Two later repetitions found a failure that the original tree comparison could miss. At `99c34aa`, three rejections exhausted the round without a merge. At `5b636dd`, a reviewer blocked an exact repair despite describing it as correct. A second submission of the same file obtained two approvals and one fixture merge. All peers recovered the publisher's lost response. **This counted as a policy failure** even though the final tree was right.
+
+The [duplicate review regression](../crates/runtime/src/tests/persistence.rs) submits identical bytes under a different description and supplies two fresh approvals directly through the event protocol. The original blocking review prevents acceptance on both peers, including after database replay. A blocker arriving between verification and recording the decision also prevents the write. An explicit new round requires fresh evidence. The comparison covers identical file results on the same bases and policy. Detecting the same defect in a different implementation still requires independent tests and review.
+
+The run at `14021cd` exposed a retry bug. A pause after a rejected response could start the reviewer over. The run at `dec3576` consumed one guided retry. Host load differed between runs, so these timings do not measure the change in isolation. The [restart test](../crates/runtime/src/tests/volunteers.rs) interrupts that retry deliberately, reopens the database and checks that a second invalid answer places the reviewer on hold. It verifies the hold without depending on a model to produce a particular mistake. The rehearsal also stops when the two available reviewers cannot meet the voting requirement. An earlier build waited two hours for an additional reviewer who could never join.
 
 ```sh
 cargo test --locked -p kithrail-runtime --lib tests::volunteers::restart_after_a_rejected_answer_keeps_only_one_guided_retry -- --ignored --exact

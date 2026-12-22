@@ -420,6 +420,32 @@ async fn issue_to_accepted_change_to_one_independent_follow_up_replays_on_a_peer
     assert!(adopted.active_intake().is_some());
     assert!(!adopted.dismissible(&objective));
     assert!(adopted.next_suggestion().is_some());
+    let mut declined = adopted.clone();
+    // Declining an invitation in prose must not occupy the one available
+    // follow-up slot or hide a different reviewer's useful suggestion.
+    for reason in [
+        "No further changes are needed as the function meets the requirements.",
+        "No follow-up is needed. The route already passes its check.",
+    ] {
+        let Some(Action::FollowUp { reviewer, .. }) = declined.next_suggestion() else {
+            bail!("expected another actionable review")
+        };
+        let reviews = &mut declined.candidates.get_mut(&cid).unwrap().reviews;
+        let idea = reviews
+            .get_mut(&reviewer)
+            .unwrap()
+            .suggestion
+            .as_mut()
+            .unwrap();
+        idea.title = reason.into();
+        idea.check()?;
+        let mut other = idea.clone();
+        other.title = "No seats may be counted twice on a transfer.".into();
+        assert!(other.requests_work());
+        other.verification = "No additional verification is necessary.".into();
+        assert!(!other.requests_work());
+    }
+    assert!(declined.next_suggestion().is_none());
     let mut stale = adopted.clone();
     stale.candidates.get_mut(&cid).unwrap().reopened = true;
     assert!(stale.next_suggestion().is_none());

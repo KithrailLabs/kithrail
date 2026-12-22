@@ -38,10 +38,10 @@ tests=$(test_binary appliance)
 runtime=$(test_binary kithrail_runtime)
 [[ -x $tests && -x $runtime ]]
 helper="target/$target/debug/kithrail-vm"
-layer=--display
+layers=(--no-compiler --display)
 size=512
 if [[ $GITHUB_REF == refs/heads/ci/native-builds ]]; then
-    # This branch also qualifies the packaged 3D diagnostic. The standard
+    # This branch also qualifies Rust and the 3D diagnostic. The standard
     # runner has limited disk. Keep only the executables needed below before
     # assembling the larger image and leave room for the host safety reserve.
     install -m 0755 "$tests" "$work/appliance"
@@ -51,12 +51,13 @@ if [[ $GITHUB_REF == refs/heads/ci/native-builds ]]; then
     runtime="$work/runtime"
     helper="$work/kithrail-vm"
     cargo clean --target-dir target
-    layer=--blender
-    size=2560
+    layers=(--blender)
+    size=3584
 fi
-python3 -B scripts/devkit.py --arch x86_64 --no-compiler "$layer" --cache "$work/toolcache" \
+python3 -B scripts/devkit.py --arch x86_64 "${layers[@]}" --cache "$work/toolcache" \
     --root "$work/tools" --lock "$work/scripts.json"
 rm -rf -- "$work/toolcache"
+df -h "$work"
 python3 -B scripts/build_tools.py build --root "$work/tools" --image "$work/base" \
     --output "$work/image" --max-mib "$size" --lock "$work/scripts.json"
 rm -rf -- "$work/tools"
@@ -132,7 +133,9 @@ check_guest "$tests" actual_private_guest
 # Use only synthetic repositories and a guest X11 session. A planted image
 # and an application that never draws the requested scene must both fail.
 check_guest "$tests" actual_pinned_provenance actual_copy_on_write_sources actual_private_display
-if [[ $layer == --blender ]]; then
+if [[ $GITHUB_REF == refs/heads/ci/native-builds ]]; then
+    check_guest "$runtime" tests::executable_rust_reviewer_challenge
+    echo "**Rust checks passed** on all six edits, including three known defects, inside Firecracker." >> "$GITHUB_STEP_SUMMARY"
     check_guest "$tests" actual_graphics_diagnostic
     check_guest "$tests" actual_blender_diagnostic
     echo "**3D checks passed** with native Godot rendering and an independent Blender round trip inside Firecracker." >> "$GITHUB_STEP_SUMMARY"

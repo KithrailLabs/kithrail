@@ -63,6 +63,8 @@ The [Linux test appliance](../scripts/test_x86_boot.py) held the session service
 
 The [first hosted KVM trial](https://github.com/KithrailLabs/kithrail/actions/runs/50921340740/job/157190570037) used a single Firecracker 1.18.0 jail slot with an unprivileged client on x86-64 Linux. The two diagnostic boots took 651 and 642 ms. A third guest edited a private file without access to the host marker, host variable or external network. The slot left no jail behind. This initial run preceded the active interruption tests. The dedicated Linux worker and its game workload require separate qualification.
 
+The [expanded hosted KVM trial](https://github.com/KithrailLabs/kithrail/actions/runs/50929818184/job/157219039459) repeated two 665 ms diagnostic boots and an isolated edit. The guest service reclaimed its only slot after cancellation and again after losing its controller. A fresh guest reused the slot. The seven executable review cases and the five-peer search correction both passed using the small script image. The tests checked for an empty jail directory and an available slot after every group. These checks used synthetic inputs and scripted provider responses on a single hosted x86-64 Linux machine.
+
 In a local comparison on one Apple Silicon Mac, all 31 direct power samples agreed with the system report. The median sampling time was 0.041 ms through IOKit and 13.24 ms through the previous command. For a check on another Mac, keep its power source steady and run `cargo test --locked -p kithrail-inference --lib -- --ignored --exact monitor::tests::compare_mac_power_samples --nocapture`. A separate unit test treats an unknown power reading conservatively.
 
 The [1,000-query exercise](../crates/runtime/src/tests/search.rs) verified the [usage report](models.md#compare-outcomes-with-usage) through a dispute. A failed guest rerun prevented a prompt. A witness confirmed the error, a challenge suspended the credit and an independent resolution restored it. The credited rejection never counted as a model judgment. The corrected proposal met the ordering and timing criteria with two independent approvals. The test deliberately slows the baseline and uses scripted replies.
@@ -485,6 +487,12 @@ export KITHRAIL_SELF_CHECKOUT="$PWD"
 export KITHRAIL_PUBLICATION_WEIGHTS="$WEIGHTS"
 cargo test --locked --release -p kithrail-runtime --lib automatic_issue_is_planned -- --ignored --nocapture
 cargo test --locked --release -p kithrail-runtime --lib model_driven_publication_from_an_issue -- --ignored --nocapture
+```
+
+For a repair to existing source, the [scheduler exercise](../crates/runtime/src/tests/publication/scheduler_repair.rs) introduces a priority error in a disposable Git repository and checks that the six-crate suite fails for that reason. A synthetic issue describes the expected ordering. Only the scheduler priority file is writable. The test requires the validator and two reviewers to reproduce the fix and checks the resulting Git tree against the original clean commit. It also interrupts the local publisher's merge response. Each of the three temporary peers can fetch up to 96 MiB of public, locked dependencies. The guests build offline. Allow a quiet two-hour window after dependency preparation.
+
+```sh
+cargo test --locked --release -p kithrail-runtime --lib model_driven_repair_of_kithrail_scheduler -- --ignored --nocapture
 ```
 
 The development presets have separate opt-in baseline checks. These allow up to 96 MiB and 256 MiB of lockfile-pinned registry downloads respectively. Run the larger test with the current OpenSSL development image. The guest has only a loopback network and runs the selected Cargo workspace offline.

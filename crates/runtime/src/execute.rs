@@ -28,7 +28,18 @@ struct NamedSource<'a> {
     path: &'a str,
     original: Option<&'a str>,
     window: EditWindow,
+    pinned_function: Option<String>,
 }
+
+async fn pinned_text(session: &mut Session, name: &str, oid: &str) -> Result<Option<String>> {
+    let bytes = session.read(name, MAX_NAMED_SOURCE).await?;
+    ensure!(
+        kithrail_project::blob_hash(&bytes) == oid,
+        "unexpected content in isolated input"
+    );
+    Ok(String::from_utf8(bytes).ok())
+}
+
 async fn named_files<'a>(
     tree: &'a Tree,
     session: &mut Session,
@@ -61,6 +72,7 @@ async fn named_files<'a>(
                 path,
                 original: None,
                 window,
+                pinned_function: None,
             }]
         }));
     }
@@ -73,7 +85,8 @@ async fn named_files<'a>(
     let mut targets = vec![];
     for f in files {
         let name = f.destination();
-        let body = if let Some(text) = staged.staged_text(&name) {
+        let draft = staged.staged_text(&name);
+        let body = if let Some(text) = draft {
             if !revisit {
                 continue;
             }
@@ -82,12 +95,7 @@ async fn named_files<'a>(
             }
             text.to_owned()
         } else {
-            let bytes = session.read(&name, MAX_NAMED_SOURCE).await?;
-            ensure!(
-                kithrail_project::blob_hash(&bytes) == f.oid,
-                "unexpected content in isolated input"
-            );
-            let Ok(body) = String::from_utf8(bytes) else {
+            let Some(body) = pinned_text(session, &name, &f.oid).await? else {
                 return Ok(None);
             };
             body
@@ -95,11 +103,23 @@ async fn named_files<'a>(
         let Some(window) = EditWindow::select(&name, title, body, limit) else {
             return Ok(None);
         };
+        let pinned_function = if draft.is_some() && window.function().is_some() {
+            pinned_text(session, &name, &f.oid)
+                .await?
+                .and_then(|pinned| {
+                    window
+                        .pinned_function(&name, title, &pinned, limit)
+                        .map(str::to_owned)
+                })
+        } else {
+            None
+        };
         targets.push(NamedSource {
             repo: &f.repo,
             path: &f.path,
             original: Some(&f.oid),
             window,
+            pinned_function,
         });
     }
     Ok(Some(targets))
@@ -1069,12 +1089,14 @@ impl Runtime {
                         },
                         false,
                     );
-                    let mut prompt =
-                        replace_file(&data, &v.spec, &name, body, window.function(), max);
-                    attach_source_request(
-                        &mut prompt,
+                    let prompt = replace_file(
                         &data,
-                        text_budget(job.provider.as_ref().unwrap().binding(), max) / 3,
+                        &v.spec,
+                        &name,
+                        window,
+                        file.pinned_function.as_deref(),
+                        max,
+                        text_budget(job.provider.as_ref().unwrap().binding(), max),
                     );
                     let reply = self
                         .generate_in(&mut session, job, &prompt, directed(t.priority))

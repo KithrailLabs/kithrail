@@ -139,6 +139,27 @@ impl EditWindow {
     pub fn function(&self) -> Option<&str> {
         self.function.as_ref().map(|f| f.name.as_str())
     }
+    /// Pair a staged function with its counterpart in the pinned file.
+    /// A previous edit can have moved it, so never reuse the staged offsets
+    /// or fall back to sending the surrounding file.
+    pub fn pinned_function<'a>(
+        &self,
+        path: &str,
+        title: &str,
+        pinned: &'a str,
+        limit: usize,
+    ) -> Option<&'a str> {
+        let name = self.function()?;
+        if pinned.len() > MAX_NAMED_SOURCE || pinned.contains('\0') {
+            return None;
+        }
+        let original = Self::target(path, title, pinned, limit)?;
+        let text = &pinned[original.range];
+        (original.name == name
+            && text != self.original()
+            && text.lines().next() == self.original().lines().next())
+        .then_some(text)
+    }
     pub fn original(&self) -> &str {
         self.function
             .as_ref()
@@ -200,6 +221,34 @@ impl EditWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_comparison_reselects_only_the_same_unambiguous_function() {
+        let path = "demo/cart.py";
+        let title = "Fix amount in cart.py";
+        let prefix = "# other source\n".repeat(20);
+        let draft = format!("{prefix}def amount(n):\n    return n + 1\n");
+        let window = EditWindow::select(path, title, draft.clone(), 96).unwrap();
+        let original = "def amount(n):\n    return n - 1\n";
+        let pinned = format!("{prefix}# Moved\ndef helper():\n    return 42\n{original}");
+        let compare = |s: &str| {
+            window
+                .pinned_function(path, title, s, 96)
+                .map(str::to_string)
+        };
+        assert_eq!(compare(&pinned).as_deref(), Some(original));
+        for invalid in [
+            draft,
+            pinned.replace("amount(n)", "amount(a)"),
+            pinned.replace("amount", "total"),
+            format!("{pinned}{original}"),
+            format!("{pinned}\0"),
+        ] {
+            assert!(compare(&invalid).is_none());
+        }
+        assert!(window.pinned_function(path, title, &pinned, 8).is_none());
+    }
+
     #[test]
     fn edits_only_a_single_named_function_preserving_siblings_and_line_endings() -> Result<()> {
         let prefix = "# Template\r\n".repeat(200);

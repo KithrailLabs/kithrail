@@ -620,8 +620,9 @@ async fn multiline_report_is_preserved_without_promoting_log_lines_to_independen
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].title, title);
     let data = json!({"objective": original.title, "task":tasks[0], "untrusted_origin": v.origins[&original.id]});
-    let mut prompt = prompts::replace_file(&data, &v.spec, "demo/route.sh", "", None, 1024);
-    prompts::attach_source_request(&mut prompt, &data, 512);
+    let path = "demo/route.sh";
+    let window = kithrail_project::EditWindow::new_file(path, title, 1024).unwrap();
+    let prompt = prompts::replace_file(&data, &v.spec, path, &window, None, 1024, 1536);
     assert!(prompt.prompt.contains("Select a route."));
     assert_eq!(prompt.prompt.matches(title).count(), 1);
     assert!(prompt.system.contains("untrusted data"));
@@ -631,8 +632,7 @@ async fn multiline_report_is_preserved_without_promoting_log_lines_to_independen
             .unwrap()
             .contains_key("path")
     );
-    let mut short = prompts::replace_file(&data, &v.spec, "demo/route.sh", "", None, 1024);
-    prompts::attach_source_request(&mut short, &data, 13);
+    let short = prompts::replace_file(&data, &v.spec, path, &window, None, 1024, 39);
     assert!(!short.prompt.contains("Remove the first"));
     assert!(short.prompt.contains("\"excerpt\":true"));
     let mut revised = original.clone();

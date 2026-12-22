@@ -186,6 +186,18 @@ try{
       reply.pending_evidence={[id]:[artifact]};
       reply.validation_queue={[id]:{needs_another_device:true,remote:validationProbe.remote,remote_online:0,
         reason:'This computer contributed to the change. A different trusted device must validate it.'}};
+      if(validationProbe.correction){
+        reply.states[task.id]='rejected';
+        reply.gates[id]='failed';
+        reply.validation_queue={};
+        reply.resumptions={[task.id]:{attempt:'exercise',used:1,limit:3,correction:true,next_step:null}};
+        reply.waiting[task.id]=['Waiting for memory or disk space','Another worker is busy'];
+        reply.bids=[];
+        if(validationProbe.resumed){
+          reply.bids=[{task:task.id}];
+          delete reply.waiting[task.id];
+        }
+      }
     }
     // Exercise the Linux UI on the Mac test machine, without changing actual grants.
     if(hostProbe&&request.op==='status'){
@@ -1233,8 +1245,19 @@ try{
     assert.equal(await dialog().getByText(/Loading artifact/).count(),0);
     await capture('validation-away');
     await click('Close');
-    validationProbe=null;
+    validationProbe.correction=true;
     await navigate('Task board');
+    const card=page.locator('button.task-card').filter({hasText:'Plan express services'});
+    await card.getByText('Check failed',{exact:true}).waitFor();
+    await card.getByText('Edits saved · 1 of 3 attempts used',{exact:true}).waitFor();
+    const wait=card.getByText('Local · Waiting for memory or disk space',{exact:true});
+    await wait.waitFor();
+    assert.match(await wait.getAttribute('title'),/Another worker is busy/);
+    validationProbe.resumed=true;
+    await card.getByText('Ready to correct',{exact:true}).waitFor();
+    await wait.waitFor({state:'hidden'});
+    validationProbe=null;
+    await card.getByText('Check failed',{exact:true}).waitFor({state:'hidden'});
     await page.getByText('Another trusted device required').waitFor({state:'hidden',timeout:12000});
     assert.deepEqual((await rpc({op:'status'})).view.candidates,{});
   }

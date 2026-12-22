@@ -565,7 +565,7 @@ impl Runtime {
                         .any(|(a, _)| t.work.can_implement(&a.capabilities))
                     {
                         reasons.insert(
-                            "Assign an implementation role for this work in Workforce".into(),
+                            "Waiting for a worker authorized to make changes. Check project access in Workforce.".into(),
                         );
                     } else {
                         let mut next = None;
@@ -608,7 +608,7 @@ impl Runtime {
                                 "allowance" => {
                                     "No available allowance or enforceable spending bound".into()
                                 }
-                                "capability" => "Implementation role unavailable".into(),
+                                "capability" => "Worker lacks permission for this work".into(),
                                 "project access" => "Worker not enrolled".into(),
                                 "resources" if t.work.needs.cores > cap.cores => {
                                     format!("Needs {} CPU cores", t.work.needs.cores)

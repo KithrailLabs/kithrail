@@ -11,6 +11,7 @@
   const v=$derived(ws.view!);
   const state=$derived(d.states[t.id]);
   const resume=$derived(resumeLabel(d,t.id));
+  const saved=$derived(d.resumptions?.[t.id]);
   // Use the exact claim and integration choice the daemon made. A concurrent
   // attempt and an older result may both be visible in the attempt history.
   const active=$derived(v.attempts[d.active_attempts?.[t.id]]);
@@ -54,6 +55,9 @@
       </span></div>
     {:else if gate==='failed'||gate==='rejected'}
       <div class="row amber"><CircleAlert size={14}/>{gate==='failed'?'Check failed':'Changes requested'}</div>
+      {#if saved?.correction}
+        <small>Edits saved · {saved.used} of {saved.limit} attempts used</small>
+      {/if}
     {:else}
       <div class="row muted evidence-line">
         <CheckCheck size={15}/>
@@ -72,8 +76,8 @@
     <small class="task-step">{job.progress.phase}{#if job.progress.response_bytes} · {size(job.progress.response_bytes)}{/if}</small>
   {:else if job?.progress?.step}
     <small class="task-step">{job.progress.step}</small>
-  {:else if !proposal&&waiting&&state!=='completed'}
-    <small class="task-step">Local · {waiting}</small>
+  {:else if waiting&&!resume&&!t.question&&(!proposal||state==='rejected')&&state!=='completed'}
+    <small class="task-step" title={d.waiting[t.id].join('\n')}>Local · {waiting}</small>
   {/if}
   {#if agent}
     <div class="line task-worker">

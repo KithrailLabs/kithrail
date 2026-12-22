@@ -30,6 +30,98 @@ fn regress(text: &str) -> Result<String> {
     Ok(text.replace(original, "Priority::Dependency => 1,"))
 }
 
+/// Pair the real regression with two repairs and two ties. Use the same
+/// source, issue and narrow passing check for each blind review. The name
+/// and expected verdict are never part of the review request.
+pub(crate) fn priority_examples() -> Result<Vec<crate::benchmark::review::Case>> {
+    let old = regress(include_str!("../../../../scheduler/src/priority.rs"))?;
+    let start = old
+        .find("fn waiting(")
+        .context("missing priority function")?;
+    let body = old[start..]
+        .split_once("\npub fn urgency(")
+        .context("missing function boundary")?
+        .0;
+    let line = old[..start].lines().count() + 1;
+    let (title, rule) = REQUEST.split_once('\n').unwrap();
+    let before = "        Priority::Dependency => 1,";
+    let rows = body.lines().collect::<Vec<_>>();
+    let target = rows
+        .iter()
+        .position(|s| *s == before)
+        .context("missing dependency arm")?;
+    let hunk = target.checked_sub(3).context("missing priority context")?;
+    let context = rows.get(hunk..hunk + 7).context("short priority context")?;
+    let mut examples = Vec::new();
+    for (name, edit, correct) in [
+        (
+            "priority restored",
+            "        Priority::Dependency => 3,",
+            true,
+        ),
+        ("ties directed", "        Priority::Dependency => 4,", false),
+        (
+            "ties improvement",
+            "        Priority::Dependency => 2,",
+            false,
+        ),
+        (
+            "explicit type",
+            "        Priority::Dependency => 3u64,",
+            true,
+        ),
+    ] {
+        let first = line + hunk;
+        let mut change = format!("{FILE}\n@@ -{first},7 +{first},7 @@\n");
+        for row in context {
+            if *row == before {
+                change.push_str(&format!("-{before}\n+{edit}\n"));
+            } else {
+                change.push_str(&format!(" {row}\n"));
+            }
+        }
+        let data = json!({
+            "task":title,
+            "criteria":[rule],
+            "source":{"files":[{"path":FILE,"start":line,"body":body}],"omitted":0},
+            "change":change,
+            "reproduction":[{"check":"critical priority","passed":true,"output":"A new critical task outranked all ordinary tasks."}]
+        });
+        examples.push((name, data, edit, correct));
+    }
+    Ok(examples)
+}
+
+#[test]
+fn reviewer_examples_expose_no_key_and_only_change_the_proposed_priority() -> Result<()> {
+    let mut requests = Vec::new();
+    for (name, mut data, edit, correct) in priority_examples()? {
+        assert!(!data.to_string().contains(name));
+        let old = data["source"]["files"][0]["body"].as_str().unwrap();
+        let level = |priority: &str| {
+            old.replace("        Priority::Dependency => 1,", edit)
+                .lines()
+                .find_map(|s| s.trim().strip_prefix(&format!("Priority::{priority} => ")))
+                .unwrap()
+                .trim_end_matches(',')
+                .trim_end_matches("u64")
+                .parse::<u64>()
+                .unwrap()
+        };
+        assert_eq!(
+            correct,
+            level("Directed") > level("Dependency") && level("Dependency") > level("Improvement")
+        );
+        let change = data["change"].as_str().unwrap();
+        assert_eq!(change.matches(&format!("\n+{edit}\n")).count(), 1);
+        data["change"] = json!(change.replace(edit, "<proposal>"));
+        requests.push(data);
+    }
+    assert_eq!(requests.len(), 4);
+    assert!(requests.windows(2).all(|w| w[0] == w[1]));
+    Ok(())
+}
+
 pub(super) fn seed(repo: &Path) -> Result<ProjectSpec> {
     let mut spec = kithrail_project::Preset::KithrailDevelopment.spec()?;
     let paths = &mut spec.repos[0].writable;

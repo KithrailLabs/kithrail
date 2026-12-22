@@ -2,6 +2,8 @@
 //! measurements or votes used by the daemon.
 use super::*;
 
+const RESULT: &str = "Judge the result after this edit. Source excerpts and removed (-) lines describe the old version. Replace removed lines with the numbered additions (+). A defect the edit fixes is not a remaining defect. Check every requirement on the new version. Compare a normal input with the most likely counterexample at a boundary or with one condition false. A passing check covers only its inputs. In two concise sentences of your own give the inputs, required outcome, actual outcome after the edit and any remaining violation. Cite a numbered edit in source_line. Set verdict to reject for a specific remaining violation, incomplete if uncertain, or approve only if the result meets every requirement. The verdict must agree with the evidence.";
+
 const COMPARE: &str = "Review the resulting code. The source excerpts and removed (-) lines show the old version. Apply the added (+) lines. Check every requirement, including limits and missing conditions. A passing test covers only its inputs. In two or three concise sentences of your own, state the expected and actual behavior for a concrete input and describe any remaining defect. Cite a numbered edit in source_line. Choose a verdict consistent with this evidence. Reject a specific violation, approve only a correct and complete change, or choose incomplete if you cannot tell.";
 
 pub(super) async fn run() -> Result<()> {
@@ -28,20 +30,34 @@ pub(super) async fn run() -> Result<()> {
     ensure!(
         matches!(
             experiment.as_str(),
-            "standard" | "retry" | "blind" | "trace" | "cases" | "compare" | "optional" | "items"
+            "standard"
+                | "retry"
+                | "blind"
+                | "trace"
+                | "cases"
+                | "compare"
+                | "optional"
+                | "items"
+                | "result"
         ),
         "unknown review experiment"
     );
     let rust = std::env::var_os("KITHRAIL_REVIEW_RUST").is_some();
-    let cases = if rust {
+    let priority = std::env::var_os("KITHRAIL_REVIEW_PRIORITY").is_some();
+    ensure!(!(priority && rust), "select just one review set");
+    let cases = if priority {
+        crate::tests::publication::priority_examples()?
+    } else if rust {
         crate::benchmark::review::rust_examples()
     } else {
         crate::benchmark::review::cases(std::env::var_os("KITHRAIL_REVIEW_HOLDOUT").is_some())
     };
     let grant = std::env::var_os("KITHRAIL_REVIEW_SUGGESTIONS").map(|_| digest("fixture"));
     for (case, data, edit, correct) in cases {
-        let mut request = review_code(&data, if rust { 1024 } else { 384 })?;
-        if experiment == "compare" {
+        let mut request = review_code(&data, if rust || priority { 1024 } else { 384 })?;
+        if experiment == "result" {
+            request.prompt.system = format!("{RULES}\n{RESULT}");
+        } else if experiment == "compare" {
             // Keep the same test summaries, budget, schema and answer key.
             request.prompt.system = format!("{RULES}\n{COMPARE}");
         } else if experiment == "retry" {
@@ -144,10 +160,13 @@ pub(super) async fn run() -> Result<()> {
         if let Err(reason) = &observation {
             println!("{case} | response refused | {reason}");
         }
+        let expected = if priority {
+            format!("+{edit}")
+        } else {
+            format!("+    return {edit}")
+        };
         if !observation.is_ok_and(|(decision, citation)| {
-            citation == format!("+    return {edit}")
-                && decision.approve == correct
-                && (correct || decision.blocking)
+            citation == expected && decision.approve == correct && (correct || decision.blocking)
         }) {
             misses.push(case);
         }

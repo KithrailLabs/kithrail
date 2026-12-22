@@ -6,6 +6,7 @@ use kithrail_project::ChangeSet;
 use kithrail_publisher::{Enrollment, Forge, Protection, Status};
 use std::{collections::BTreeSet, fs, sync::atomic::AtomicUsize};
 mod scheduler_repair;
+pub(crate) use scheduler_repair::priority_examples;
 
 pub(crate) struct Fixture {
     // Keeping the TempDir alive owns the only writable repository.

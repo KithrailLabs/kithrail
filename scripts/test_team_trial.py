@@ -64,6 +64,49 @@ class LinuxPeer(unittest.TestCase):
 
 
 class TeamScope(unittest.TestCase):
+    def test_parallel_votes_follow_the_risk_and_independent_families(self):
+        from verify_parallel import verify_votes
+        task = dict(id="guide", work=dict(risk="high"))
+        agents = {name:dict(family=family, node="review") for name, family in
+                  (("one", "A"), ("two", "A"), ("three", "B"))}
+        votes = {who:dict(reviewer=who, family=agent["family"], approve=True, blocking=False,
+                          weight=1000) for who, agent in agents.items()}
+        agents["author"] = dict(family="C", node="writer")
+        result = dict(published=True, risk="high", task="guide", validator="review", authors=["author"],
+                      reviews=votes, weights={key:1000 for key in votes})
+
+        def verify(**changes):
+            return verify_votes(task, {**result, **changes}, agents, "review")
+
+        pair = {k:v for k,v in votes.items() if k != "three"}
+        split = {**pair, "three":dict(votes["three"], approve=False)}
+        self.assertEqual(verify(), 3)
+        for invalid in [dict(reviews=pair), dict(reviews=split), dict(authors=["one"]),
+                        dict(risk="routine"), dict(validator="writer"), dict(task="other"),
+                        dict(reviews={**pair,"three":dict(votes["three"], family="A")}),
+                        dict(weights={"three":1200})]:
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                verify(**invalid)
+        agents["author"]["node"] = "review"
+        with self.assertRaisesRegex(RuntimeError,"independent validation"):
+            verify()
+        agents["author"]["node"] = "writer"
+        agents["three"]["family"] = votes["three"]["family"] = "A"
+        with self.assertRaisesRegex(RuntimeError,"across families"):
+            verify()
+        agents["three"]["family"] = votes["three"]["family"] = "B"
+        task["work"]["risk"] = result["risk"] = "reserved"
+        with self.assertRaisesRegex(RuntimeError, "reserved"):
+            verify()
+        task["work"]["risk"] = result["risk"] = "routine"
+        self.assertEqual(verify(reviews=pair), 2)
+        self.assertEqual(verify(reviews=split), 2)
+        with self.assertRaisesRegex(RuntimeError, "two approvals"):
+            verify()
+        split["three"]["weight"] = result["weights"]["three"] = 1001
+        with self.assertRaisesRegex(RuntimeError, "Insufficient"):
+            verify(reviews=split)
+
     def test_parallel_notices_do_not_hide_prior_mixed_reviews(self):
         from verify_parallel import verify_reviewed_sections
         node = Mock()

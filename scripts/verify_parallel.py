@@ -38,6 +38,33 @@ def verify_reviewed_sections(node, project, candidates, first, second):
             raise RuntimeError("Independent notices were mixed before review")
 
 
+def verify_votes(task, result, agents, validator):
+    """Apply the signed task risk to the three available review seats."""
+    risk = task["work"]["risk"]
+    votes = result["reviews"]
+    yes = [vote for vote in votes.values() if vote["approve"]]
+    if (not result["published"] or result["risk"] != risk or
+            result["task"] != task["id"] or result["validator"] != validator):
+        raise RuntimeError("Wrong task, risk, publication or validator")
+    for who, vote in votes.items():
+        if (vote["blocking"] or who in result["authors"] or who != vote["reviewer"]
+                or vote["family"] != agents[who]["family"]
+                or vote["weight"] != result["weights"].get(who, 1000)):
+            raise RuntimeError("Review integrity failure")
+    if risk == "routine":
+        if len(votes) not in (2, 3) or len(yes) != 2:
+            raise RuntimeError("Routine document requires two approvals")
+        if 3 * sum(v["weight"] for v in yes) < 2 * sum(v["weight"] for v in votes.values()):
+            raise RuntimeError("Insufficient weighted vote")
+    elif risk == "high":
+        if (len(votes) != 3 or len(yes) != 3 or len({v["family"] for v in yes}) < 2
+                or any(agents[a]["node"] == validator for a in result["authors"])):
+            raise RuntimeError("High-risk work needs independent validation and three unanimous reviewers across families")
+    else:
+        raise RuntimeError("The rehearsal grants no reserved authority")
+    return len(yes)
+
+
 def run(args,root,stack):
     binary=stage(args,root)/"kithraild"
     nodes=[]
@@ -139,15 +166,8 @@ def run(args,root,stack):
     for task in (a,b,c):
         result=view["candidates"][task["accepted"]]
         votes=result["reviews"]
-        yes=[vote for vote in votes.values() if vote["approve"]]
-        if not result["published"] or len(votes) not in (2,3) or len(yes)!=2:
-            raise RuntimeError("Unapproved document")
-        if any(vote["blocking"] or who in result["authors"] or vote["weight"]!=result["weights"].get(who,1000)
-               for who,vote in votes.items()):
-            raise RuntimeError("Review integrity failure")
-        if 3*sum(v["weight"] for v in yes)<2*sum(v["weight"] for v in votes.values()):
-            raise RuntimeError("Insufficient weighted vote")
-        approvals+=len(yes)
+        print(task["work"]["key"],result["risk"],len(votes),"reviews",flush=True)
+        approvals+=verify_votes(task, result, view["agents"], nodes[2].device["id"])
         assessments+=len(votes)
         if [f["check"] for f in result["checks"] if f["passed"]]!=["scope"]:
             raise RuntimeError("Missing validation of the document scope")

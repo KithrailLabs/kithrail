@@ -69,6 +69,10 @@ The [hosted display and source test](https://github.com/KithrailLabs/kithrail/ac
 
 [All five hosted jobs](https://github.com/KithrailLabs/kithrail/actions/runs/50937052805) passed at `55ac14d`. The [matrix guide](native-builds.md) lists which features each runner exercises. Both Windows builds cover peer coordination. Windows does not run a task guest in this preview.
 
+During [a later Linux x86-64 enrollment](https://github.com/KithrailLabs/kithrail/actions/runs/50950549536/job/157288574503), project metadata synchronized but the daemon failed to report hardware within 25 seconds. Platform inspection now works before a sensor responds. Team sizing still needs fresh memory data, and stale readings stop dispatch. The monitor reads known temperature sensors each cycle and refreshes the device list every 30 seconds. A separate regression deliberately stalls the worker, discards the late reply and requires a new sample before recovery.
+
+[The five-runner repeat](https://github.com/KithrailLabs/kithrail/actions/runs/50954429322) passed at `93f2b34`. The [Linux x86-64 job](https://github.com/KithrailLabs/kithrail/actions/runs/50954429322/job/157301552226) measured three samples at 0.832, 0.469 and 0.424 ms. The headless test checked actual processor and memory readings. The runner also booted private Firecracker guests, interrupted a running check and recovered its only jail slot after loss of the controller. These results verify that run. The specific probe responsible for the earlier timeout remains unknown.
+
 One [three-peer loopback rehearsal](peer-trial.md#what-a-pass-means) used three temporary profiles, 24 decisions per writer and two forced restarts per peer. All three restored the same 72 decisions from separate backups. The slowest restart took 1.43 seconds. The offline verifier accepted the matching executable. Supplying a different 0.1.14 daemon failed the comparison, even with unchanged participant logs.
 
 In a local comparison on one Apple Silicon Mac, all 31 direct power samples agreed with the system report. The median sampling time was 0.041 ms through IOKit and 13.24 ms through the previous command. For a check on another Mac, keep its power source steady and run `cargo test --locked -p kithrail-inference --lib -- --ignored --exact monitor::tests::compare_mac_power_samples --nocapture`. A separate unit test treats an unknown power reading conservatively.
@@ -502,6 +506,19 @@ cargo test --locked --release -p kithrail-runtime --lib model_driven_repair_of_k
 ```
 
 The default author is `qwen2.5-coder-1.5b-q4`. To compare the other coding model, set `KITHRAIL_REPAIR_AUTHOR=qwen3-4b-q4` for that command. The original author takes the second review seat on a separate peer in this fresh run. The acceptance criteria, inputs, number of attempts and Git checks stay the same. The rehearsal fails if a task stops for human guidance.
+
+Two runs with the 4B author used three local peers and private ARM64 Linux guests on one Apple Silicon host. Qwen3 1.7B and Qwen2.5 Coder 1.5B reviewed the candidate. Both runs first reproduced the broken ordering. Each restored the original Git tree, collected three fresh check results and two independent approvals, then lost the local publisher's merge response. All peers confirmed the same proof objects, revision and single merge. The issue and Git service were fixtures. No live account or upstream repository participated.
+
+| App revision | Completed responses refused for an invalid optional suggestion | Total test time |
+| --- | ---: | ---: |
+| `14021cd` | 4 | 30 min 21 s |
+| `dec3576` | 1 | 12 min 5 s |
+
+The earlier run exposed a retry bug. A pause after a rejected response could start the reviewer over. The later run consumed one guided retry. Host load differed between runs, so these timings do not measure the change in isolation. The [restart test](../crates/runtime/src/tests/volunteers.rs) interrupts that retry deliberately, reopens the database and checks that a second invalid answer places the reviewer on hold. It verifies the hold without depending on a model to produce a particular mistake. The rehearsal also stops when the two available reviewers cannot meet the voting requirement. An earlier build waited two hours for an additional reviewer who could never join.
+
+```sh
+cargo test --locked -p kithrail-runtime --lib tests::volunteers::restart_after_a_rejected_answer_keeps_only_one_guided_retry -- --ignored --exact
+```
 
 For a shorter comparison without a project, choose [Test Rust edits](models.md#check-a-local-benchmark) or set `KITHRAIL_MODEL_ID`, `KITHRAIL_WORKER` and `KITHRAIL_WEIGHTS` for the same approved coding model. Run `cargo test --locked -p kithrail-runtime --lib edit_challenge_local_receipt -- --ignored --nocapture`. A passing receipt test confirms local storage, restart recovery and the absence of shared events or charges. Inspect the printed verdicts for accuracy.
 

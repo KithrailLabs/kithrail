@@ -661,6 +661,8 @@ Two later repetitions found a failure that the original tree comparison could mi
 
 At `df8981f`, the reviewer again rejected a byte-for-byte repair while describing the new behavior as correct. The runtime refused two attempts to submit the same files, kept the original rejection and stopped for guidance after 577.32 seconds. There were zero merges. This protected the review decision. **The unattended repair failed.** A description of a successful fix cannot override a signed rejection.
 
+At `c7f78f5`, the same 4B author and two reviewers used the updated check excerpts. The first review paused twice at the host CPU limit. The second reviewer returned an invalid optional suggestion and had to supply a new assessment. Both reviewers approved. After the publisher lost the merge reply, all three peers recovered the same three fresh checks, approvals and single fixture merge. The original Git tree matched exactly and no earlier veto covered the published file. The test took 1,048.34 seconds. A follow-up was claimed as the test ended. Its outcome was outside this measurement. One successful run cannot establish that the excerpt change fixed the earlier review error.
+
 The [blind comparison](../crates/runtime/src/tests/publication/scheduler_repair.rs) uses the same issue and one narrow passing check with four different edits. Two fixes restore the requested order. The other two tie the dependency with an adjacent priority. The check covers critical work only. The local Qwen3 1.7B reviewer saw each candidate separately with suggestions enabled.
 
 | Instructions | Correct approvals out of 2 | Correct rejections out of 2 | Errors | Output tokens |

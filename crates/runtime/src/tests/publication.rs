@@ -382,6 +382,97 @@ fn self_fixture(repo: &Path, repair: bool) -> Result<ProjectSpec> {
     }
 }
 
+/// This fixture has two fixed review grants. If either device records a
+/// local evidence hold, or the reviewers split, waiting longer cannot
+/// produce a quorum. Do not retry a hold or grant another model access.
+#[derive(Default)]
+struct ReviewProgress {
+    last: Option<(Id, usize, usize)>,
+    reported_at: u64,
+}
+
+impl ReviewProgress {
+    fn observe(&mut self, peers: &[Arc<Runtime>], view: &View, seconds: u64) -> Result<()> {
+        for c in view
+            .candidates
+            .values()
+            .filter(|c| c.gate(view.epoch, &view.spec) == Gate::Review)
+        {
+            let approvals = c.reviews.values().filter(|r| r.approve).count();
+            let current = (c.id.clone(), c.reviews.len(), approvals);
+            let changed = self.last.as_ref() != Some(&current);
+            if !changed && seconds.saturating_sub(self.reported_at) < 30 {
+                continue;
+            }
+            self.reported_at = seconds;
+            self.last = Some(current);
+            let need = c.reviews_needed();
+            let mut held = 0;
+            for (index, peer) in peers.iter().enumerate() {
+                let node = peer.db.identity().id();
+                let local = crate::review_holds::ReviewHolds::read(&peer.db, &view.project)?;
+                held += view
+                    .agents
+                    .iter()
+                    .filter(|(id, a)| {
+                        a.node == node
+                            && !c.reviews.contains_key(*id)
+                            && local.get(&c.id, id).is_some()
+                    })
+                    .count();
+                let guard = peer.state.lock();
+                for job in guard.jobs.values().filter(
+                    |job| matches!(&job.op,Operation::Review{candidate} if candidate==&c.id),
+                ) {
+                    if let Some(progress) = guard.progress.get(&job.key) {
+                        println!(
+                            "{seconds}s peer {index} reviewing, {} turns and {} response bytes",
+                            progress.turns, progress.response_bytes
+                        );
+                    }
+                }
+            }
+            println!(
+                "{seconds}s review progress. {} votes, {approvals} approvals, {need} still needed, {held} held",
+                c.reviews.len()
+            );
+            require_review_capacity(c.reviews.len(), need, held)?;
+        }
+        Ok(())
+    }
+}
+
+fn require_review_capacity(votes: usize, remaining: usize, held: usize) -> Result<()> {
+    ensure!(
+        votes + remaining <= 2,
+        "the decision needs an additional independent reviewer outside the two-person test roster"
+    );
+    ensure!(
+        votes + remaining + held <= 2,
+        "a reviewer exhausted its evidence prompts on this candidate"
+    );
+    Ok(())
+}
+
+#[test]
+fn closed_review_roster_distinguishes_missing_evidence_from_a_split() -> Result<()> {
+    require_review_capacity(0, 2, 0)?;
+    require_review_capacity(1, 1, 0)?;
+    assert!(
+        require_review_capacity(1, 1, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("evidence")
+    );
+    assert!(
+        require_review_capacity(2, 1, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("additional")
+    );
+    Ok(())
+}
+
 async fn automatic_exercise(scenario: Scenario) -> Result<()> {
     let distributed = scenario != Scenario::Single;
     let own_source = matches!(scenario, Scenario::AddTest | Scenario::Repair);
@@ -580,6 +671,7 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
         let mut last=String::new();
         let mut shown=false;
         let mut diagnosed=scheduler_repair::Diagnostics::default();
+        let mut reviews=ReviewProgress::default();
         loop {
             let status=rt.control(Control::Status{project:Some(project.clone()),focus:None}).await?;
             let jobs=status["jobs"].as_array().unwrap().iter().map(|j|j["label"].as_str().unwrap_or("unknown")).collect::<Vec<_>>();
@@ -587,6 +679,7 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
             let line=format!("{} agents {jobs:?} peers {remote:?} {} {} {} {}",status["view"]["agents"].as_object().unwrap().len(),status["states"],status["gates"],status["blocked"],status["waiting"]);
             if line!=last {println!("{}s {line}",start.elapsed().as_secs());last=line;}
             let v=rt.db.view(&project)?;
+            reviews.observe(&peers,&v,start.elapsed().as_secs())?;
             if repair {
                 scheduler_repair::report_failures(rt,&v,&mut diagnosed);
             }

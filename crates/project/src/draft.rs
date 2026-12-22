@@ -180,6 +180,38 @@ impl DraftEdits {
         ensure!(f.size <= MAX_BODY as u64, "file exceeds text editing limit");
         text(tree.reader().read(path).await?)
     }
+    /// Apply a full replacement to the current draft. A correction may undo
+    /// just one rejected file while keeping changes in the other files.
+    pub async fn stage_replacement(&mut self, tree: &Tree, edit: Edit) -> Result<bool> {
+        ensure!(
+            self.spec == digest(&tree.spec) && !edit.remove,
+            "expected a replacement on the pinned tree"
+        );
+        let repo = tree
+            .spec
+            .repos
+            .iter()
+            .find(|r| r.name == edit.repo)
+            .context("unknown repository")?;
+        ensure!(editable(&tree.spec, repo, &edit.path), "file is read-only");
+        let path = key(&edit);
+        if self.staged_text(&path) == Some(edit.content.as_str()) {
+            return Ok(false);
+        }
+        if tree
+            .files
+            .get(&path)
+            .is_some_and(|f| blob_hash(edit.content.as_bytes()) == f.oid)
+        {
+            if !self.contains(&path) {
+                return Ok(false);
+            }
+            self.unstage(&path)?;
+        } else {
+            self.stage(tree, vec![edit]).await?;
+        }
+        Ok(true)
+    }
     /// Merge one atomic batch. Invalid batches leave all prior edits intact.
     pub async fn stage(&mut self, tree: &Tree, edits: Vec<Edit>) -> Result<()> {
         ensure!(

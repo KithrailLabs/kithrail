@@ -449,6 +449,12 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
         receiver.db.join(&rt.db.identity().id(), &ticket)?;
     }
     let catalog = kithrail_inference::catalog()?;
+    // Compare two verified rosters without giving an author a review seat.
+    let (author, independent) = if repair {
+        scheduler_repair::roster()?
+    } else {
+        ("qwen2.5-coder-1.5b-q4", "qwen3-4b-q4")
+    };
     for (i, node) in peers.iter().enumerate() {
         if i > 0 {
             node.sync_one(&rt.peer.as_ref().unwrap().address(&project))
@@ -497,9 +503,9 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
         };
         for (name, role, device) in [
             ("qwen3-0.6b-q8", "classify", 0),
-            ("qwen2.5-coder-1.5b-q4", "implement", 0),
+            (author, "implement", 0),
             ("qwen3-1.7b-q8", "review", 1),
-            ("qwen3-4b-q4", "review", 2),
+            (independent, "review", 2),
         ] {
             if distributed && i != device {
                 continue;
@@ -573,7 +579,7 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
         }).await?; }
         let mut last=String::new();
         let mut shown=false;
-        let mut diagnosed=BTreeSet::new();
+        let mut diagnosed=scheduler_repair::Diagnostics::default();
         loop {
             let status=rt.control(Control::Status{project:Some(project.clone()),focus:None}).await?;
             let jobs=status["jobs"].as_array().unwrap().iter().map(|j|j["label"].as_str().unwrap_or("unknown")).collect::<Vec<_>>();

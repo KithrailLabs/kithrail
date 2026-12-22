@@ -65,6 +65,8 @@ The [first hosted KVM trial](https://github.com/KithrailLabs/kithrail/actions/ru
 
 The [expanded hosted KVM trial](https://github.com/KithrailLabs/kithrail/actions/runs/50929818184/job/157219039459) repeated two 665 ms diagnostic boots and an isolated edit. The guest service reclaimed its only slot after cancellation and again after losing its controller. A fresh guest reused the slot. The seven executable review cases and the five-peer search correction both passed using the small script image. The tests checked for an empty jail directory and an available slot after every group. These checks used synthetic inputs and scripted provider responses on a single hosted x86-64 Linux machine.
 
+The [hosted display and source test](https://github.com/KithrailLabs/kithrail/actions/runs/50937052805/job/157243493050) on Linux x86-64 booted two guests in 1,180 and 1,172 ms. Two fresh guests each read the same five files (524,364 bytes) from a 634-file immutable layer. The isolated software display captured two 1,024 × 640 images. Both had the required pixels, including a scene that drew its second color after startup. The broker rejected a file planted at the capture path and withheld an image when the program exited without reporting scene readiness. The fixture uses an X11 window. The game still needs its own rendered acceptance checks.
+
 In a local comparison on one Apple Silicon Mac, all 31 direct power samples agreed with the system report. The median sampling time was 0.041 ms through IOKit and 13.24 ms through the previous command. For a check on another Mac, keep its power source steady and run `cargo test --locked -p kithrail-inference --lib -- --ignored --exact monitor::tests::compare_mac_power_samples --nocapture`. A separate unit test treats an unknown power reading conservatively.
 
 The [1,000-query exercise](../crates/runtime/src/tests/search.rs) verified the [usage report](models.md#compare-outcomes-with-usage) through a dispute. A failed guest rerun prevented a prompt. A witness confirmed the error, a challenge suspended the credit and an independent resolution restored it. The credited rejection never counted as a model judgment. The corrected proposal met the ordering and timing criteria with two independent approvals. The test deliberately slows the baseline and uses scripted replies.
@@ -495,6 +497,10 @@ For a repair to existing source, the [scheduler exercise](../crates/runtime/src/
 cargo test --locked --release -p kithrail-runtime --lib model_driven_repair_of_kithrail_scheduler -- --ignored --nocapture
 ```
 
+The default author is `qwen2.5-coder-1.5b-q4`. To compare the other coding model, set `KITHRAIL_REPAIR_AUTHOR=qwen3-4b-q4` for that command. The original author takes the second review seat on a separate peer in this fresh run. The acceptance criteria, inputs, number of attempts and Git checks stay the same. The rehearsal fails if a task stops for human guidance.
+
+For a shorter comparison without a project, choose [Test Rust edits](models.md#check-a-local-benchmark) or set `KITHRAIL_MODEL_ID`, `KITHRAIL_WORKER` and `KITHRAIL_WEIGHTS` for the same approved coding model. Run `cargo test --locked -p kithrail-runtime --lib edit_challenge_local_receipt -- --ignored --nocapture`. A passing receipt test confirms local storage, restart recovery and the absence of shared events or charges. Inspect the printed verdicts for accuracy.
+
 The development presets have separate opt-in baseline checks. These allow up to 96 MiB and 256 MiB of lockfile-pinned registry downloads respectively. Run the larger test with the current OpenSSL development image. The guest has only a loopback network and runs the selected Cargo workspace offline.
 
 ```sh
@@ -541,6 +547,8 @@ cargo test --release --locked -p kithrail-isolation --test studio_exports -- --i
 ```
 
 In a separate offline profile, the packaged daemon read 3,711 of the 4,160 selected files on demand. The receiver check took 116.8 seconds, the plan took 14.8 seconds and Studio validation took 246.0 seconds. Including repeated reads and control data, the broker reported 21,826,149,618 bytes out of the 32 GiB local transfer allowance. After an abrupt stop, the restarted daemon returned the same blocked report, including the final status counts. Neither a model nor a shared snapshot was enrolled. The run created no objective.
+
+A repeat with the 0.1.14 ARM guest read 3,711 files and transferred 21,825,622,337 bytes including repeat requests. The receiver passed at 420.9 seconds and the plan passed at 435.9 seconds. At 1,253.0 seconds the source comparison reported the same 968 differences below and blocked acceptance. These times are cumulative from the start of the first check on a shared test machine. Both host checkouts retained the same status and diff before and after the read-only trial.
 
 At the current pins, the plan includes these destinations under `rust/shared/<module>-godot/src/character/`.
 

@@ -1,4 +1,5 @@
 mod feedback;
+pub(crate) use feedback::EditProblem;
 pub(super) mod findings;
 mod rebase;
 mod recovery;
@@ -26,7 +27,7 @@ fn text_budget(b: &kithrail_providers::Binding, max: u32) -> usize {
 struct NamedSource<'a> {
     repo: &'a str,
     path: &'a str,
-    original: Option<&'a str>,
+    creating: bool,
     window: EditWindow,
     pinned_function: Option<String>,
 }
@@ -70,7 +71,7 @@ async fn named_files<'a>(
             vec![NamedSource {
                 repo,
                 path,
-                original: None,
+                creating: true,
                 window,
                 pinned_function: None,
             }]
@@ -117,7 +118,7 @@ async fn named_files<'a>(
         targets.push(NamedSource {
             repo: &f.repo,
             path: &f.path,
-            original: Some(&f.oid),
+            creating: false,
             window,
             pinned_function,
         });
@@ -725,7 +726,13 @@ impl Runtime {
         )?;
         Ok(())
     }
-    pub(crate) fn interrupted(&self, job: &Job, attempt: &str, reason: &str, cancelled: bool) {
+    pub(crate) fn interrupted(
+        &self,
+        job: &Job,
+        attempt: &str,
+        error: &anyhow::Error,
+        cancelled: bool,
+    ) {
         let Ok(v) = self.db.view(&job.project) else {
             return;
         };
@@ -748,7 +755,10 @@ impl Runtime {
         } else {
             // Neither absolute paths from the host nor provider error text
             // belong in the shared organization log.
-            let category = if reason.contains("allowance") || reason.contains("budget") {
+            let reason = error.to_string();
+            let category = if let Some(problem) = error.downcast_ref::<EditProblem>() {
+                problem.message()
+            } else if reason.contains("allowance") || reason.contains("budget") {
                 "Contribution budget unavailable"
             } else if reason.contains("guest") || reason.contains("VM") {
                 "Isolated environment unavailable"
@@ -1082,7 +1092,7 @@ impl Runtime {
                     let body = window.original();
                     self.progress_label(
                         job,
-                        if file.original.is_none() {
+                        if file.creating {
                             "Writing a new file"
                         } else if window.function().is_some() {
                             "Editing one function"
@@ -1102,26 +1112,32 @@ impl Runtime {
                     );
                     let reply = self
                         .generate_in(&mut session, job, &prompt, directed(t.priority))
-                        .await?;
+                        .await
+                        .map_err(|e| {
+                            if e.is::<kithrail_providers::InvalidOutput>() {
+                                e.context(EditProblem::InvalidFormat)
+                            } else {
+                                e
+                            }
+                        })?;
                     add_usage(&mut usage, &reply);
-                    let answer = Replacement::decode(&data, &name, body, &reply.text)?;
+                    let answer = Replacement::decode(&data, &name, body, &reply.text)
+                        .context(EditProblem::InvalidFormat)?;
                     if answer.content == body {
                         continue;
                     }
-                    let content = window.apply(answer.content)?;
-                    if file
-                        .original
-                        .is_some_and(|id| kithrail_project::blob_hash(content.as_bytes()) == id)
-                    {
-                        continue;
-                    }
+                    let content = window
+                        .apply(answer.content)
+                        .context(EditProblem::InvalidScope)?;
                     let edit = kithrail_project::Edit {
                         repo: file.repo.into(),
                         path: file.path.into(),
                         content,
                         remove: false,
                     };
-                    staged.stage(&tree, vec![edit]).await?;
+                    if !staged.stage_replacement(&tree, edit).await? {
+                        continue;
+                    }
                     let note = if answer.summary.trim() == v.spec.vision.trim()
                         || !substantive(&answer.summary)
                     {
@@ -1130,7 +1146,7 @@ impl Runtime {
                         answer.summary
                     };
                     summary.push(note);
-                    if index + 1 < targets.len() {
+                    if index + 1 < targets.len() && !staged.is_empty() {
                         self.permitted(job, &self.db.view(&v.project)?)?;
                         let _lease = self.db.preserve();
                         let id = self.db.put(&v.project, &serde_json::to_vec(&staged)?)?;
@@ -1143,12 +1159,19 @@ impl Runtime {
                         )?;
                     }
                 }
+                if staged.is_empty() {
+                    bail!(EditProblem::NoChange);
+                }
                 let mut description = summary.join("\n");
                 if description.is_empty() {
                     description = format!("Complete checkpointed edits for {}", t.work.title);
                 }
                 truncate(&mut description, 8192);
-                result = Some(staged.candidate(&tree, description)?);
+                let candidate = staged.candidate(&tree, description)?;
+                if self.repeated_failed_edit(v, t, &candidate) {
+                    bail!(EditProblem::Repeated);
+                }
+                result = Some(candidate);
                 break;
             }
             let budget = text_budget(job.provider.as_ref().unwrap().binding(), max);

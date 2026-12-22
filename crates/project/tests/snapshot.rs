@@ -1031,6 +1031,29 @@ async fn pinned_edits_survive_only_unchanged_file_contents_and_modes() -> Result
     let mut draft = DraftEdits::pinned(&tree, "task", 0);
     draft.stage(&tree, edits.clone()).await?;
     let bytes = serde_json::to_vec(&draft)?;
+    let mut correction = draft.clone();
+    let mut first = edits[0].clone();
+    assert!(!correction.stage_replacement(&tree, first.clone()).await?);
+    first.content = "before".into();
+    assert!(correction.stage_replacement(&tree, first.clone()).await?);
+    assert!(!correction.stage_replacement(&tree, first).await?);
+    assert!(
+        correction
+            .stage_replacement(&tree, edits[2].clone())
+            .await
+            .is_err()
+    );
+    let resumed = DraftEdits::restore(&tree, "task", 0, &serde_json::to_vec(&correction)?).await?;
+    assert!(!resumed.contains("demo/src/same"));
+    assert_eq!(resumed.staged_text("demo/src/changed"), Some("proposed"));
+    assert!(resumed.contains("demo/src/removed"));
+    assert_eq!(
+        resumed
+            .candidate(&tree, "Keep the other corrections.".into())?
+            .changes
+            .len(),
+        edits.len() - 1
+    );
     edits.reverse();
     let mut second = DraftEdits::pinned(&tree, "task", 0);
     second.stage(&tree, edits).await?;

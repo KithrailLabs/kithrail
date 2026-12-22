@@ -334,6 +334,128 @@ async fn a_continuation_cannot_smuggle_a_ready_submission_or_an_empty_edit() -> 
 }
 
 #[test]
+fn only_an_identical_failed_edit_with_bound_evidence_can_skip_validation() -> Result<()> {
+    use crate::execute::EditProblem;
+    let dir = tempfile::tempdir()?;
+    let (db, p, task, agent) = fixture(dir.path(), false)?;
+    let tree = example_tree()?;
+    let mut edit = ChangeSet::create(
+        &tree,
+        &task,
+        Proposal {
+            summary: "Original incorrect boarding rule".into(),
+            edits: vec![boarding()],
+        },
+    )?;
+    start_attempt(&db, &p, &task, &agent, "original")?;
+    let artifact = db.put(&p, &serde_json::to_vec(&edit)?)?;
+    db.append(
+        &p,
+        Action::Submit {
+            attempt: "original".into(),
+            changes: edit.repositories(),
+            artifact: artifact.clone(),
+            coauthors: Default::default(),
+            usage: Usage::default(),
+            rebased_from: None,
+        },
+    )?;
+    let v = db.view(&p)?;
+    let check = &v.spec.checks[0];
+    let candidate = v.attempts["original"].result.clone().unwrap();
+    let mut report = Report {
+        version: 2,
+        spec: digest(&v.spec),
+        artifact,
+        check: check.name.clone(),
+        recipe: digest(check),
+        status: 1,
+        stdout: "assertion failed at boarding.py".into(),
+        stderr: String::new(),
+        truncated: false,
+        millis: 1,
+        screenshot: None,
+        reviewer: None,
+    };
+    let put_report = |r: &Report| db.put(&p, &serde_json::to_vec(r)?);
+    db.append(
+        &p,
+        Action::Validate {
+            candidate: candidate.clone(),
+            checks: vec![Finding {
+                check: check.name.clone(),
+                passed: false,
+                proof: put_report(&report)?,
+                failure: None,
+            }],
+        },
+    )?;
+    let rt = Runtime::new(db.clone(), dir.path().into(), None)?;
+    let mut view = db.view(&p)?;
+    let t = &view.tasks[&task];
+    edit.summary = "A different description for the same edit".into();
+    assert!(rt.repeated_failed_edit(&view, t, &edit));
+    let mut other = edit.clone();
+    other.changes[0].data = None;
+    assert!(!rt.repeated_failed_edit(&view, t, &other));
+    other = edit.clone();
+    other.bases.clear();
+    assert!(!rt.repeated_failed_edit(&view, t, &other));
+    let mut reopened = t.clone();
+    reopened.round += 1;
+    assert!(!rt.repeated_failed_edit(&view, &reopened, &edit));
+    for (truncated, status) in [(true, 1), (false, 124), (false, -1)] {
+        report.truncated = truncated;
+        report.status = status;
+        view.candidates.get_mut(&candidate).unwrap().checks[0].proof = put_report(&report)?;
+        assert!(!rt.repeated_failed_edit(&view, t, &edit));
+    }
+    report.truncated = false;
+    report.status = 1;
+    report.reviewer = Some(agent.clone());
+    view.candidates.get_mut(&candidate).unwrap().checks[0].proof = put_report(&report)?;
+    assert!(!rt.repeated_failed_edit(&view, t, &edit));
+    report.reviewer = None;
+    report.artifact = digest("different artifact");
+    view.candidates.get_mut(&candidate).unwrap().checks[0].proof = put_report(&report)?;
+    assert!(!rt.repeated_failed_edit(&view, t, &edit));
+    view.candidates.get_mut(&candidate).unwrap().checks[0].proof = digest("missing");
+    assert!(!rt.repeated_failed_edit(&view, t, &edit));
+    start_attempt(&db, &p, &task, &agent, "retry")?;
+    let problem = EditProblem::Repeated;
+    db.append(
+        &p,
+        Action::Failed {
+            attempt: "retry".into(),
+            reason: problem.message().into(),
+            usage: Usage::default(),
+        },
+    )?;
+    db.rebuild(&p)?;
+    let mut replay = db.view(&p)?;
+    let t = &replay.tasks[&task];
+    assert_eq!(replay.attempts_used(t), 2);
+    let notes = rt.previous_findings(&replay, t);
+    assert!(notes.iter().any(|s| s == problem.message()));
+    assert!(notes.iter().any(|s| s.contains("boarding.py")));
+    replay.attempts.get_mut("retry").unwrap().basis = digest("old revision");
+    assert!(
+        !rt.previous_findings(&replay, t)
+            .iter()
+            .any(|s| s == problem.message())
+    );
+    let attempt = replay.attempts.get_mut("retry").unwrap();
+    attempt.basis = digest(&replay.spec);
+    attempt.failure = Some(format!("{} private path", problem.message()));
+    assert!(
+        !rt.previous_findings(&replay, t)
+            .iter()
+            .any(|s| s.contains("private path"))
+    );
+    Ok(())
+}
+
+#[test]
 fn reopening_a_rejected_change_alone_cannot_spend_a_continuation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (db, p, task, agent) = fixture(dir.path(), false)?;

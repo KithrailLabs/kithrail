@@ -6,6 +6,21 @@ pub(super) const FILE: &str = "crates/scheduler/src/priority.rs";
 pub(super) const REQUEST: &str = "Fix the dependency priority regression in the waiting function of crates/scheduler/src/priority.rs.\nAt equal age, dependency work must rank below directed work and above improvements. Keep the other priorities, aging rules and tests unchanged.";
 const TEST: &str = "critical_work_survives_a_stream_of_plans_and_reviews";
 
+pub(super) fn roster() -> Result<(&'static str, &'static str)> {
+    const SMALL: &str = "qwen2.5-coder-1.5b-q4";
+    const LARGE: &str = "qwen3-4b-q4";
+    let pair = match std::env::var("KITHRAIL_REPAIR_AUTHOR").as_deref() {
+        Ok(SMALL) | Err(std::env::VarError::NotPresent) => (SMALL, LARGE),
+        Ok(LARGE) => (LARGE, SMALL),
+        _ => bail!("select a coding model from the approved test roster"),
+    };
+    println!(
+        "Testing {} as author, with qwen3-1.7b-q8 and {} as reviewers",
+        pair.0, pair.1
+    );
+    Ok(pair)
+}
+
 fn regress(text: &str) -> Result<String> {
     let original = "Priority::Dependency => 3,";
     ensure!(
@@ -125,9 +140,32 @@ pub(super) fn verify_tree(repo: &Path, forge: &Fixture) -> Result<()> {
 
 /// Report the bounded diagnostic the next writer actually sees. Do not
 /// print the prompt, model response, or the contents of the checkout.
-pub(super) fn report_failures(node: &Runtime, v: &View, seen: &mut BTreeSet<Id>) {
+#[derive(Default)]
+pub(super) struct Diagnostics {
+    attempts: BTreeSet<Id>,
+    candidates: BTreeSet<Id>,
+}
+
+pub(super) fn report_failures(node: &Runtime, v: &View, seen: &mut Diagnostics) {
+    use crate::execute::EditProblem;
+    for attempt in v.attempts.values().filter(|a| a.failure.is_some()) {
+        if !seen.attempts.insert(attempt.id.clone()) {
+            continue;
+        }
+        // Real provider messages can contain host paths or untrusted text.
+        let category = attempt
+            .failure
+            .as_deref()
+            .and_then(EditProblem::known)
+            .map(EditProblem::message)
+            .unwrap_or("other worker error");
+        println!(
+            "Scheduler attempt stopped before submitting ({category}). Output tokens: {}",
+            attempt.usage.output
+        );
+    }
     for c in v.candidates.values().filter(|c| c.failed_evaluation()) {
-        if seen.contains(&c.id) {
+        if seen.candidates.contains(&c.id) {
             continue;
         }
         let Some(task) = v.tasks.get(&c.task) else {
@@ -137,7 +175,7 @@ pub(super) fn report_failures(node: &Runtime, v: &View, seen: &mut BTreeSet<Id>)
         if findings.is_empty() {
             continue;
         }
-        seen.insert(c.id.clone());
+        seen.candidates.insert(c.id.clone());
         let levels = node.load_change(v, c).ok().and_then(|changes| {
             let [change] = changes.changes.as_slice() else {
                 return None;
@@ -162,7 +200,7 @@ pub(super) fn report_failures(node: &Runtime, v: &View, seen: &mut BTreeSet<Id>)
         });
         println!(
             "Scheduler rejection {}. Levels (directed, dependency, improvement, evolution) {levels:?}. Last correction evidence: {:?}",
-            seen.len(),
+            seen.candidates.len(),
             findings.first()
         );
     }

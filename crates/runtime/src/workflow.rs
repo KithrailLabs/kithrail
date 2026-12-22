@@ -1152,7 +1152,7 @@ impl Runtime {
                     );
                 }
                 if let Operation::Implement { attempt, .. } = &job.op {
-                    rt.interrupted(&job, attempt, &reason, cancelled);
+                    rt.interrupted(&job, attempt, &e, cancelled);
                 }
                 if !cancelled {
                     rt.activity(&job.project, format!("{} • {reason}", job.label()), true);

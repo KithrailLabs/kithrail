@@ -168,7 +168,7 @@ impl ReviewContext<'_> {
         if let Some(hold) = self.holds.get(&c.id, agent) {
             return Some(LocalReview {
                 agent: agent.into(),
-                reason: "No independent evidence after the allowed prompts. Waiting for another reviewer.".into(),
+                reason: self.holds.explanation(hold),
                 retry_at: None,
                 hold: Some(hold.clone()),
             });

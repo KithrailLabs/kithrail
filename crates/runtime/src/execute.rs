@@ -1819,9 +1819,9 @@ impl Runtime {
                     }
                 }
                 let Some(vote) = observation else {
-                    self.hold_review(job, &c.id)?;
-                    slot.clear(&self.db);
                     let reason = problem.unwrap_or(ReviewProblem::NoObservation);
+                    self.hold_review(job, &c.id, reason)?;
+                    slot.clear(&self.db);
                     bail!(
                         "review did not add independent evidence ({reason}). Waiting for another reviewer"
                     )

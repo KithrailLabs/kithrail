@@ -21,7 +21,9 @@ If two tasks produce changes against the same base, both can pass their own chec
 
 A reviewer has a bounded number of opportunities to cite evidence. If the reviewer exhausts those prompts, the device records a local hold for that model and candidate. No vote is issued. The dispatcher can try another eligible model immediately. The hold survives restart. A genuine failed check still blocks the candidate. Interrupted work can reuse its own complete passing reruns for up to 30 minutes while the inputs, reviewer and environment match.
 
-To authorize another attempt after inspecting the issue, open **Reviews**, select the candidate and use **Retry with …**. The terminal equivalent uses the current `hold` from `review_queue[CANDIDATE].local`.
+Open **Reviews** and select the candidate to see why a local reviewer stopped. The device saves a short reason such as a missing reference or copied test output. The hold contains no rejected answer and stays on this device. Older holds can show a generic explanation.
+
+To authorize another attempt after inspecting the issue, use **Retry with …**. The terminal equivalent uses the current `hold` from `review_queue[CANDIDATE].local`.
 
 ```sh
 kithraild retry-review PROJECT CANDIDATE AGENT --expected HOLD

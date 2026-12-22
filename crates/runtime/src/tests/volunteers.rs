@@ -764,6 +764,11 @@ async fn missing_evidence_yields_to_another_model_even_after_restart() -> Result
     let token = |rt: &Runtime| -> Result<Id> {
         let queue = &rt.dashboard(Some(&p))?["review_queue"][&key];
         assert_eq!(queue["eligible"], 0, "{queue}");
+        let reason = queue["local"][0]["reason"]
+            .as_str()
+            .context("missing local reason")?;
+        assert!(reason.contains("length limit"), "{reason}");
+        assert!(!reason.contains("looks good"));
         Ok(queue["local"][0]["hold"]
             .as_str()
             .context("missing local hold")?

@@ -47,7 +47,8 @@ struct CodeReading {
 
 /// Only these fixed reasons may reach a retry prompt or the local activity
 /// feed. Neither the rejected reply nor another reviewer's vote is a hint.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum ReviewProblem {
     Format,
     FollowUp,

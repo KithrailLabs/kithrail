@@ -51,6 +51,16 @@ pub struct Health {
     pub gpu_pressure: Option<Instant>,
 }
 impl Health {
+    /// The daemon knows its platform even before a driver responds. A
+    /// platform alone cannot authorize work or select a model size.
+    pub fn pending() -> Self {
+        Self {
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            ..Self::default()
+        }
+    }
+
     /// Stop on the first threshold crossing. Resume only after a continuous
     /// quiet interval so short dips cannot repeatedly reload a large model.
     /// Use monotonic samples, never another device's wall clock.
@@ -462,6 +472,7 @@ pub(crate) fn mac_pressure() -> Option<bool> {
 pub struct Monitor {
     system: System,
     components: Option<Components>,
+    last_inventory: Option<Instant>,
     gpus: Option<Gpus>,
 }
 #[cfg(target_os = "linux")]
@@ -479,31 +490,51 @@ pub(crate) fn linux_model_fits(required_mib: u32) -> Result<bool> {
 
 impl Monitor {
     pub fn new() -> Result<Self> {
+        Self::new_observed(|_| {})
+    }
+
+    /// Report only fixed probe names, never device paths or raw readings.
+    pub fn new_observed(mut stage: impl FnMut(&'static str)) -> Result<Self> {
+        stage("system initialization");
         let mut system = System::new()?;
         // Frequency polling can require a slow per-core device read. We
         // only use the utilization and number of processors for dispatch.
+        stage("processor initialization");
         system.refresh_cpu_usage();
+        stage("thermal sensor initialization");
+        let components = Components::new().ok();
+        stage("graphics initialization");
         Ok(Self {
             system,
-            components: Components::new_with_refreshed_list().ok(),
-            gpus: Gpus::new_with_refreshed_list().ok(),
+            components,
+            last_inventory: None,
+            gpus: Gpus::new().ok(),
         })
     }
     pub fn sample(&mut self) -> Health {
+        self.sample_observed(|_| {})
+    }
+    pub fn sample_observed(&mut self, mut stage: impl FnMut(&'static str)) -> Health {
+        stage("memory");
         self.system.refresh_memory();
+        stage("processor");
         self.system.refresh_cpu_usage();
+        stage("power");
+        let on_ac = power();
+        stage("thermal state");
+        let hot = hot();
+        stage("session");
         let mut h = Health {
-            os: std::env::consts::OS.into(),
-            arch: std::env::consts::ARCH.into(),
             cores: self.system.cpus().len().min(u16::MAX as usize) as u16,
             cpu_pct: self.system.global_cpu_usage() as u8,
             total_mib: self.system.total_memory() / 1048576,
             free_mib: self.system.available_memory() / 1048576,
-            on_ac: power(),
-            hot: hot(),
+            on_ac,
+            hot,
             idle_secs: inactivity(),
-            ..Default::default()
+            ..Health::pending()
         };
+        stage("memory pressure");
         #[cfg(target_os = "macos")]
         {
             h.memory_pressure = mac_pressure().unwrap_or(false);
@@ -511,7 +542,22 @@ impl Monitor {
         #[cfg(target_os = "linux")]
         linux::constrain(&mut h);
         if let Some(cs) = &mut self.components {
-            cs.refresh(false);
+            // Re-enumerating every HID service or hwmon directory can
+            // exceed the deadline. Read every known sensor on every tick,
+            // and rediscover attached/removed devices periodically.
+            if self
+                .last_inventory
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+            {
+                stage("temperature discovery");
+                cs.refresh(true);
+                self.last_inventory = Some(Instant::now());
+            } else {
+                stage("temperature");
+                for sensor in cs.iter_mut() {
+                    sensor.refresh();
+                }
+            }
             h.temperature = cs
                 .iter()
                 .filter_map(|c| c.temperature())
@@ -520,6 +566,7 @@ impl Monitor {
                 .max();
         }
         if let Some(gs) = &mut self.gpus {
+            stage("graphics");
             gs.refresh(false);
             for g in &*gs {
                 h.gpu
@@ -594,21 +641,25 @@ mod tests {
         std::thread::spawn(move || {
             let mut monitor = Monitor::new()?;
             eprintln!("Sensor initialization took {:?}", started.elapsed());
-            for _ in 0..3 {
+            for _ in 0..6 {
                 let at = Instant::now();
                 let health = monitor.sample();
                 let elapsed = at.elapsed();
                 eprintln!("Resource sample took {elapsed:?}");
-                if elapsed < Duration::from_millis(700) {
-                    let _ = send.send(health);
+                if elapsed < Duration::from_millis(700) && send.send(health).is_err() {
                     break;
                 }
             }
             Ok::<_, anyhow::Error>(())
         });
-        let health = recv.recv_timeout(Duration::from_secs(20))?;
-        assert_eq!(health.arch, std::env::consts::ARCH);
-        assert!(health.cores > 0 && health.total_mib > 0);
+        for _ in 0..3 {
+            let left = Duration::from_secs(20).saturating_sub(started.elapsed());
+            let health = recv.recv_timeout(left)?;
+            assert_eq!(health.arch, std::env::consts::ARCH);
+            assert!(
+                health.cores > 0 && health.total_mib > 0 && health.free_mib <= health.total_mib
+            );
+        }
         Ok(())
     }
 

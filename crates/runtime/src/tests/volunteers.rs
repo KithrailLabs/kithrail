@@ -473,7 +473,7 @@ async fn return_during_streamed_review_hands_off_without_partial_vote() -> Resul
     let interrupted = review_offer(&first, &p, false)?;
     let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let signal = active.clone();
-    let probe = tokio::spawn(first.clone().monitor_with(move || {
+    let probe = tokio::spawn(first.clone().monitor_with(move |_| {
         move || {
             reading(if signal.load(Ordering::Acquire) {
                 0

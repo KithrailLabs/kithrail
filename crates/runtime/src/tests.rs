@@ -1170,7 +1170,7 @@ async fn resumed_user_preempts_real_generation() -> Result<()> {
     health.idle_secs = Some(700);
     let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let signal = returned.clone();
-    let probe = tokio::spawn(rt.clone().monitor_with(move || {
+    let probe = tokio::spawn(rt.clone().monitor_with(move |_| {
         move || {
             let mut reading = health.clone();
             if signal.load(Ordering::Acquire) {
@@ -1278,6 +1278,64 @@ async fn resumed_user_preempts_real_generation() -> Result<()> {
 fn config_for_draft(rt: &Runtime, p: &str) -> Result<Binding> {
     let config = rt.settings();
     Ok(config.projects[p].scoped(&config.bindings["local"]))
+}
+
+#[tokio::test]
+async fn a_stalled_sensor_keeps_platform_identity_and_discards_the_late_reading() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Store::open(root.path().join("data"), Identity::generate())?;
+    let rt = Runtime::new(db, root.path().into(), None)?;
+    let check_pending = || {
+        let health = rt.state.lock().health.clone();
+        assert_eq!(health.arch, std::env::consts::ARCH);
+        assert_eq!(health.os, std::env::consts::OS);
+        for local in [false, true] {
+            assert_eq!(
+                enabled().blocked(&health, now(), local),
+                Some("Waiting for a fresh system reading")
+            );
+        }
+    };
+    check_pending();
+    rt.pressure(volunteers::reading(900));
+    let (release, replies) = std::sync::mpsc::channel();
+    let (requested, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let probe = tokio::spawn(rt.clone().monitor_with(move |stage| {
+        move || {
+            *stage.lock() = "delayed test sensor";
+            let _ = requested.send(());
+            replies
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| Health::pending())
+        }
+    }));
+    let limit = Duration::from_secs(4);
+    tokio::time::timeout(limit, requests.recv())
+        .await?
+        .context("initial sensor request")?;
+    tokio::time::timeout(limit, async {
+        while rt.state.lock().health.total_mib > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    check_pending();
+    assert!(requests.try_recv().is_err());
+    release.send(volunteers::reading(900))?;
+    tokio::time::timeout(limit, requests.recv())
+        .await?
+        .context("follow-up sensor request")?;
+    check_pending();
+    release.send(volunteers::reading(0))?;
+    tokio::time::timeout(limit, async {
+        while rt.state.lock().health.idle_secs != Some(0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    rt.stop.cancel();
+    tokio::time::timeout(limit, probe).await??;
+    Ok(())
 }
 
 #[tokio::test]

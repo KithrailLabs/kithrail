@@ -73,9 +73,8 @@ impl Node {
         self.invoke(args, None)
     }
     fn wait_for_scope(&self, project: &str) -> Result<Value> {
-        // The daemon can accept a signed invitation before the first hardware
-        // sample or inventory arrives. Poll its local socket directly so a CLI
-        // error is never mistaken for a pending first sync.
+        // Inspection of project scope must work even while a sensor is
+        // unavailable. Wait only for the signed project inventory here.
         let started = Instant::now();
         let profile = self.dir.path().join("profile");
         let request = json!({"op": "status", "project": project});
@@ -84,10 +83,7 @@ impl Node {
             let metadata = status["view"]["spec"]["name"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty());
-            let hardware = status["health"]["arch"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty());
-            if metadata && hardware {
+            if metadata {
                 let scope = self.run(&["scope", project])?;
                 ensure!(
                     scope["architecture"] == std::env::consts::ARCH,
@@ -100,7 +96,7 @@ impl Node {
                     .as_object()
                     .and_then(|links| links.values().find(|link| link["project"] == project));
                 anyhow::bail!(
-                    "onboarding timed out: project metadata ready={metadata}, hardware ready={hardware}, link={:?}",
+                    "project inventory timed out, link={:?}",
                     link.map(|l| (
                         &l["online"],
                         &l["pulling_since"],
@@ -109,6 +105,32 @@ impl Node {
                     ))
                 );
             }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn wait_for_capacity(&self, project: &str) -> Result<()> {
+        let started = Instant::now();
+        let profile = self.dir.path().join("profile");
+        let request = json!({"op": "status", "project": project});
+        loop {
+            let status = kithrail_protocol::rpc(&profile, &request)?;
+            let health = &status["health"];
+            assert_eq!(health["arch"], std::env::consts::ARCH);
+            assert_eq!(health["os"], std::env::consts::OS);
+            let cores = health["cores"].as_u64().context("processor reading")?;
+            let total = health["total_mib"].as_u64().context("memory reading")?;
+            let free = health["free_mib"]
+                .as_u64()
+                .context("available memory reading")?;
+            if total > 0 && cores > 0 {
+                ensure!(free <= total, "inconsistent memory reading");
+                return Ok(());
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(25),
+                "no fresh daemon reading, cores={cores}, total_mib={total}, free_mib={free}"
+            );
             thread::sleep(Duration::from_millis(100));
         }
     }
@@ -209,6 +231,8 @@ fn checked_join_and_explicit_headless_authorization() -> Result<()> {
         peer.run(&["enroll", p, "--spec", hash, "--snapshot"])
             .is_err()
     );
+    // Sizing a team really does require a fresh, usable memory reading.
+    peer.wait_for_capacity(p)?;
     let failure = peer
         .run(&["enroll", p, "--spec", hash, "--team"])
         .unwrap_err();

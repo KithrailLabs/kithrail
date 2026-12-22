@@ -214,7 +214,7 @@ impl Runtime {
                 inflight: Default::default(),
                 settings,
                 adapters,
-                health: Health::default(),
+                health: Health::pending(),
                 feed,
                 links: Map::new(),
                 jobs: Map::new(),
@@ -848,60 +848,81 @@ impl Runtime {
         unload
     }
     async fn monitor(self: Arc<Self>) {
-        self.monitor_with(|| {
+        self.monitor_with(|stage| {
             // Linux's NVML handle is thread-affine. Construct, sample and drop it
             // on the same thread even if the async coordinator moves between cores.
             let mut monitor = None;
             move || {
+                let record = |step| *stage.lock() = step;
                 if monitor.is_none() {
-                    monitor = Monitor::new().ok();
+                    monitor = Monitor::new_observed(record).ok();
                 }
-                monitor
-                    .as_mut()
-                    .map_or_else(Health::default, Monitor::sample)
+                let Some(sensor) = monitor.as_mut() else {
+                    return Health::pending();
+                };
+                let reading = sensor.sample_observed(record);
+                record("delivery");
+                reading
             }
         })
         .await;
     }
     async fn monitor_with<F, S>(self: Arc<Self>, make_sampler: F)
     where
-        F: FnOnce() -> S + Send + 'static,
+        F: FnOnce(Arc<Mutex<&'static str>>) -> S + Send + 'static,
         S: FnMut() -> Health + 'static,
     {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<Health>>(1);
+        let stage = Arc::new(Mutex::new("startup"));
+        let worker_stage = stage.clone();
         let worker = std::thread::Builder::new()
             .name("kithrail-sensors".into())
             .spawn(move || {
-                let mut sample = make_sampler();
+                let mut sample = make_sampler(worker_stage);
                 while let Some(response) = rx.blocking_recv() {
                     let _ = response.send(sample());
                 }
             });
         if let Err(error) = worker {
             tracing::error!(%error,"resource monitor unavailable");
-            for p in self.pressure(Health::default()) {
+            for p in self.pressure(Health::pending()) {
                 p.unload().await;
             }
             return;
         }
         let mut interval = tokio::time::interval(Duration::from_millis(750));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut unavailable = false;
         loop {
             tokio::select! {_ = self.stop.cancelled()=>return,_ =interval.tick()=>{}}
+            *stage.lock() = "request";
             let (request, mut reading) = tokio::sync::oneshot::channel();
+            let started = std::time::Instant::now();
             let _ = tx.send(request).await;
-            let result = tokio::time::timeout(Duration::from_millis(700), &mut reading).await;
+            let limit = Duration::from_millis(700);
+            let result = tokio::time::timeout(limit, &mut reading).await;
             let health = match result {
-                Ok(Ok(h)) => h,
+                // A busy executor can poll the reply after both it and the
+                // timer became ready. Never dispatch on a stale reading.
+                Ok(Ok(h)) if started.elapsed() < limit && h.total_mib > 0 => {
+                    unavailable = false;
+                    h
+                }
                 other => {
+                    if !unavailable {
+                        tracing::warn!(stage = *stage.lock(), "fresh resource reading unavailable");
+                        unavailable = true;
+                    }
                     // Missing samples stop dispatch. Keep at most one outstanding
                     // read, and let daemon shutdown bypass a hung hardware driver.
-                    for p in self.pressure(Health::default()) {
+                    for p in self.pressure(Health::pending()) {
                         p.unload().await;
                     }
                     self.wake.notify_one();
-                    if other.is_ok() {
-                        return;
+                    match other {
+                        Ok(Err(_)) => return,
+                        Ok(Ok(_)) => continue,
+                        Err(_) => {}
                     }
                     tokio::select! {_ = self.stop.cancelled()=>return, value=reading=>if value.is_err(){return}}
                     continue;

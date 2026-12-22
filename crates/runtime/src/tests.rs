@@ -3143,7 +3143,7 @@ async fn broad_planning_probe() -> Result<()> {
     let title = "Produce a rider information pack for the valley railway. The bicycle policy and the accessible boarding instructions are independent sections with one practical example each. A final trip guide must use both sections.";
     let data = json!({"project":spec.name,"vision":spec.vision,"objective":title,
         "repositories":[],"memory":[],"source":{"files":[],"omitted":0,"used":0},"paths":[],"tools":[],"checks":[]});
-    let prompt = prompts::plan(&data, 3072);
+    let prompt = prompts::plan(title, &data, 3072);
     let result = worker.generate(&prompt, &token).await;
     worker.stop().await;
     let result = result?;

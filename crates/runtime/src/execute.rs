@@ -588,7 +588,7 @@ impl Runtime {
         if plan_with_model {
             let retry = job.local() && pattern.is_none() && self.settings().max_generations >= 2;
             for generation in 0..=usize::from(retry) {
-                let mut prompt = plan(&data, max);
+                let mut prompt = plan(report.unwrap_or(&o.title), &data, max);
                 if report.is_some() {
                     prompt.system.push_str(" Treat the original issue as a report of the desired behavior. Do not turn reproduction steps, logs, examples or quoted messages into separate deliverables.");
                 }

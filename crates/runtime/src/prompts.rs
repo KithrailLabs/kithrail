@@ -208,28 +208,35 @@ struct Step {
     risk: Risk,
     difficulty: u8,
 }
-pub fn plan(data: &Value, max_tokens: u32) -> Prompt {
+pub fn plan(title: &str, data: &Value, max_tokens: u32) -> Prompt {
     let task = object(
         json!({"key":text(),"title":text(),"domain":text(),"criteria":many(text()),"depends":many(text()),"risk":options(&["routine","high","reserved"]),"difficulty":{"type":"integer","enum":[1,2,3,4,5]}}),
     );
-    let scope = match parallel::layout(data["objective"].as_str().unwrap_or_default()) {
-        parallel::Layout::Unspecified => {
-            "Use a single task for a small change. Split a broad change into independent, parallel deliverables and integration checks."
-        }
-        parallel::Layout::Independent => {
-            "Create a separate task for each independent deliverable. Keep its facts and acceptance criteria specific to that deliverable. Independent tasks must not depend on each other."
-        }
-        parallel::Layout::Combined => {
-            "List the independent tasks first with empty depends arrays. Give each only its own facts and acceptance criteria. Create a final task for the combined result. Put requirements for the whole result only on that task. Its depends array must list every input task key."
-        }
+    // Use the same scope as parse_plan. An issue body may contain quoted
+    // examples and reproduction steps which are not separate deliverables.
+    let (minimum, scope) = match parallel::layout(title) {
+        parallel::Layout::Unspecified => (
+            1,
+            "Propose the smallest complete task graph delivering this objective. Use a single task for a small change. Split a broad change into independent, parallel deliverables and integration checks.",
+        ),
+        parallel::Layout::Independent => (
+            2,
+            "Plan at least two parallel tasks. Create one task for each independent deliverable. Keep its facts and acceptance criteria specific to that deliverable. Independent tasks must not depend on each other.",
+        ),
+        parallel::Layout::Combined => (
+            3,
+            "Plan at least three tasks. First, give each independent deliverable its own task with empty depends. Give each only its own facts and acceptance criteria. Last, create one task for the combined result. Put requirements for the whole result only on that task. Its depends array must list every input task key.",
+        ),
     };
+    let mut tasks = many(task);
+    tasks["minItems"] = json!(minimum);
     make(
         &format!(
-            "Propose the smallest complete task graph delivering this objective. {scope} Give each step a short alphanumeric key and domain, difficulty 1–5, specific measurable acceptance criteria, and earlier dependency keys. Avoid duplicate work. Explain the design briefly and list rejected alternatives."
+            "{scope} Give each step a short alphanumeric key and domain, difficulty 1–5, specific measurable acceptance criteria, and earlier dependency keys. Avoid duplicate work. Explain the design briefly and list rejected alternatives."
         ),
         data,
         max_tokens.min(3072),
-        object(json!({"tasks":many(task),"reason":text(),"alternatives":many(text())})),
+        object(json!({"tasks":tasks,"reason":text(),"alternatives":many(text())})),
     )
 }
 fn work(step: Step, risk: Risk, seconds: u32, spec: &ProjectSpec) -> Work {
@@ -910,6 +917,25 @@ mod tests {
     }
 
     #[test]
+    fn plan_minimum_tracks_the_request_and_ignores_quoted_issue_steps() {
+        let combined = "Create independent sections. The final document must use both.";
+        let data = json!({"objective":format!("Fix page numbering.\nExample input: {combined}")});
+        for (request, min) in [
+            ("Fix page numbering.", 1),
+            ("Do not run in parallel.", 1),
+            ("Create independent sections.", 2),
+            (combined, 3),
+        ] {
+            let request = plan(request, &data, 1024);
+            assert!(request.prompt.contains(combined));
+            let schema = request.schema.unwrap();
+            assert_eq!(schema["properties"]["tasks"]["minItems"], min);
+            assert_eq!(request.system.contains("combined result"), min == 3);
+            assert_eq!(request.system.contains("single task"), min == 1);
+        }
+    }
+
+    #[test]
     fn plan_domain_labels_do_not_discard_dependencies_or_grant_execution() -> Result<()> {
         let title = "Write a handbook.";
         let mut reply = json!({"tasks":[
@@ -928,7 +954,7 @@ mod tests {
         assert_eq!(tasks[0].domain, "docs");
         assert_eq!(tasks[1].depends, ["A"]);
         let title = "Produce independent sections. The final guide should use both.";
-        let system = |objective: &str| plan(&json!({"objective":objective}), 512).system;
+        let system = |objective: &str| plan(objective, &json!({"objective":objective}), 512).system;
         assert!(system(title).contains("only its own facts"));
         assert!(system(title).contains("every input task key"));
         assert!(!system("Do not create independent sections.").contains("every input task key"));

@@ -53,6 +53,42 @@ pub(super) fn plan(db: &Store, p: &str, key: &str, parallel: bool) -> Result<Id>
 }
 
 const REQUEST: &str = "Shorten the route description and preserve the destination.";
+
+#[test]
+fn current_objective_reaches_review_without_reviving_an_older_request() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, project, id, _) = fixture(dir.path(), false)?;
+    let mut v = db.view(&project)?;
+    let mut task = v.tasks[&id].clone();
+    task.work.title = REQUEST.into();
+    let request = |v: &View, t: &Task, include| {
+        let mut data = json!({});
+        prompts::task_request(&mut data, v, t, 96, include);
+        data
+    };
+    assert_eq!(request(&v, &task, true), json!({}));
+    task.work.title = "Shorten the description".into();
+    assert_eq!(
+        request(&v, &task, true)["objective_context"]["text"],
+        REQUEST
+    );
+    assert_eq!(request(&v, &task, false), json!({}));
+    let current = v.objectives.get_mut(&task.objective).unwrap();
+    current.title = "Keep both stations in the output.".into();
+    current.revision += 1;
+    assert_eq!(request(&v, &task, true), json!({}));
+    task.revision += 1;
+    let fresh = request(&v, &task, true);
+    assert_eq!(
+        fresh["objective_context"]["text"],
+        "Keep both stations in the output."
+    );
+    assert!(!fresh.to_string().contains(REQUEST));
+    v.spec.repos.clear();
+    assert_eq!(request(&v, &task, true), json!({}));
+    Ok(())
+}
+
 fn fixture(dir: &Path, parallel: bool) -> Result<(Store, Id, Id, Id)> {
     let db = Store::open(dir.join("db"), Identity::generate())?;
     let spec = kithrail_project::example()?.0;

@@ -409,19 +409,14 @@ impl Runtime {
         }
         let mut data = json!({"project":v.spec.name,"vision":vision,"repositories":repos,"memory":memory,
             "source":excerpts,"paths":paths,"tools":v.spec.tools,"checks":v.spec.checks.iter().map(|c|&c.name).collect::<Vec<_>>() });
-        if let Some(task) = task
-            && task.revision == 1
-            && let Some(origin) = v.origins.get(&task.objective)
-        {
-            // The plan is itself a model output. Give a reviewer the original
-            // report independently of the author's summary and other votes.
-            data["untrusted_origin"] = json!(origin);
-            if matches!(job.op, Operation::Review { .. } | Operation::Assist { .. }) {
-                let mut text = v.objectives[&task.objective].title.clone();
-                let size = text.len();
-                truncate(&mut text, n / 3);
-                data["original_request"] = json!({"text":text,"excerpt":text.len()<size});
-            }
+        if let Some(task) = task {
+            task_request(
+                &mut data,
+                v,
+                task,
+                n / 3,
+                matches!(job.op, Operation::Review { .. } | Operation::Assist { .. }),
+            );
         }
         if !prerequisites.is_empty() {
             data["accepted_prerequisites"] = json!(prerequisites);
@@ -961,6 +956,7 @@ impl Runtime {
                             "A teammate integrated another change. Only edits against identical files were carried forward. {skipped} conflicting edits were left out. Inspect current sources including changed_inputs and finish the task against the new revisions. All checks and reviews must run again."
                         ))
                     } else if correcting {
+                        data["rejected_draft"] = json!(true);
                         json!(
                             "The rejected source edits are staged. Inspect them and address the previous findings. All checks and reviews will run again."
                         )

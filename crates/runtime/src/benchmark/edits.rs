@@ -91,6 +91,7 @@ impl Case {
             "untrusted_origin":{"kind":"github"}});
         let current = match self.recovery {
             Some((draft, failure)) => {
+                data["rejected_draft"] = json!(true);
                 data["previous_findings"] = json!([failure]);
                 draft
             }

@@ -1,5 +1,6 @@
 //! Test-only transport. It cannot be selected by the daemon, scheduler, or
 //! desktop. The guest uses the release worker with a read-only init overlay.
+mod blender;
 mod cases;
 mod scenery;
 mod worktable;
@@ -24,6 +25,7 @@ async fn boot(suite: &str) -> Result<Session> {
     let disk = dir.path().join("work.raw");
     let (disk_mib, memory_mib, seconds) = match suite {
         "probe" => (512, 1024, 240),
+        "blender" => (512, 1536, 900),
         "index" => (1024, 1536, 1200),
         "native" => (4096, 5632, 16200),
         "game" => (3072, 4096, 10800),
@@ -38,9 +40,12 @@ async fn boot(suite: &str) -> Result<Session> {
     );
     std::fs::File::create_new(&disk)?.set_len(disk_mib * 1048576)?;
     let key: [u8; 32] = rand::random();
+    // The standalone asset test uses one Blender thread and runs each
+    // stage sequentially. It does not need a second emulated CPU.
+    let cpus = if suite == "blender" { "1" } else { "2" };
     let mut proc=Command::new(variable("KITHRAIL_QEMU")?).env_clear().env("HOME",dir.path())
         .current_dir(dir.path()).kill_on_drop(true)
-        .args(["-machine","microvm,acpi=on,auto-kernel-cmdline=on","-accel","tcg","-cpu","max","-smp","2",
+        .args(["-machine","microvm,acpi=on,auto-kernel-cmdline=on","-accel","tcg","-cpu","max","-smp",cpus,
             "-m",&memory_mib.to_string(),"-no-reboot","-display","none","-nodefaults","-nic","none","-monitor","none"])
         .arg("-serial").arg(format!("file:{}",work.join("console.log").display()))
         .arg("-kernel").arg(work.join("vmlinuz-virt"))
@@ -98,14 +103,48 @@ fn save_capture(path: &Path, image: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// A missing Cargo filter also exits successfully. The launcher checks for
+// this private host-side receipt after the test has verified every report.
+fn completed(suite: &str) -> Result<()> {
+    use std::io::Write;
+    let file = variable("KITHRAIL_GAME_PROBE")?.join("verified-suite");
+    std::fs::File::create_new(file)?.write_all(suite.as_bytes())?;
+    Ok(())
+}
+
+fn capture_path(suite: &str) -> Result<Option<PathBuf>> {
+    let capture = std::env::var_os("KITHRAIL_TEST_CAPTURE")
+        .map(|_| variable("KITHRAIL_TEST_CAPTURE"))
+        .transpose()?;
+    if let Some(path) = &capture {
+        ensure!(
+            !matches!(suite, "game" | "index")
+                && !path.try_exists()?
+                && !path.is_symlink()
+                && path.parent()
+                    == path
+                        .parent()
+                        .map(Path::canonicalize)
+                        .transpose()?
+                        .as_deref()
+                && path.extension().is_some_and(|s| s == "png")
+                && path
+                    .parent()
+                    .context("capture directory")?
+                    .canonicalize()?
+                    .starts_with(std::env::temp_dir().canonicalize()?),
+            "choose a new capture in the test temporary directory"
+        );
+    }
+    Ok(capture)
+}
+
 #[tokio::test]
 #[ignore = "run scripts/test_game_worker.py with a verified x86-64 pilot layer"]
 async fn pinned_game() -> Result<()> {
     let suite = std::env::var("KITHRAIL_X86_SUITE")?;
     let parent = variable("KITHRAIL_PILOT")?;
-    let capture = std::env::var_os("KITHRAIL_TEST_CAPTURE")
-        .map(|_| variable("KITHRAIL_TEST_CAPTURE"))
-        .transpose()?;
+    let capture = capture_path(&suite)?;
     let pilot: ProjectSpec = kithrail_project::Preset::GamePilot.reviewed_pilot()?;
     let mut game = pilot.repos[1].clone();
     let diagnostic = matches!(suite.as_str(), "scenery" | "scenery-gameplay");
@@ -252,26 +291,6 @@ cargo test --offline --locked --manifest-path "$1" --quiet"#,
         if suite == "gameplay" || suite == "all" {
             add("play", "bash Tools/test_gameplay.sh --already-built");
         }
-    }
-    if let Some(path) = &capture {
-        ensure!(
-            !matches!(suite.as_str(), "game" | "index")
-                && !path.try_exists()?
-                && !path.is_symlink()
-                && path.parent()
-                    == path
-                        .parent()
-                        .map(Path::canonicalize)
-                        .transpose()?
-                        .as_deref()
-                && path.extension().is_some_and(|s| s == "png")
-                && path
-                    .parent()
-                    .context("capture directory")?
-                    .canonicalize()?
-                    .starts_with(std::env::temp_dir().canonicalize()?),
-            "choose a new capture in the test temporary directory"
-        );
     }
     if capture.is_some() && suite != "gameplay-cases" {
         if suite == "probe" {
@@ -450,7 +469,7 @@ cargo test --offline --locked --manifest-path "$1" --quiet"#,
     let _ = session.proc.kill().await;
     failures.extend(comparisons);
     ensure!(failures.is_empty(), "failed game checks {failures:?}");
-    Ok(())
+    completed(&suite)
 }
 
 const DISPLAY_FIXTURE: &str = r#"

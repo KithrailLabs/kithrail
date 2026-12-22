@@ -136,7 +136,7 @@ fn glb(recipe: &Prop, source: &[u8], vertices: &[u8]) -> Result<Vec<u8>> {
 }
 
 impl Session {
-    async fn compile_prop(&mut self, source: &[u8]) -> Result<Vec<u8>> {
+    pub(super) async fn compile_prop(&mut self, source: &[u8]) -> Result<Vec<u8>> {
         let recipe = Prop::parse(source)?;
         let size = recipe.vertex_count() * STRIDE;
         let charge = (serde_json::to_vec(&recipe)?.len() + size) as u64;

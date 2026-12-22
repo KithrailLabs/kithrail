@@ -435,6 +435,40 @@ python3 -B scripts/test_game_worker.py --cache "$GUEST_CACHE" --image "$X86_PILO
 
 Set `KITHRAIL_PILOT_SPEC` to the [reviewed private preview](operations.md#run-the-full-pilot) before running any test on real game inputs. `KITHRAIL_PILOT` contains the local `game.godot` repository with the exact pinned Git objects. The probe checks guest identity, local TCP between two unprivileged processes, absence of an external route, the source mount, utilities and tool versions. Use `--suite game` for just the game library and settlement policy tests. Use `--suite index` to run the pinned regression executable in isolation. Its file discovery uses the pilot’s shallow metadata grant for the game. The guest builds a private index from the pinned commit and its tree objects. Names and Git hashes are visible for all tracked paths. Only approved regular files have readable content. No host index, credentials, remotes or earlier commits enter the guest. Choose `all` to run shared and game Cargo tests, the native build, host checks and gameplay scripts. For an isolated graphical check, append `--capture "$TMPDIR/probe.png"` with a new file directly inside the private temporary directory. The probe verifies llvmpipe and checks the actual color in each half of a known Godot scene. Suites that include the native build can capture the staged launch scene for manual review, with a different capture path for [individual gameplay checks](#run-the-remaining-gameplay-checks). The pilot launch command disables the engine splash in a new `override.cfg` in the guest’s disposable staging directory. The test probe uses the same observer with a synthetic game hierarchy. A contrasting cover stays on screen past the ordinary three-second capture delay. The check requires the two-color scene underneath it. Verify the actual contents of the image before accepting visual evidence. Do not treat a successful launch as evidence of gameplay. Expect hours under emulation. The fixture sets Rust release optimization to level 0 by default and disables link-time optimization. For suites that build the native game, `--optimize-game` selects level 1 at the cost of a longer build. This leaves the game clock and all test deadlines unchanged. Its results do not qualify native performance or visual acceptance. See [QEMU character devices](https://www.qemu.org/docs/master/system/invocation.html) and the [x86 microVM machine](https://www.qemu.org/docs/master/system/i386/microvm.html).
 
+#### Compare the original shelter and the Blender export
+
+In the 0.1.14 test, all 1,380 triangles and nine colors survived the
+x86-64 round trip. No pixel exceeded the tolerance in the two 1024 × 640
+Godot renders. An independent ARM64 Studio export regenerated 11 outputs
+and rejected a deliberately altered candidate. Both guests displayed
+59,900 roof pixels and 44,681 wall pixels with the fixed camera. An
+earlier check caught the Godot startup logo while shaders were loading.
+The example now waits for the renderer to finish before requesting a capture.
+
+This exercise needs no project checkout beyond Kithrail. On a Linux x86-64
+build machine, the [package option](operations.md) `--blender` includes
+Blender 5.1.2, standard Godot 4.7.2 and software graphics. Use the resulting
+guest image or an equivalent pinned x86-64 image, its matching guest cache
+and the fixture bridge built above. Leave out `--repositories`. The runner
+removes the private project settings before starting the test.
+
+```sh
+python3 -B scripts/test_game_worker.py --cache "$GUEST_CACHE" --image "$X86_PILOT_IMAGE" \
+  --bridge "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/examples/fixture_bridge" \
+  --suite blender
+```
+
+The networkless guest compiles the [original shelter](../examples/station/README.md).
+It imports the mesh into Blender, exports a new GLB and reopens it. Every
+triangle must keep its winding, world coordinates at 0.01 mm precision and
+face color. Godot renders both files in separate directories with the same
+camera. The fixture waits for two frames, checks the visible roof and wall
+panels and rejects a change of more than eight levels in any channel on
+more than 0.1% of the pixels. Add `--capture "$TMPDIR/shelter.png"` to save
+the second frame for inspection. The file must be new, inside the private
+temporary directory. This comparison checks the original fixture. A game
+still needs its own receiving project and visual acceptance tests.
+
 #### Compare the scenery assertion
 
 Use `--suite scenery` with the game worker command above to run the device test on the pinned source and then on a private [diagnostic proposal](../crates/isolation/src/emulated/scenery.rs). The proposal compares all eleven option names, slider positions, menu selections and labels. Only that test file is writable through the change broker. The comparison requires exactly the observed failure first, a clean exit and the controller success message second, and complete logs. Any additional failure keeps the comparison red. After a spawn collision timeout the fixture measures floor contact in a third player profile. This diagnostic preserves the original 30-second assertion. A late contact cannot satisfy it. The emulator starts the original and proposed tests with separate guest player profiles.

@@ -42,4 +42,11 @@ func _initialize() -> void:
     world.add_child(camera)
     camera.look_at_from_position(Vector3(6,5.8,10),Vector3(0,1.42,0),Vector3.UP)
     camera.current = true
+    _signal_rendered.call_deferred()
+
+func _signal_rendered() -> void:
+    # On a cold software renderer the splash screen may still be visible
+    # during scene setup. Allow a complete frame to be presented first.
+    await RenderingServer.frame_post_draw
+    await RenderingServer.frame_post_draw
     print("Bayline Shelter loaded from the receiving project")

@@ -1,6 +1,8 @@
 //! Exercises the real, pinned Studio exporter. Only its selected files
 //! and the minimal dependencies of Studio's shared-code selection enter
 //! the guest. The receiver is a tiny disposable test repository.
+#[path = "support/shelter.rs"]
+mod shelter;
 mod support;
 use anyhow::{Context, Result, ensure};
 use kithrail_core::{ProjectSpec, Repository};
@@ -197,7 +199,8 @@ async fn studio_roundtrip() -> Result<()> {
             name: name.into(),
             repo: "game.godot".into(),
             visual,
-            capture_after_stdout: None,
+            capture_after_stdout: visual
+                .then(|| "Bayline Shelter loaded from the receiving project".into()),
             expected_stdout: None,
             argv: cmd.into_iter().map(str::to_owned).collect(),
         });
@@ -302,25 +305,7 @@ async fn studio_roundtrip() -> Result<()> {
                 use std::io::Write;
                 fs::File::create_new(dest)?.write_all(&png)?;
             }
-            let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info()?;
-            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
-            reader.next_frame(&mut pixels)?;
-            let roof = pixels
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .filter(|p| p[0] > 120 && p[0].saturating_sub(p[2]) > 70 && p[0] > p[1])
-                .count();
-            let walls = pixels
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .filter(|p| p[1].saturating_sub(p[0]) > 40 && p[2] > p[0])
-                .count();
-            assert!(
-                roof > 10000 && walls > 6000,
-                "expected a red roof and teal walls, found {roof} and {walls} px"
-            );
+            shelter::pixels(&png)?;
         }
     }
     reviewer.finish().await?;
@@ -633,4 +618,31 @@ async fn pinned_export_baseline() -> Result<()> {
         "manifest verification failed"
     );
     Ok(())
+}
+
+#[test]
+fn the_ground_cannot_take_the_place_of_missing_wall_panels() {
+    let mut frame = [180u8, 233, 210].repeat(1024 * 640);
+    for row in frame
+        .as_chunks_mut::<{ 1024 * 3 }>()
+        .0
+        .iter_mut()
+        .skip(100)
+        .take(50)
+    {
+        row[300 * 3..600 * 3].copy_from_slice(&[255, 157, 90].repeat(300));
+    }
+    assert!(shelter::check_parts(&frame).is_err());
+    for row in frame
+        .as_chunks_mut::<{ 1024 * 3 }>()
+        .0
+        .iter_mut()
+        .skip(230)
+        .take(50)
+    {
+        row[400 * 3..600 * 3].copy_from_slice(&[30, 95, 95].repeat(200));
+    }
+    shelter::check_parts(&frame).unwrap();
+    frame.reverse();
+    assert!(shelter::check_parts(&frame).is_err());
 }

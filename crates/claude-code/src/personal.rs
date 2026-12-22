@@ -441,6 +441,7 @@ printf '%s\n' '{init}' '{event}' '{}'
     #[tokio::test]
     async fn private_cli_sends_only_after_authorization_and_refuses_tools_or_overages() -> Result<()>
     {
+        let _fixture = crate::tests::CLI_FIXTURE.lock().await;
         let root = tempfile::tempdir()?;
         let home = root.path();
         fs::set_permissions(home, fs::Permissions::from_mode(0o700))?;

@@ -2,6 +2,11 @@ use super::*;
 use serde_json::json;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
+// A concurrent fork can inherit the open writer for another test's
+// executable until exec, making Linux reject its launch with ETXTBSY.
+// Serialize only the fixtures that write and spawn client scripts.
+pub(super) static CLI_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn report() -> serde_json::Value {
     json!({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty",
         "configDirectory":"/test","subscriptionType":"pro","loginExpiresAt":null,
@@ -164,6 +169,7 @@ esac
 
 #[tokio::test]
 async fn browser_login_rechecked_idempotent_and_scoped() -> Result<()> {
+    let _fixture = CLI_FIXTURE.lock().await;
     let root = root()?;
     let home = root.path();
     let cli = fake_cli(home)?;
@@ -201,6 +207,7 @@ async fn browser_login_rechecked_idempotent_and_scoped() -> Result<()> {
 
 #[tokio::test]
 async fn pending_login_can_be_cancelled_and_retried() -> Result<()> {
+    let _fixture = CLI_FIXTURE.lock().await;
     let root = root()?;
     let home = root.path();
     let cli = fake_cli(home)?;

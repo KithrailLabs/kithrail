@@ -592,6 +592,8 @@ async fn return_during_streamed_review_hands_off_without_partial_vote() -> Resul
 struct ReviewProbe {
     binding: Binding,
     calls: AtomicU64,
+    guided: AtomicU64,
+    pause_on_retry: std::sync::atomic::AtomicBool,
     grounded: bool,
 }
 
@@ -600,12 +602,24 @@ impl Provider for ReviewProbe {
     fn binding(&self) -> &Binding {
         &self.binding
     }
-    async fn generate(&self, p: &Prompt, _: &CancellationToken, _: Stream) -> Result<Completion> {
+    async fn generate(
+        &self,
+        p: &Prompt,
+        cancel: &CancellationToken,
+        _: Stream,
+    ) -> Result<Completion> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         ensure!(
             p.prompt.contains("boarding.py"),
             "expected a blind code review"
         );
+        if p.system.contains(prompts::ReviewProblem::Length.guidance()) {
+            self.guided.fetch_add(1, Ordering::SeqCst);
+            if self.pause_on_retry.load(Ordering::SeqCst) {
+                cancel.cancel();
+                bail!("interrupted before the retry returned");
+            }
+        }
         let text = if self.grounded {
             json!({"verdict":"approve","source_line":1,"evidence":
                 "The return expression now checks for an open door and available capacity before letting a waiting passenger board a stopped train at that station."})
@@ -626,6 +640,8 @@ fn probe(rt: &Runtime, name: &str, grounded: bool) -> Arc<ReviewProbe> {
     let provider = Arc::new(ReviewProbe {
         binding: rt.settings().bindings[name].clone(),
         calls: AtomicU64::new(0),
+        guided: AtomicU64::new(0),
+        pause_on_retry: std::sync::atomic::AtomicBool::new(false),
         grounded,
     });
     rt.state
@@ -740,6 +756,63 @@ async fn two_load_interruptions_rotate_only_the_eligible_local_review() -> Resul
     assert!(first.db.allowances()?.is_empty());
     assert_eq!(first.offer_status()?["summary"]["reviews"], 1);
     first.end_offer("Finished")?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "private Linux reruns, a local binding and a scripted interrupted review"]
+async fn restart_after_a_rejected_answer_keeps_only_one_guided_retry() -> Result<()> {
+    let Scenario {
+        first,
+        next,
+        project: p,
+        key,
+        _root,
+        ..
+    } = scenario().await?;
+    offer(&next, &p)?;
+    finish_job(&next).await?;
+    next.end_offer("Validated")?;
+    sync(&next, &first, &p)?;
+    let agent = review_offer(&first, &p, false)?;
+    let initial = probe(&first, "local", false);
+    initial.pause_on_retry.store(true, Ordering::SeqCst);
+    finish_job(&first).await?;
+    assert_eq!(initial.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(initial.guided.load(Ordering::SeqCst), 1);
+    assert!(first.db.view(&p)?.candidates[&key].reviews.is_empty());
+    assert!(
+        ReviewHolds::read(&first.db, &p)?
+            .get(&key, &agent)
+            .is_none()
+    );
+    first.end_offer("Restarting")?;
+    let who = first.db.identity().clone();
+    let home = first.home.clone();
+    drop(first);
+    let rt = Runtime::new(Store::open(home.join("data"), who)?, home, None)?;
+    rt.pressure(reading(900));
+    let req = ComputeRequest {
+        review: true,
+        ..request(&p)
+    };
+    let preview = rt.preview_compute(req.clone())?;
+    rt.offer_compute(req, preview["approval"].as_str().unwrap())?;
+    let resumed = probe(&rt, "local", false);
+    finish_job(&rt).await?;
+    assert_eq!(
+        resumed.calls.load(Ordering::SeqCst),
+        1,
+        "{:?}",
+        rt.state.lock().feed
+    );
+    assert_eq!(resumed.guided.load(Ordering::SeqCst), 1);
+    let holds = ReviewHolds::read(&rt.db, &p)?;
+    let token = holds.get(&key, &agent).context("expected a local hold")?;
+    assert!(holds.explanation(token).contains("length limit"));
+    assert!(rt.db.view(&p)?.candidates[&key].reviews.is_empty());
+    assert!(ReviewHolds::read(&next.db, &p)?.get(&key, &agent).is_none());
+    rt.end_offer("Finished")?;
     Ok(())
 }
 

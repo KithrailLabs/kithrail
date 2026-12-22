@@ -23,6 +23,8 @@ A reviewer has a bounded number of opportunities to cite evidence. If the review
 
 Open **Reviews** and select the candidate to see why a local reviewer stopped. The device saves a short reason such as a missing reference or copied test output. The hold contains no rejected answer and stays on this device. Older holds can show a generic explanation.
 
+If a device pauses after rejecting a complete answer, the same reviewer resumes with the remaining prompt allowance and a short explanation of what needs fixing. Each section is assessed again. The device keeps no partial vote. An interrupted generation does not count as a completed answer. Account charges and unresolved reservations are tracked separately.
+
 To authorize another attempt after inspecting the issue, use **Retry with …**. The terminal equivalent uses the current `hold` from `review_queue[CANDIDATE].local`.
 
 ```sh

@@ -4,10 +4,31 @@
 use super::*;
 use prompts::ReviewProblem;
 
+/// Only completed, rejected answers spend an extra prompt. An interrupted
+/// generation does not. Always re-evaluate every section from scratch.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct SecondAttempts {
+    layout: Id,
+    problems: std::collections::BTreeMap<usize, ReviewProblem>,
+}
+
+impl SecondAttempts {
+    pub(super) fn remaining(&self, limit: usize) -> usize {
+        limit.saturating_sub(self.problems.len())
+    }
+    pub(super) fn previous(&self, index: usize) -> Option<ReviewProblem> {
+        self.problems.get(&index).copied()
+    }
+    pub(super) fn remember(&mut self, index: usize, reason: ReviewProblem) {
+        self.problems.insert(index, reason);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ReviewHolds {
     tokens: Map<Map<Id>>,
     reasons: Map<ReviewProblem>,
+    pending: Map<Map<SecondAttempts>>,
 }
 
 impl ReviewHolds {
@@ -17,12 +38,16 @@ impl ReviewHolds {
     fn reasons_key(project: &str) -> String {
         format!("review-hold-reasons/v1/{project}")
     }
+    fn pending_key(project: &str) -> String {
+        format!("review-second-attempts/v1/{project}")
+    }
     pub(super) fn read(db: &Store, project: &str) -> Result<Self> {
         // Keep the original token map readable by older daemons. Match an
         // optional reason only to this exact attempt, never just the agent.
         let tokens: Map<Map<Id>> = db.local(&Self::key(project))?.unwrap_or_default();
         let mut result = Self {
             tokens,
+            pending: db.local(&Self::pending_key(project))?.unwrap_or_default(),
             ..Self::default()
         };
         if !result.tokens.is_empty() {
@@ -38,6 +63,23 @@ impl ReviewHolds {
     pub(super) fn get(&self, candidate: &str, agent: &str) -> Option<&Id> {
         self.tokens.get(candidate)?.get(agent)
     }
+    pub(super) fn second_attempts(
+        &self,
+        candidate: &str,
+        agent: &str,
+        sections: &[String],
+    ) -> SecondAttempts {
+        let layout = digest(&sections);
+        self.pending
+            .get(candidate)
+            .and_then(|agents| agents.get(agent))
+            .filter(|prior| prior.layout == layout)
+            .cloned()
+            .unwrap_or_else(|| SecondAttempts {
+                layout,
+                problems: Default::default(),
+            })
+    }
     pub(super) fn explanation(&self, token: &str) -> String {
         let why = self.reasons.get(token).map_or_else(
             || "No independent evidence after the allowed prompts".into(),
@@ -45,21 +87,30 @@ impl ReviewHolds {
         );
         format!("{why}. Waiting for another reviewer.")
     }
-    // Only a device operator can request another attempt. A stale confirmation
-    // must never clear a hold from a later attempt.
     fn save(mut self, db: &Store, v: &View) -> Result<()> {
-        self.tokens.retain(|candidate, agents| {
+        let active = |candidate: &str| {
+            v.candidates.get(candidate).is_some_and(|c| {
+                c.gate(v.epoch, &v.spec) == Gate::Review
+                    && v.tasks
+                        .get(&c.task)
+                        .is_some_and(|t| t.round == c.round && !t.cancelled)
+            })
+        };
+        self.tokens
+            .retain(|candidate, agents| !agents.is_empty() && active(candidate));
+        self.pending.retain(|candidate, agents| {
+            if !active(candidate) {
+                return false;
+            }
+            let c = &v.candidates[candidate];
+            agents.retain(|agent, _| !c.reviews.contains_key(agent));
             !agents.is_empty()
-                && v.candidates.get(candidate).is_some_and(|c| {
-                    c.gate(v.epoch, &v.spec) == Gate::Review
-                        && v.tasks
-                            .get(&c.task)
-                            .is_some_and(|t| t.round == c.round && !t.cancelled)
-                })
         });
         let key = Self::key(&v.project);
         let reasons = Self::reasons_key(&v.project);
-        if self.tokens.is_empty() {
+        let pending = Self::pending_key(&v.project);
+        if self.tokens.is_empty() && self.pending.is_empty() {
+            db.remove_local(&pending)?;
             db.remove_local(&reasons)?;
             db.remove_local(&key)
         } else {
@@ -72,17 +123,19 @@ impl ReviewHolds {
             db.set_local_batch(&[
                 (&key, serde_json::to_value(self.tokens)?),
                 (&reasons, serde_json::to_value(self.reasons)?),
+                (&pending, serde_json::to_value(self.pending)?),
             ])
         }
     }
 }
 
 impl Runtime {
-    pub(super) fn hold_review(
+    pub(super) fn record_review_problem(
         &self,
         job: &Job,
         candidate: &str,
         reason: ReviewProblem,
+        retry: Option<&SecondAttempts>,
     ) -> Result<()> {
         let agent = job.worker()?;
         self.permitted(job, &self.db.view(&job.project)?)?;
@@ -103,6 +156,17 @@ impl Runtime {
             "review was interrupted"
         );
         let mut holds = ReviewHolds::read(&self.db, &job.project)?;
+        if let Some(retry) = retry {
+            holds
+                .pending
+                .entry(candidate.into())
+                .or_default()
+                .insert(agent.into(), retry.clone());
+            return holds.save(&self.db, &v);
+        }
+        if let Some(agents) = holds.pending.get_mut(candidate) {
+            agents.remove(agent);
+        }
         let token = id();
         holds.reasons.insert(token.clone(), reason);
         holds
@@ -113,6 +177,8 @@ impl Runtime {
         holds.save(&self.db, &v)
     }
 
+    // Only the device operator can release a hold. A stale confirmation
+    // must never clear a hold from a later attempt.
     pub(super) fn retry_review(
         &self,
         project: &str,
@@ -150,6 +216,46 @@ impl Runtime {
         self.bump("");
         Ok(())
     }
+}
+
+#[test]
+fn retry_limits_follow_only_the_exact_candidate_reviewer_and_sections() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Store::open(
+        root.path().join("db"),
+        kithrail_identity::Identity::generate(),
+    )?;
+    let mut holds = ReviewHolds::default();
+    let parts = [
+        "first private edit".to_owned(),
+        "second private edit".to_owned(),
+    ];
+    let mut saved = holds.second_attempts("candidate", "agent", &parts);
+    assert_eq!(saved.remaining(3), 3);
+    saved.remember(1, ReviewProblem::FollowUp);
+    holds
+        .pending
+        .entry("candidate".into())
+        .or_default()
+        .insert("agent".into(), saved);
+    let payload = serde_json::to_value(&holds.pending)?;
+    assert!(!payload.to_string().contains("private edit"));
+    db.set_local_batch(&[(&ReviewHolds::pending_key("p"), payload)])?;
+    let holds = ReviewHolds::read(&db, "p")?;
+    let retry = holds.second_attempts("candidate", "agent", &parts);
+    assert_eq!(retry.remaining(3), 2);
+    assert_eq!(retry.previous(0), None);
+    assert_eq!(retry.previous(1), Some(ReviewProblem::FollowUp));
+    for fresh in [
+        holds.second_attempts("other", "agent", &parts),
+        holds.second_attempts("candidate", "other", &parts),
+        holds.second_attempts("candidate", "agent", &parts[..1]),
+        ReviewHolds::read(&db, "other")?.second_attempts("candidate", "agent", &parts),
+    ] {
+        assert_eq!(fresh.remaining(3), 3);
+        assert_eq!(fresh.previous(1), None);
+    }
+    Ok(())
 }
 
 #[test]

@@ -1661,10 +1661,9 @@ impl Runtime {
         Ok(())
     }
     async fn review(self: &Arc<Self>, job: &Job, v: &View, c: &Candidate) -> Result<()> {
+        let holds = ReviewHolds::read(&self.db, &job.project)?;
         ensure!(
-            ReviewHolds::read(&self.db, &job.project)?
-                .get(&c.id, job.worker()?)
-                .is_none(),
+            holds.get(&c.id, job.worker()?).is_none(),
             "this reviewer already exhausted the evidence prompts"
         );
         self.verify(v, c)?;
@@ -1751,7 +1750,8 @@ impl Runtime {
             let parts = cs.review_parts(&tree, budget / 2, turns).await?;
             let count = parts.len();
             let mut notes = vec![];
-            let mut remaining = turns;
+            let mut retry = holds.second_attempts(&c.id, job.worker()?, &parts);
+            let mut remaining = retry.remaining(turns);
             let mut approve = true;
             let mut blocking = false;
             let mut suggestion = None;
@@ -1766,12 +1766,16 @@ impl Runtime {
                     data["part"] = json!({"number":i+1,"of":count,"own_prior_observations":notes});
                 }
                 let mut observation = None;
-                let mut problem: Option<ReviewProblem> = None;
+                let mut problem = retry.previous(i);
                 data.as_object_mut().unwrap().remove("review_guidance");
-                let available = remaining.saturating_sub(count - i - 1).min(2);
-                for _ in 0..available {
+                let limit = if problem.is_some() { 1 } else { 2 };
+                let available = remaining.saturating_sub(count - i - 1).min(limit);
+                for attempt in 0..available {
                     remaining -= 1;
                     let reading = if v.spec.repos.is_empty() {
+                        if let Some(previous) = problem {
+                            data["review_guidance"] = json!(previous.guidance());
+                        }
                         review_document(&data, max)?
                     } else {
                         review_code(&data, max)?.with_suggestions(grant.filter(|_| {
@@ -1812,15 +1816,16 @@ impl Runtime {
                                 i + 1
                             );
                             problem = Some(reason);
-                            if v.spec.repos.is_empty() {
-                                data["review_guidance"] = json!(reason.guidance());
+                            if attempt + 1 < available {
+                                retry.remember(i, reason);
+                                self.record_review_problem(job, &c.id, reason, Some(&retry))?;
                             }
                         }
                     }
                 }
                 let Some(vote) = observation else {
                     let reason = problem.unwrap_or(ReviewProblem::NoObservation);
-                    self.hold_review(job, &c.id, reason)?;
+                    self.record_review_problem(job, &c.id, reason, None)?;
                     slot.clear(&self.db);
                     bail!(
                         "review did not add independent evidence ({reason}). Waiting for another reviewer"

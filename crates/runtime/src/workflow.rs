@@ -423,6 +423,9 @@ impl Inputs {
     pub(crate) fn task(&self, v: &View, t: &Task) -> bool {
         // Signed references may arrive before encrypted drafts, diagnostics
         // and source edits. Never spend a generation to rediscover them.
+        if !v.spec.repos.is_empty() && execute::blockers(v, t).any(|old| !self.candidate(v, old)) {
+            return false;
+        }
         if let Some(previous) = v.recovery(t) {
             if let Some(c) = v.correction(previous) {
                 if !self.candidate(v, c) {
@@ -1201,6 +1204,16 @@ impl Runtime {
                 }
                 if let Operation::Implement { attempt, .. } = &job.op {
                     rt.interrupted(&job, attempt, &e, cancelled);
+                } else if !cancelled
+                    && e.downcast_ref() == Some(&execute::EditProblem::UnresolvedReview)
+                    && let Operation::Validate { candidate }
+                    | Operation::Review { candidate }
+                    | Operation::Publish { candidate } = &job.op
+                    && let Ok(view) = rt.db.view(&job.project)
+                    && rt.permitted(&job, &view).is_ok()
+                    && let Some(c) = view.candidates.get(candidate)
+                {
+                    let _ = rt.explain_review_conflict(&view, c);
                 }
                 if !cancelled {
                     rt.activity(&job.project, format!("{} • {reason}", job.label()), true);

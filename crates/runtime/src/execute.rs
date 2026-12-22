@@ -1,5 +1,5 @@
 mod feedback;
-pub(crate) use feedback::EditProblem;
+pub(crate) use feedback::{EditProblem, blockers};
 pub(super) mod findings;
 mod rebase;
 mod recovery;
@@ -1535,7 +1535,9 @@ impl Runtime {
         }
         session.finish().await?;
         usage.millis = start.elapsed().as_millis() as u64;
-        self.permitted(job, &self.db.view(&v.project)?)?;
+        let latest = self.db.view(&v.project)?;
+        self.permitted(job, &latest)?;
+        self.check_reviewed_edit(&latest, t, &cs)?;
         self.event(
             &v.project,
             Action::Submit {
@@ -1561,8 +1563,9 @@ impl Runtime {
         Ok(cs)
     }
     async fn validate(&self, job: &Job, v: &View, c: &Candidate) -> Result<()> {
-        let tree = self.tree(v).await?;
         let cs = self.load_change(v, c)?;
+        self.check_reviewed_edit(v, &v.tasks[&c.task], &cs)?;
+        let tree = self.tree(v).await?;
         let mut session = self.guest(job, v, Some(&tree)).await?;
         session.apply(&tree, &c.task, &cs).await?;
         let reports = self.run_checks(job, v, &mut session, &c.artifact).await?;
@@ -1629,6 +1632,7 @@ impl Runtime {
             !c.checks.is_empty() && c.validator.is_some(),
             "missing attestation"
         );
+        self.check_reviewed_candidate(v, c)?;
         goals::verify_coverage(v, c)?;
         ensure!(
             workflow::Inputs::local(&self.db, v)?.candidate(v, c),
@@ -1965,7 +1969,19 @@ impl Runtime {
                 .collect(),
             links: vec![c.task.clone(), c.id.clone()],
         };
-        self.db.append_decision(&v.project, action, note)?;
+        // Publication and external checkout inspection both take time.
+        // Never commit a decision if sync delivered a new blocker after
+        // the file comparison. The next evaluation uses the new evidence.
+        self.check_reviewed_candidate(v, c)?;
+        let compared = feedback::blocking_ids(v, c)?;
+        self.db
+            .append_decision_if(&v.project, action, note, |latest| {
+                ensure!(
+                    feedback::blocking_ids(latest, c)? == compared,
+                    "blocking reviews changed during integration. Recheck the proposal"
+                );
+                Ok(())
+            })?;
         self.bump(&v.project);
         Ok(())
     }

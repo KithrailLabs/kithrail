@@ -576,7 +576,19 @@ impl Store {
         &self,
         project: &str,
         action: Action,
+        note: Note,
+    ) -> Result<(Record, Record)> {
+        self.append_decision_if(project, action, note, |_| Ok(()))
+    }
+
+    /// Check dependencies of a local decision against the exact projection
+    /// that receives it. Do not call back into the store from the guard.
+    pub fn append_decision_if(
+        &self,
+        project: &str,
+        action: Action,
         mut note: Note,
+        guard: impl FnOnce(&View) -> Result<()>,
     ) -> Result<(Record, Record)> {
         ensure!(
             matches!(
@@ -590,7 +602,7 @@ impl Store {
         );
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        let first = self.append_tx(&tx, project, action)?;
+        let first = self.append_tx_if(&tx, project, action, guard)?;
         note.links.push(first.hash());
         let explanation = self.append_tx(&tx, project, Action::Knowledge { note })?;
         tx.commit()?;
@@ -621,11 +633,21 @@ impl Store {
     }
 
     fn append_tx(&self, tx: &Connection, project: &str, action: Action) -> Result<Record> {
+        self.append_tx_if(tx, project, action, |_| Ok(()))
+    }
+    fn append_tx_if(
+        &self,
+        tx: &Connection,
+        project: &str,
+        action: Action,
+        guard: impl FnOnce(&View) -> Result<()>,
+    ) -> Result<Record> {
         let ch = read_charter(tx, project)?;
         let p = ch.current();
         let author = self.who.id();
         p.grant(&author, now())?;
         let mut v = read_view(tx, project)?;
+        guard(&v)?;
         ensure!(
             v.spec.version != 0 || (matches!(action, Action::Project { .. }) && author == p.owner),
             "waiting for initial project sync"

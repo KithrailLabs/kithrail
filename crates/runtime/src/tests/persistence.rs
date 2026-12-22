@@ -569,8 +569,27 @@ fn correction_keeps_the_blocker_after_replay_without_rewriting_the_vote() -> Res
     let notes = rt.previous_findings(&view, &t);
     assert_eq!(notes.len(), 1);
     assert!(notes[0].ends_with(blocker) && notes[0].chars().count() <= 512);
+    let mut edit = rt.load_change(&view, c)?;
+    edit.summary = "A second description of the original boarding edit.".into();
+    let problem = rt.check_reviewed_edit(&view, &t, &edit).unwrap_err();
+    assert_eq!(
+        problem.downcast_ref::<execute::EditProblem>(),
+        Some(&execute::EditProblem::UnresolvedReview)
+    );
+    let mut fix = edit.clone();
+    fix.changes[0].data = Some(kithrail_protocol::b64(
+        b"def board(seats, open): return open and seats > 0\n",
+    ));
+    rt.check_reviewed_edit(&view, &t, &fix)?;
+    // An object which has not synchronized yet is not evidence of a correction.
+    let mut pending = view.clone();
+    pending.candidates.get_mut(&candidate).unwrap().artifact = digest("missing");
+    assert!(!workflow::Inputs::local(&rt.db, &pending)?.task(&pending, &t));
+    let waiting = rt.check_reviewed_edit(&pending, &t, &fix).unwrap_err();
+    assert!(waiting.downcast_ref::<execute::EditProblem>().is_none());
     t.round += 1;
     assert!(rt.previous_findings(&view, &t).is_empty());
+    rt.check_reviewed_edit(&view, &t, &edit)?;
     Ok(())
 }
 
@@ -622,6 +641,199 @@ fn reopening_a_rejected_change_alone_cannot_spend_a_continuation() -> Result<()>
     Ok(())
 }
 
+fn test_report(
+    db: &Store,
+    v: &View,
+    artifact: &str,
+    reading: &str,
+    reviewer: Option<&str>,
+) -> Result<Finding> {
+    let check = &v.spec.checks[0];
+    let r = Report {
+        version: 2,
+        spec: digest(&v.spec),
+        artifact: artifact.to_string(),
+        check: check.name.clone(),
+        recipe: digest(check),
+        status: 0,
+        stdout: reading.into(),
+        stderr: String::new(),
+        truncated: false,
+        millis: 5,
+        screenshot: None,
+        reviewer: reviewer.map(str::to_owned),
+    };
+    r.verify(&v.spec, artifact)?;
+    Ok(Finding {
+        failure: None,
+        check: check.name.clone(),
+        proof: db.put(&v.project, &serde_json::to_vec(&r)?)?,
+        passed: true,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_fresh_approvals_cannot_clear_a_blocker_on_identical_files_after_sync() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, p, task, agent) = fixture(dir.path(), false)?;
+    let peer_home = dir.path().join("mirror");
+    let identity = Identity::generate();
+    let peer = open(&peer_home, identity.clone()).await?;
+    let ticket = db.invite(
+        &p,
+        Grant {
+            device: identity.device(),
+            role: Role::Executor,
+            trusted: true,
+            expires: 0,
+        },
+        600,
+    )?;
+    peer.db.join(&db.identity().id(), &ticket)?;
+    let owner = Runtime::new(
+        db.clone(),
+        dir.path().into(),
+        Some(Peer::loopback(db.clone(), 0).await?),
+    )?;
+    let mut panel = vec![];
+    for model in ["qwen3-1.7b-q8", "qwen3-4b-q4"] {
+        let mut binding = local(&p, &["review"]);
+        binding.model = model.into();
+        if let Endpoint::Local { worker } = &mut binding.endpoint {
+            worker.model.clone_from(&binding.model);
+        }
+        panel.push(profile(&db, &p, &binding)?);
+    }
+    let previous = submit_boarding(&db, &p, &task, &agent)?;
+    let assess = |candidate: &str, approve: bool| -> Result<()> {
+        let v = db.view(&p)?;
+        let artifact = &v.candidates[candidate].artifact;
+        let report = |reviewer| test_report(&db, &v, artifact, "110", reviewer);
+        db.append(
+            &p,
+            Action::Validate {
+                candidate: candidate.into(),
+                checks: vec![report(None)?],
+            },
+        )?;
+        for reviewer in panel.iter().take(if approve { 2 } else { 1 }) {
+            db.append(&p, Action::Review {
+                candidate: candidate.into(), reviewer: reviewer.clone(), approve, blocking: !approve,
+                evidence: if approve {
+                    "The new predicate prevents boarding when no seat remains."
+                } else {
+                    "The boarding rule allows entry without checking whether the doors are open."
+                }.into(),
+                suggestion: None, reruns: vec![report(Some(reviewer))?],
+            })?;
+        }
+        Ok(())
+    };
+    assess(&previous, false)?;
+    let v = db.view(&p)?;
+    let mut repeat = owner.load_change(&v, &v.candidates[&previous])?;
+    repeat.summary = "A different summary of the same available seat check.".into();
+    // Simulate an older client submitting and voting directly through the
+    // event protocol. No automatic writer or reviewer can use this shortcut.
+    start_attempt(&db, &p, &task, &agent, "duplicate")?;
+    db.append(
+        &p,
+        Action::Submit {
+            attempt: "duplicate".into(),
+            changes: repeat.repositories(),
+            artifact: db.put(&p, &serde_json::to_vec(&repeat)?)?,
+            coauthors: Default::default(),
+            usage: Usage::default(),
+            rebased_from: None,
+        },
+    )?;
+    let other = db.view(&p)?.attempts["duplicate"].result.clone().unwrap();
+    assess(&other, true)?;
+    sync(&peer, &owner, &p).await?;
+    drop(peer);
+    let peer = open(&peer_home, identity).await?;
+    peer.db.rebuild(&p)?;
+    for rt in [&owner, &peer] {
+        let mut v = rt.db.view(&p)?;
+        assert_eq!(v.winner(&task).unwrap().id, other);
+        let c = &v.candidates[&other];
+        assert_ne!(v.candidates[&previous].artifact, c.artifact);
+        let error = rt.verify(&v, c).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<execute::EditProblem>(),
+            Some(&execute::EditProblem::UnresolvedReview)
+        );
+        // The same complete receipts verify on their own. An incomplete
+        // observation without a blocking finding must not veto other work.
+        v.candidates
+            .get_mut(&previous)
+            .unwrap()
+            .reviews
+            .get_mut(&panel[0])
+            .unwrap()
+            .blocking = false;
+        rt.verify(&v, &v.candidates[&other])?;
+        if rt.db.identity().id() == db.identity().id() {
+            // The publisher just verified a view without the objection.
+            // A signed objection has since arrived in its actual database.
+            let before = db.record_ids(&p)?;
+            let adopt = Action::Adopt {
+                candidate: other.clone(),
+                commits: vec![ExternalCommit {
+                    repo: "demo".into(),
+                    base: repeat.bases["demo"].clone(),
+                    commit: "a".repeat(40),
+                    tree: "b".repeat(40),
+                }],
+            };
+            let problem = owner
+                .record_integration(&v, &v.candidates[&other], repeat.summary.clone(), adopt)
+                .unwrap_err();
+            assert!(problem.to_string().contains("blocking reviews changed"));
+            assert_eq!(db.record_ids(&p)?, before);
+        }
+    }
+    let view = db.view(&p)?;
+    assert!(workflow::Inputs::local(&db, &view)?.task(&view, &view.tasks[&task]));
+    // A distinct change still awaiting review should have its chance.
+    let mut competing = view.clone();
+    competing
+        .candidates
+        .get_mut(&other)
+        .unwrap()
+        .reviews
+        .clear();
+    let mut corrected = competing.candidates[&other].clone();
+    let mut files = repeat.clone();
+    files.changes[0].data = Some(kithrail_protocol::b64(
+        b"def board(seats, doors_open): return doors_open and seats > 0\n",
+    ));
+    corrected.id = digest("concurrent correction");
+    corrected.artifact = db.put(&p, &serde_json::to_vec(&files)?)?;
+    competing.candidates.insert(corrected.id.clone(), corrected);
+    owner.explain_review_conflict(&competing, &competing.candidates[&other])?;
+    assert!(db.view(&p)?.tasks[&task].question.is_none());
+    owner.explain_review_conflict(&view, &view.candidates[&other])?;
+    let waiting = db.view(&p)?;
+    let question = waiting.tasks[&task].question.clone().unwrap();
+    assert!(question.contains(&other[..12]));
+    assert_eq!(waiting.state(&waiting.tasks[&task], now()), State::Blocked);
+    owner.explain_review_conflict(&waiting, &waiting.candidates[&other])?;
+    db.append(
+        &p,
+        Action::Answer {
+            task: task.clone(),
+            round: v.tasks[&task].round,
+            question,
+            text: "Revisit the disputed requirement and run a new independent review.".into(),
+        },
+    )?;
+    let fresh = db.view(&p)?;
+    assert!(fresh.winner(&task).is_none());
+    owner.check_reviewed_edit(&fresh, &fresh.tasks[&task], &repeat)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn final_measurement_is_rechecked_even_with_a_passing_signed_verdict() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -650,30 +862,8 @@ async fn final_measurement_is_rechecked_even_with_a_passing_signed_verdict() -> 
     )?;
     let v = db.view(&p)?;
     let key = v.attempts["attempt"].result.clone().unwrap();
-    let check = &v.spec.checks[0];
-    let report = |reading: &str, reviewer: Option<&str>| -> Result<Finding> {
-        let r = Report {
-            version: 2,
-            spec: digest(&v.spec),
-            artifact: artifact.clone(),
-            check: check.name.clone(),
-            recipe: digest(check),
-            status: 0,
-            stdout: reading.into(),
-            stderr: String::new(),
-            truncated: false,
-            millis: 5,
-            screenshot: None,
-            reviewer: reviewer.map(str::to_owned),
-        };
-        r.verify(&v.spec, &artifact)?;
-        Ok(Finding {
-            failure: None,
-            check: check.name.clone(),
-            proof: db.put(&p, &serde_json::to_vec(&r)?)?,
-            passed: true,
-        })
-    };
+    let report =
+        |reading: &str, reviewer: Option<&str>| test_report(&db, &v, &artifact, reading, reviewer);
     let missed = report("150", None)?;
     db.append(
         &p,

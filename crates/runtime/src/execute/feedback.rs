@@ -1,5 +1,5 @@
-//! Bounded context for a corrective attempt. These are untrusted diagnostic
-//! excerpts, never a transfer of evidence, authorship or review decisions.
+//! Require a correction to change the reviewed files. The bounded excerpts
+//! given to authors are untrusted diagnostics, never evidence or votes.
 use super::*;
 
 const OBSERVATION_CHARS: usize = 512;
@@ -43,6 +43,7 @@ fn review_finding(evidence: &str) -> String {
 pub(crate) enum EditProblem {
     NoChange,
     Repeated,
+    UnresolvedReview,
     InvalidFormat,
     InvalidScope,
 }
@@ -55,6 +56,9 @@ impl EditProblem {
             }
             Self::Repeated => {
                 "The previous response repeated an edit that failed a required check. Correct the code using the failed check."
+            }
+            Self::UnresolvedReview => {
+                "These files still have a blocking review. Resolve the finding in the files or ask for guidance if you disagree. A new description cannot resolve the finding."
             }
             Self::InvalidFormat => {
                 "The previous response could not be decoded. Return both content and summary in the requested format."
@@ -69,6 +73,7 @@ impl EditProblem {
         [
             Self::NoChange,
             Self::Repeated,
+            Self::UnresolvedReview,
             Self::InvalidFormat,
             Self::InvalidScope,
         ]
@@ -84,7 +89,124 @@ impl std::fmt::Display for EditProblem {
 }
 impl std::error::Error for EditProblem {}
 
+// A submission ID includes the attempt and its description. Two IDs can
+// therefore name exactly the same edits. Compare the effective file outputs
+// after validating both change sets against the same project and task.
+type FileOutput<'a> = (&'a str, &'a str, bool, Option<&'a str>);
+fn files(set: &ChangeSet) -> BTreeSet<FileOutput<'_>> {
+    set.changes
+        .iter()
+        .map(|c| {
+            (
+                c.repo.as_str(),
+                c.path.as_str(),
+                c.data.is_some() && c.executable,
+                c.data.as_deref(),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn blockers<'a>(v: &'a View, t: &'a Task) -> impl Iterator<Item = &'a Candidate> {
+    v.candidates.values().filter(|old| {
+        old.task == t.id
+            && old.round == t.round
+            && (old.reviews.values().any(|r| r.blocking)
+                || old.visual.as_ref().is_some_and(|r| !r.approve))
+            && old.gate(v.epoch, &v.spec) == Gate::Rejected
+    })
+}
+
+fn pending(v: &View, c: &Candidate) -> bool {
+    matches!(
+        c.gate(v.epoch, &v.spec),
+        Gate::Tests | Gate::Review | Gate::Visual | Gate::Permission | Gate::Approved
+    )
+}
+
+/// A candidate ID binds the attempt, artifact and policy. Capture just the
+/// signed blockers which would require another encrypted file comparison.
+pub(super) fn blocking_ids(v: &View, c: &Candidate) -> Result<BTreeSet<Id>> {
+    let t = v.tasks.get(&c.task).context("unknown candidate task")?;
+    ensure!(t.round == c.round, "task round changed during integration");
+    Ok(blockers(v, t)
+        .filter(|old| old.spec == c.spec && old.changes == c.changes)
+        .map(|old| old.id.clone())
+        .collect())
+}
+
 impl Runtime {
+    /// Preserve a signed veto across attempts in the same round. An
+    /// incomplete or dissenting nonblocking assessment is not a veto.
+    /// A missing encrypted object cannot establish that a fix is different.
+    pub(crate) fn check_reviewed_edit(&self, v: &View, t: &Task, edit: &ChangeSet) -> Result<()> {
+        if edit.changes.is_empty() {
+            return Ok(());
+        }
+        let repos = edit.repositories();
+        let mut outputs = None;
+        for previous in blockers(v, t).filter(|c| c.spec == edit.spec && c.changes == repos) {
+            let old = self.load_change(v, previous).context(
+                "cannot compare the earlier blocking review until its change is available",
+            )?;
+            if old.bases == edit.bases
+                && old.changes.len() == edit.changes.len()
+                && *outputs.get_or_insert_with(|| files(edit)) == files(&old)
+            {
+                bail!(EditProblem::UnresolvedReview);
+            }
+        }
+        Ok(())
+    }
+
+    /// A peer can submit during a partition, before seeing the objection.
+    /// Recheck on receipt and at each publication confirmation. Historical
+    /// receipts never acquire a new verdict after publication or reopening.
+    pub(crate) fn check_reviewed_candidate(&self, v: &View, c: &Candidate) -> Result<()> {
+        if !c.changes.is_empty()
+            && let Some(task) = v.tasks.get(&c.task)
+            && task.round == c.round
+            && blockers(v, task).any(|old| old.spec == c.spec && old.changes == c.changes)
+            && pending(v, c)
+        {
+            self.check_reviewed_edit(v, task, &self.load_change(v, c)?)?;
+        }
+        Ok(())
+    }
+
+    /// The other device may already have signed a duplicate. Retrying the
+    /// same validation or publication cannot resolve that conflict. Keep
+    /// unrelated tasks and distinct concurrent proposals eligible.
+    pub(crate) fn explain_review_conflict(&self, v: &View, c: &Candidate) -> Result<()> {
+        let task = &v.tasks[&c.task];
+        if task.question.is_some() || task.round != c.round || v.paused {
+            return Ok(());
+        }
+        let blocked = |other: &Candidate| {
+            self.check_reviewed_candidate(v, other)
+                .is_err_and(|e| e.downcast_ref() == Some(&EditProblem::UnresolvedReview))
+        };
+        // Only the selected winner can publish. A lower-ranked approval
+        // cannot unblock a rejected winner without maintainer direction.
+        let selected = v.winner(&c.task).is_some_and(|winner| winner.id == c.id);
+        if blocked(c)
+            && (selected
+                || !v.candidates.values().any(|other| {
+                    other.id != c.id
+                        && other.task == c.task
+                        && other.round == c.round
+                        && pending(v, other)
+                        && !blocked(other)
+                }))
+        {
+            self.event(&v.project, Action::Question {
+                task: c.task.clone(), round: c.round,
+                text: format!("Proposal {} repeats files with an unresolved blocking review. Check the earlier finding and give guidance for a fresh round.", &c.id[..12])
+            })?;
+        }
+        Ok(())
+    }
+
     /// A different summary does not repair identical files. Only compare
     /// against this round's failed, locally verifiable mandatory checks.
     /// Reviewer preferences and moved inputs are deliberately excluded.
@@ -99,7 +221,7 @@ impl Runtime {
                 && c.gate(view.epoch, &view.spec) == Gate::Failed
                 && self
                     .load_change(view, c)
-                    .is_ok_and(|old| old.bases == edit.bases && old.changes == edit.changes)
+                    .is_ok_and(|old| old.bases == edit.bases && files(&old) == files(edit))
                 && c.checks.iter().filter(|f| !f.passed).any(|f| {
                     let Ok(bytes) = self.db.get(&view.project, &f.proof) else {
                         return false;
@@ -199,6 +321,38 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compare_file_results_independently_of_submission_order() {
+        let file = |path: &str, data: Option<&str>| kithrail_project::Change {
+            repo: "source".into(),
+            path: path.into(),
+            before: Some("a".repeat(40)),
+            executable: false,
+            producer: None,
+            data: data.map(|s| kithrail_protocol::b64(s.as_bytes())),
+        };
+        let original = ChangeSet {
+            version: 1,
+            spec: digest("spec"),
+            task: "task".into(),
+            bases: Default::default(),
+            summary: "Add a departure and remove the duplicate.".into(),
+            changes: vec![file("schedule", Some("10:30")), file("old", None)],
+        };
+        let mut retry = original.clone();
+        retry.summary = "Updated departure times.".into();
+        retry.changes.reverse();
+        assert_eq!(files(&original), files(&retry));
+        retry.changes[1].executable = true;
+        assert_ne!(files(&original), files(&retry));
+        retry.changes[1].executable = false;
+        retry.changes[0].data = Some(String::new());
+        assert_ne!(files(&original), files(&retry));
+        retry.changes[0].data = None;
+        retry.changes[0].repo = "consumer".into();
+        assert_ne!(files(&original), files(&retry));
+    }
 
     #[test]
     fn handoff_keeps_the_conclusion_even_with_a_long_source_citation() {

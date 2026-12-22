@@ -40,27 +40,50 @@ def fixtures(local, work, decisions=True):
 
 
 class TestLogs(unittest.TestCase):
-    def check(self, events, local=False, kind="work", minimum=0, decisions=False, release=None):
+    def check(self, events, local=False, kind="work", minimum=0, decisions=False, release=None, binaries=()):
         with tempfile.TemporaryDirectory(prefix="kr-results-") as d:
             paths = []
             for i, records in enumerate([sum(events, [])] if local else events):
                 path = Path(d)/str(i)
                 path.write_text("Operator prompt\n"+"\n".join(map(json.dumps, records))+"\n")
                 paths.append(path)
-            return verify(paths[::-1], kind, local, minimum, decisions, release)
+            return verify(paths[::-1], kind, local, minimum, decisions, release, binaries)
 
-    def with_builds(self, events):
+    def with_builds(self, events, shared=False):
         copy = deepcopy(events)
         for i, rows in enumerate(copy):
-            if i % 2:
+            if i % 2 and not shared:
                 rows[-1].update(system="Linux", arch="x86_64")
             for row in rows:
-                row.update(release="0.1.2",daemon_sha256=hashlib.sha256(str(i).encode()).hexdigest())
+                row.update(release="0.1.2",daemon_sha256=hashlib.sha256(str(0 if shared else i).encode()).hexdigest())
         digest = builds_digest((rows[-1]["device"],rows[-1]) for rows in copy)
         for rows in copy:
             for row in rows:
                 row["builds_sha256"] = digest
         return copy
+
+    def test_daemon_comparison_uses_participant_index_even_with_reversed_logs(self):
+        with tempfile.TemporaryDirectory(prefix="kr-builds-") as root:
+            binaries = [Path(root)/str(i) for i in range(3)]
+            for i, binary in enumerate(binaries):
+                binary.write_bytes(str(i).encode())
+            for kind in ("work", "preflight"):
+                original = fixtures(False, kind=="work")
+                identified = self.with_builds(original)
+                self.assertFalse(self.check(identified,kind=kind)["binaries_checked"])
+                checked = self.check(identified,kind=kind,binaries=binaries)
+                self.assertTrue(checked["binaries_checked"])
+                self.assertNotIn(root,json.dumps(checked))
+                for files in (binaries[::-1], binaries[:2], binaries[:1]):
+                    with self.assertRaises(RuntimeError):
+                        self.check(identified,kind=kind,binaries=files)
+                with self.assertRaises(RuntimeError):
+                    self.check(original,kind=kind,binaries=binaries)
+            shared = self.with_builds(fixtures(True,True),shared=True)
+            self.assertTrue(self.check(shared,local=True,binaries=binaries[:1])["binaries_checked"])
+            binaries[0].write_bytes(b"another build of the same release")
+            with self.assertRaisesRegex(RuntimeError,"Participant 0"):
+                self.check(shared,local=True,binaries=binaries[:1],release="0.1.2")
 
     def test_current_release_requires_consistent_receipts_in_every_round(self):
         for kind in ("work","preflight"):
@@ -149,6 +172,13 @@ class TestLogs(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.check(sample,kind="sync",minimum=41,release="0.1.2")
         current=self.with_builds(sample)
+        with tempfile.TemporaryDirectory(prefix="kr-sync-") as root:
+            daemon = Path(root)/"binary"
+            daemon.write_bytes(b"0")
+            with self.assertRaisesRegex(RuntimeError,"Participant 1"):
+                self.check(current,kind="sync",binaries=[daemon])
+            shared = self.with_builds(sample,shared=True)
+            self.assertTrue(self.check(shared,kind="sync",binaries=[daemon])["binaries_checked"])
         self.assertEqual(self.check(current,kind="sync",release="0.1.2")["systems"][2]["release"],"0.1.2")
         current[1][0].pop("release")
         with self.assertRaises(RuntimeError):

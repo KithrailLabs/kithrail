@@ -11,6 +11,11 @@ import package
 
 
 class InstalledGuides(unittest.TestCase):
+    def test_peer_verification_examples_require_the_packaged_release(self):
+        guide = (package.ROOT / "docs/peer-trial.md").read_text(encoding="utf-8")
+        releases = re.findall(r"--require-release\s+([0-9][\w.+-]*)", guide)
+        self.assertEqual(set(releases), {package.VERSION})
+
     def test_desktop_daemon_and_worker_report_the_same_preview(self):
         ui = package.ROOT / "desktop"
         for name in ["package.json", "package-lock.json", "src-tauri/tauri.conf.json"]:

@@ -11,7 +11,7 @@ import math
 from pathlib import Path
 import re
 
-from fleet_soak import builds_digest, encode, require, valid_release
+from fleet_soak import builds_digest, encode, executable_digest, require, valid_release
 from team_series import digest
 
 ROLES = ("author", "validator", "reviewer")
@@ -99,13 +99,13 @@ def read(path):
 BUILD_FIELDS = frozenset(("release", "daemon_sha256", "builds_sha256"))
 
 
-def check_builds(end, rounds, expected):
+def check_builds(end, rounds, expected, binaries=()):
     # Retain historical logs as historical data. Never mix a legacy cycle
     # with identified builds or accept a partial set as a release check.
     current = any(BUILD_FIELDS.intersection(row) for row in end.values())
     cycles = any(BUILD_FIELDS.intersection(row) for row in rounds.values())
     if not current and not cycles:
-        require(expected is None, "Missing version and executable hashes for the requested release")
+        require(expected is None and not binaries, "Missing version and executable hashes for the requested build")
         return None
     require(expected is None or valid_release(expected), "Invalid required release")
     digest = builds_digest((row["device"], row) for _, row in sorted(end.items()))
@@ -115,6 +115,16 @@ def check_builds(end, rounds, expected):
     for (index, _), row in rounds.items():
         require(all(row.get(k) == end[index][k] for k in BUILD_FIELDS),
                 "A cycle is missing build information or used a different daemon")
+    # Logs can arrive in any order. Match the operator's independent files
+    # by the signed enrollment order, never a path supplied in a receipt.
+    if binaries:
+        require(len(binaries) in (1, len(end)) and set(end) == set(range(len(end))),
+                "Supply one common daemon or one daemon per participant in index order")
+        known = {path: executable_digest(path) for path in dict.fromkeys(binaries)}
+        for index, row in sorted(end.items()):
+            path = binaries[index if len(binaries) > 1 else 0]
+            require(row["daemon_sha256"] == known[path],
+                    f"Participant {index} used a different daemon binary")
     return digest
 
 
@@ -124,7 +134,7 @@ def build_details(entry):
     return dict(release=entry["release"], daemon_sha256=entry["daemon_sha256"])
 
 
-def network(files, local, minimum, release=None):
+def network(files, local, minimum, release=None, binaries=()):
     require(len(files) == 1 if local else 3 <= len(files) <= 8,
             "Use one log for a local rehearsal or one log per participating device")
     end = {}
@@ -138,7 +148,7 @@ def network(files, local, minimum, release=None):
             end[index] = row
     n = len(end)
     require(set(end) == set(range(n)), "Missing or invalid participant index")
-    builds = check_builds(end, {}, release)
+    builds = check_builds(end, {}, release, binaries)
     run = identifier(end[0]["run"], 32)
     history = identifier(end[0]["decisions_sha256"])
     devices = [identifier(end[i]["device"]) for i in range(n)]
@@ -174,15 +184,15 @@ def network(files, local, minimum, release=None):
                             longest_restart_seconds=longest,worst_round_lag=row["worst_round_lag"],
                             final_sync_seconds=duration(row["final_sync_seconds"])))
     return dict(consistent=True,kind="sync",local_rehearsal=local,run=run,systems=systems,
-                builds_sha256=builds,
+                builds_sha256=builds, binaries_checked=bool(binaries),
                 decisions_sha256=history,notes=n*writes,restarts=sum(s["restarts"] for s in systems))
 
 
-def verify(files, kind, local=False, minimum=0, require_decisions=False, release=None):
+def verify(files, kind, local=False, minimum=0, require_decisions=False, release=None, binaries=()):
     require(not require_decisions or kind == "work", "Decision receipts require a development run")
     count(minimum)
     if kind == "sync":
-        return network(files, local, minimum, release)
+        return network(files, local, minimum, release, binaries)
     require(len(files) == (1 if local else 3),
             "Use three separate peer logs or --local with one rehearsal log")
     rows, end = {}, {}
@@ -192,7 +202,7 @@ def verify(files, kind, local=False, minimum=0, require_decisions=False, release
                 and {i for i,_ in rounds} == set(final), "Incomplete logs or duplicate participant")
         rows.update(rounds)
         end.update(final)
-    builds = check_builds(end, rows, release)
+    builds = check_builds(end, rows, release, binaries)
     members = [identifier(end[i]["device"]) for i in range(3)]
     require(len(set(members)) == 3, "Device identity reused")
     cycles = count(end[0]["cycles"])
@@ -275,7 +285,7 @@ def verify(files, kind, local=False, minimum=0, require_decisions=False, release
                             peak_bytes=peak, elapsed_seconds=elapsed, measured_seconds=span, restarts=len(restarts),
                             longest_restart_seconds=entry["longest_restart_seconds"]))
     return dict(consistent=True, kind=kind, local_rehearsal=local, cycles=cycles, systems=systems,
-                builds_sha256=builds,
+                builds_sha256=builds, binaries_checked=bool(binaries),
                 project_totals=aggregate, usage_totals=totals, series_sha256=chain, decision_cycles=decision_cycles,
                 reported_tokens_per_acceptance=(totals["tokens"]/aggregate["accepted"]
                                                 if aggregate["accepted"] else None))
@@ -289,12 +299,15 @@ if __name__ == "__main__":
     parser.add_argument("--minimum-seconds", type=int, default=0)
     parser.add_argument("--require-release", metavar="VERSION",
                         help="Require daemon hashes and the indicated version on every participating device")
+    parser.add_argument("--require-binary", action="append", type=Path, default=[], metavar="FILE",
+                        help="Compare daemon bytes with the receipts. Supply one file for all peers or repeat in participant index order")
     parser.add_argument("--require-decisions", action="store_true",
                         help="Require matching plan and acceptance receipts for every development cycle")
     args = parser.parse_args()
     if args.minimum_seconds < 0:
         parser.error("Use a nonnegative minimum")
     try:
-        print(json.dumps(verify(args.logs, args.kind, args.local, args.minimum_seconds, args.require_decisions, args.require_release), indent=2))
+        print(json.dumps(verify(args.logs, args.kind, args.local, args.minimum_seconds,
+                                args.require_decisions, args.require_release, args.require_binary), indent=2))
     except (ValueError, RuntimeError, KeyError, IndexError, TypeError, OSError, OverflowError) as problem:
         parser.exit(1, f"Could not verify trial records. {problem}\n")

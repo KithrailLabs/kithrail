@@ -26,6 +26,40 @@ BROAD = ("Prepare passenger notices about two express services in the valley. Th
          "Keep it brief. Do not invent times, fares, or platform numbers.")
 
 
+def local_writes(snapshot, device):
+    """Bind each local job to the matching signed, running attempt."""
+    active = set()
+    view = snapshot["view"]
+    for job in snapshot["jobs"]:
+        operation = job["operation"]
+        task = job["task"]
+        if operation["kind"] != "implement" or snapshot["states"].get(task) != "running":
+            continue
+        attempt = operation["attempt"]
+        row = view["attempts"].get(attempt)
+        if (snapshot["active_attempts"].get(task) == attempt and row
+                and row["task"] == task and row["agent"] == job["agent"]
+                and row["started"] and not row["suspended"] and not row["result"]
+                and view["agents"][row["agent"]]["node"] == device):
+            active.add((task, attempt))
+    return active
+
+
+def concurrent_writes(owner, writer, first, second, read_owner):
+    """Observe the same owner attempt on both sides of a different peer's job."""
+    if owner == writer:
+        raise RuntimeError("Expected distinct writer devices")
+    left = local_writes(first, owner)
+    right = local_writes(second, writer)
+    if left and right:
+        stable = left & local_writes(read_owner(), owner)
+        for primary in sorted(stable):
+            for peer in sorted(right):
+                if primary[0] != peer[0]:
+                    return primary, peer
+    return None
+
+
 def verify_reviewed_sections(node, project, candidates, first, second):
     """Include earlier drafts even when a later correction was accepted."""
     other = {first: ("moonrise", "cedar"), second: ("sunrise", "alder")}
@@ -103,7 +137,7 @@ def run(args,root,stack):
              "Registering identities")
     owner.rpc("objective",project=project,title=BROAD if args.broad else OBJECTIVE)
     start=time.monotonic()
-    parallel=False
+    overlap=None
     stopped=None
     previous=None
     seen=set()
@@ -121,14 +155,11 @@ def run(args,root,stack):
                 if (entry["error"] or "waiting for free memory" in entry["message"]) and entry["message"] not in seen:
                     seen.add(entry["message"])
                     print("Recovery",entry["message"][:320],flush=True)
-        # The local Start event is durable before work starts. A remote
-        # Start can arrive together with Submit, hiding the overlap entirely.
-        running={j["task"] for s in snapshots[:2] for j in s["jobs"]
-                 if j["label"]=="Implementing" and s["states"].get(j["task"])=="running"}
-        if len(running)==2:
-            parallel=True
-            if args.interrupt and stopped is None:
-                stopped=next(j["task"] for j in snapshots[1]["jobs"] if j["label"]=="Implementing")
+        if overlap is None:
+            overlap = concurrent_writes(owner.device["id"], nodes[1].device["id"],
+                                        snapshots[0], snapshots[1], lambda: state(owner, project))
+            if args.interrupt and overlap:
+                stopped = overlap[1]
                 nodes[1].rpc("stop_local")
                 print("Interrupted one active writer",flush=True)
         if args.interrupt and stopped is None and any(s["view"]["candidates"] for s in snapshots):
@@ -197,11 +228,13 @@ def run(args,root,stack):
                 raise RuntimeError("Incorrect document content or file permissions")
             if subprocess.run(cmd,capture_output=True,timeout=10).returncode==0:
                 raise RuntimeError("Overwrote an existing document")
-    if not parallel:raise RuntimeError("Expected both writers to run in parallel")
+    if not overlap or {job[0] for job in overlap} != {a["id"], b["id"]}:
+        raise RuntimeError("Expected overlapping writes on the two independent tasks")
     if args.interrupt:
-        previous_attempts=[a for a in view["attempts"].values() if a["task"]==stopped and a["suspended"]
-                           and a["checkpoint"] and view["agents"][a["agent"]]["node"]==nodes[1].device["id"]]
-        if not previous_attempts or writers!={owner.device["id"]} or current["metrics"]["recovered"]<1:
+        prior = view["attempts"][stopped[1]]
+        if (prior["task"] != stopped[0] or not prior["suspended"] or not prior["checkpoint"]
+                or view["agents"][prior["agent"]]["node"] != nodes[1].device["id"]
+                or writers != {owner.device["id"]} or current["metrics"]["recovered"] < 1):
             raise RuntimeError("Interrupted task did not recover with a second writer")
     elif len(writers)!=2:raise RuntimeError("Expected contributions from both writers")
     if current["metrics"]["objectives"]!=1:raise RuntimeError("Missing completion metric")
@@ -230,7 +263,8 @@ def run(args,root,stack):
                 raise RuntimeError("Restored device cannot distinguish an obsolete document from the accepted one")
         if latest["states"].get(c["id"])!="blocked" or not latest["view"]["paused"]:
             raise RuntimeError("Invalidation lost at restart")
-    print(json.dumps({"parallel":parallel,"writers":len(writers),"tasks":3,"approvals":approvals,"assessments":assessments,
+    print(json.dumps({"parallel":True,"concurrent_writers":len(overlap),"writers":len(writers),
+                      "tasks":3,"approvals":approvals,"assessments":assessments,
                       "integrated_documents":3,"regression_reopened":1,"dependents_invalidated":1,
                       "interrupted":args.interrupt,"model_planned":args.broad,"external_accounts":0}),flush=True)
 

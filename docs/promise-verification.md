@@ -17,6 +17,8 @@ Start with [the product goals](product-promises.md) and [project controls](proje
 
 The [private network exercise](peer-trial.md#interrupt-a-private-ethernet-segment) separates an owner from two contributors and tests revocation across two shared projects. The [broad objective exercise](../scripts/verify_parallel.py) accepts `--broad --interrupt` to require model planning, concurrent writing, a lost worker and a reviewed handoff. Both use temporary profiles. Neither requires a settlement service.
 
+In the broad objective test, `concurrent_writers` counts two devices only when the owner's same active attempt appears before and after observing the other device writing a different section. The interrupted attempt must have its own saved checkpoint. The separate `writers` count covers the final accepted sections. One writer can finish both sections after a handoff.
+
 ## Reproduce on a trusted development machine
 
 Use the [verification setup](verification.md#repeat-the-tests), a private temporary directory and a separate build directory. The VM cases require a signed or locally approved guest helper and the matching image. The model cases also require the approved CPU worker, weights and a compatible second reviewer via `KITHRAIL_PLANNER`. Keep the disposable profile separate from your usual daemon. Use the exact filters to avoid launching unrelated tests.

@@ -140,6 +140,44 @@ class TeamScope(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Insufficient"):
             verify(reviews=split)
 
+    def test_concurrent_writers_require_one_continuous_attempt_and_two_devices(self):
+        from verify_parallel import concurrent_writes
+
+        def writing(node, task, ident):
+            agent = f"{node}-agent"
+            job = dict(operation=dict(kind="implement", attempt=ident), task=task, agent=agent)
+            attempt = dict(task=task, agent=agent, started=True, suspended=False, result=None)
+            return dict(jobs=[job], states={task: "running"}, active_attempts={task: ident},
+                        view=dict(agents={agent: dict(node=node)}, attempts={ident: attempt}))
+
+        a = writing("owner", "notice", "attempt-a")
+        b = writing("peer", "schedule", "attempt-b")
+        self.assertEqual(concurrent_writes("owner", "peer", a, b, lambda: a),
+                         (("notice", "attempt-a"), ("schedule", "attempt-b")))
+        self.assertIsNone(concurrent_writes("owner", "peer", a, b,
+                          lambda: writing("owner", "notice", "replacement")))
+        self.assertIsNone(concurrent_writes("owner", "peer", a,
+                          writing("peer", "notice", "attempt-b"), lambda: a))
+        with self.assertRaisesRegex(RuntimeError, "distinct writer devices"):
+            concurrent_writes("owner", "owner", a, b, lambda: a)
+
+        for stale in ["remote", "claimed", "suspended", "completed", "replaced", "waiting"]:
+            bad = deepcopy(b)
+            record = bad["view"]["attempts"]["attempt-b"]
+            if stale == "remote":
+                bad["view"]["agents"]["peer-agent"]["node"] = "owner"
+            elif stale == "claimed":
+                record["started"] = False
+            elif stale == "suspended":
+                record["suspended"] = True
+            elif stale == "completed":
+                record["result"] = "proposal"
+            elif stale == "replaced":
+                bad["active_attempts"]["schedule"] = "new"
+            else:
+                bad["states"]["schedule"] = "ready"
+            self.assertIsNone(concurrent_writes("owner", "peer", a, bad, lambda: a), stale)
+
     def test_parallel_notices_do_not_hide_prior_mixed_reviews(self):
         from verify_parallel import verify_reviewed_sections
         node = Mock()

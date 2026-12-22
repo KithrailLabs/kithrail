@@ -61,6 +61,8 @@ Make the answer self-contained. A reviewer receives it without the question or t
 
 ## Let accepted changes advance the project
 
+On **Task board**, select the objective and choose **Check outcome**. Expand **Review and delivery** on a proposal to see the validation device, the rule for reviewer independence when the proposal was made, each recorded vote and an excerpt of its reasoning. A newer policy cannot turn earlier agent reviews into separate operator reviews. Select a revision to copy its full Git ID. A merge receipt includes the pull request, reviewed head and merge commit. An accepted local commit has its own record. Neither record establishes deployment.
+
 In proposal mode, inspect the patch, commit it through your authorized workflow and verify the resulting commits in **Reviews**. Until then the proposal is awaiting integration. An imported issue consumes its slot until its work is accepted, dismissed or cancelled.
 
 For unattended merges, follow [Repository publication](operations.md#repository-publication). The signed project specification, publisher policy, repository protection and a valid repository-scoped GitHub App grant must all agree. Recheck intake after configuring publication. A matching public repository can receive a reference such as `Refs #42` in the pull request. Kithrail leaves issue closure and comments to the repository team.

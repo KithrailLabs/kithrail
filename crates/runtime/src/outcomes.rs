@@ -37,6 +37,23 @@ fn brief(s: &str, limit: usize) -> String {
     value
 }
 
+// A later change to operator groups must never change the description
+// of an earlier vote. The signed charter has one entry per epoch, from 1.
+fn review_basis(charter: &kithrail_identity::Charter, epoch: u64) -> Result<&'static str> {
+    let policy = epoch
+        .checked_sub(1)
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| charter.chain.get(index))
+        .map(|signed| &signed.value)
+        .filter(|policy| policy.epoch == epoch)
+        .context("missing review policy for this proposal")?;
+    Ok(if policy.public_reviews.is_some() {
+        "operators"
+    } else {
+        "agents"
+    })
+}
+
 fn instruction(state: State) -> &'static str {
     match state {
         State::Proposed | State::Ready => "Waiting for an eligible worker with capacity.",
@@ -177,14 +194,15 @@ impl Runtime {
             .reviews
             .values()
             .map(|vote| {
-                json!({"reviewer":vote.reviewer,
+                json!({"reviewer":vote.reviewer,"family":brief(&vote.family,96),
             "approve":vote.approve,"blocking":vote.blocking,"weight":vote.weight,
             "reason":brief(&vote.evidence,360)})
             })
             .collect::<Vec<_>>();
         json!({"candidate":c.id,"authors":c.authors,"status":status,"gate":gate,"current":current,
             "verified":verified,"problem":problem,"artifact":c.artifact,"created":c.created,
-            "validator":c.validator,"reviews":reviewers,"checks":checks,"total_checks":c.findings().count(),
+            "validator":c.validator,"reviews":reviewers,"risk":c.risk,"policy_epoch":c.epoch,
+            "checks":checks,"total_checks":c.findings().count(),
             "missing":available.missing(v,c).count(),"target":target.map(Target::description),
             "receipts":c.receipts,"adopted":c.adopted,"findings":findings,
             "witness_needed":v.needs_witness(c),"witness_problem":comparison})
@@ -260,7 +278,8 @@ impl Runtime {
                 if let Some(run) = v.reproductions.get(&c.id) {
                     referenced.insert(&run.event);
                 }
-                let row = self.result_row(&v, t, c, Some(c.id.as_str()) == chosen, &available);
+                let mut row = self.result_row(&v, t, c, Some(c.id.as_str()) == chosen, &available);
+                row["review_basis"] = json!(review_basis(&policy, c.epoch)?);
                 if row["verified"] == true {
                     match row["status"].as_str() {
                         Some("verified_proposal") => verified.proposals += 1,
@@ -387,6 +406,36 @@ impl Runtime {
 mod tests {
     use super::*;
     use kithrail_identity::Identity;
+
+    #[test]
+    fn public_review_requirements_cannot_be_assigned_to_older_work() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Store::open(root.path().join("db"), Identity::generate())?;
+        let project = db.create(kithrail_project::example()?.0)?;
+        let who = db.identity().id();
+        let rt = Runtime::new(db, root.path().into(), None)?;
+        let original = rt.db.charter(&project)?.current().epoch;
+        rt.db.append(&project, Action::Pause { paused: true })?;
+        let proposal = || crate::independence::ReviewGroups::Independent {
+            groups: vec![vec![who.clone()]],
+            exclude: vec![],
+        };
+        let preview = rt.review_groups(&project, Some(proposal()), None)?;
+        rt.review_groups(
+            &project,
+            Some(proposal()),
+            Some(preview["approval"].as_str().unwrap().into()),
+        )?;
+        let charter = rt.db.charter(&project)?;
+        assert_eq!(review_basis(&charter, original)?, "agents");
+        assert_eq!(
+            review_basis(&charter, charter.current().epoch)?,
+            "operators"
+        );
+        assert!(review_basis(&charter, 0).is_err());
+        assert!(review_basis(&charter, u64::MAX).is_err());
+        Ok(())
+    }
 
     #[test]
     fn pages_identify_the_same_signed_view_and_reject_an_old_revision_cursor() -> Result<()> {

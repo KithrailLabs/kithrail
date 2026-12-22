@@ -642,6 +642,16 @@ cargo test --locked --release -p kithrail-runtime --lib automatic_issue_is_plann
 cargo test --locked --release -p kithrail-runtime --lib model_driven_publication_from_an_issue -- --ignored --nocapture
 ```
 
+To check the [public review policy](project-controls.md#assign-independent-operators), run the [four-operator exercise](../crates/runtime/src/tests/publication/independent.rs) with the same environment. One temporary peer plans and writes. A second runs the required checks without a model. Each of the other two reviews in a fresh guest. These are separate test identities on one host. Real enrollment still needs independent confirmation of who controls the machines.
+
+```sh
+cargo test --locked --release -p kithrail-runtime --lib -- --ignored --exact --nocapture tests::publication::model_driven_issue_with_separate_validation_and_review
+```
+
+The exercise records the issue before planning. It holds back the local publisher until all four peers can sign the same verified proposal. After a lost merge response they must agree on the same merged file and sign the integrated result against the original request. An issued proposal alone cannot prove integration. This command has no settlement dependency and sends no observations outside the test.
+
+At `4bd07a5` the four local peers completed this exercise in 532.89 seconds. The model wrote the requested Rust regression test. All three independent check reports recorded detection of the four injected errors. Both reviewers approved, the fixture merged once and every peer recovered the same evidence and revision. Four distinct signatures covered the proposal and another four covered the integrated change under the original brief. The issue text included the test outline and expected assertions. These results measure a tightly specified request.
+
 For a repair to existing source, the [scheduler exercise](../crates/runtime/src/tests/publication/scheduler_repair.rs) introduces a priority error in a disposable Git repository and checks that the six-crate suite fails for that reason. A synthetic issue describes the expected ordering. Only the scheduler priority file is writable. The test requires the validator and two reviewers to reproduce the fix and checks the resulting Git tree against the original clean commit. It also interrupts the local publisher's merge response. Each of the three temporary peers can fetch up to 96 MiB of public, locked dependencies. The guests build offline. Allow a quiet two-hour window after dependency preparation.
 
 ```sh

@@ -873,9 +873,19 @@ async fn verify_consensus(
                         "peer did not complete the task"
                     );
                     let result=receiver.outcome(&v.project,Some(&v.tasks[&c.task].objective),None)?;
+                    let report = &result["tasks"][0]["results"][0];
+                    let basis = if first_reviewer == 2 { "operators" } else { "agents" };
                     ensure!(result["status"]=="integrated" && result["deployment"]=="unobserved"
-                        && result["tasks"][0]["results"][0]["verified"]==true,
+                        && report["verified"]==true,
                         "the recovered result must distinguish integration from deployment: {result}");
+                    ensure!(report["review_basis"] == basis && report["policy_epoch"] == c.epoch
+                        && report["validator"] == json!(c.validator)
+                        && report["receipts"] == json!(c.receipts)
+                        && report["reviews"].as_array().is_some_and(|votes| {
+                            votes.len() == 2 && c.reviews.values().all(|vote| votes.iter().any(|row|
+                                row["reviewer"] == vote.reviewer && row["weight"] == vote.weight &&
+                                row["approve"] == vote.approve && row["blocking"] == vote.blocking))
+                        }), "recovered report differs from the review and merge records");
                     let tree = receiver.tree(&replica).await?;
                     let bytes = tree
                         .reader()

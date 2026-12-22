@@ -1,6 +1,6 @@
 <script lang="ts">
-  import {ArrowUpRight, FileCheck2, RotateCw} from '@lucide/svelte';
-  import {elapsed,label,number,request,short} from './client';
+  import {ArrowUpRight, Copy, FileCheck2, RotateCw} from '@lucide/svelte';
+  import {elapsed,label,number,request,short,type ExternalCommit} from './client';
   import type {Desk} from './workspace.svelte';
   import Badge from './Badge.svelte';
 
@@ -9,7 +9,9 @@
     challenge:{objection:{event:string;device:string;reason:string};resolution:{decision:{reason:string};uphold:boolean}|null}|null};
   type Result = {candidate:string;authors:string[];status:string;gate:string;current:boolean;
     verified:boolean;problem:string|null;missing:number;target:string|null;total_checks:number;
-    reviews:{reviewer:string;approve:boolean;blocking:boolean;reason:string}[];
+    validator:string|null;policy_epoch?:number;review_basis?:'operators'|'agents';risk?:string;
+    reviews:{reviewer:string;family?:string;weight:number;approve:boolean;blocking:boolean;reason:string}[];
+    receipts:{repo:string;pr:number;head:string;base:string;merge:string}[];adopted:ExternalCommit[];
     checks:{name:string;proof:string;reviewer:string|null;here:boolean;passed:boolean;reading:string|null}[];
     findings:Finding[];witness_needed:boolean;witness_problem:string|null};
   type Summary = {title:string;status:string;checked_at:number;total_tasks:number;next:string|null;after:string|null;
@@ -73,6 +75,11 @@
   }
 </script>
 
+{#snippet revision(repo:string,kind:string,hash:string)}
+  <button class="text-btn revision" title={hash} aria-label={`Copy ${repo} ${kind} ${hash}`}
+    onclick={()=>ws.copy(hash)}>{kind} <code>{hash.slice(0,12)}</code> <Copy size={12}/></button>
+{/snippet}
+
 <section class="panel outcome" aria-label="Objective outcome">
   <div class="line">
     <div class="grow">
@@ -119,6 +126,49 @@
                 <Badge value={r.gate}/>
               </div>
               <small>By {r.authors.map(id=>ws.name(id)).join(', ')} · {r.reviews.filter(v=>v.approve).length} approvals</small>
+              {#if r.status==='verified_proposal'}
+                <small>Checks and reviews passed. No integration has been recorded for this proposal.</small>
+              {/if}
+              {#if r.reviews.length || r.validator || r.receipts?.length || r.adopted?.length}
+                <details class="delivery">
+                  <summary>Review and delivery</summary>
+                  {#if r.review_basis}
+                    <p>{r.review_basis==='operators'?'Separate operators required':'Agent-level review'} · Policy {r.policy_epoch} · {label(r.risk??'')} risk</p>
+                  {/if}
+                  {#if r.validator}
+                    <small title={r.validator}>Validation device · {ws.device(r.validator)}</small>
+                  {/if}
+                  {#each r.reviews as vote}
+                    <div class="vote">
+                      <div class="line">
+                        <b>{ws.name(vote.reviewer)}</b>
+                        <span class:amber={!vote.approve||vote.blocking}>{vote.blocking?'Blocking finding':vote.approve?'Approved':'Disagreed'}</span>
+                      </div>
+                      <small>{vote.family?`${vote.family} · `:''}Review weight {(vote.weight/1000).toFixed(2)}×</small>
+                      <p>{vote.reason}</p>
+                    </div>
+                  {/each}
+                  {#each r.receipts??[] as receipt}
+                    <div class="vote">
+                      <b>{receipt.repo} · Merged PR #{receipt.pr}</b>
+                      <div class="runs">
+                        {@render revision(receipt.repo,'Base',receipt.base)}
+                        {@render revision(receipt.repo,'Reviewed',receipt.head)}
+                        {@render revision(receipt.repo,'Merge',receipt.merge)}
+                      </div>
+                    </div>
+                  {/each}
+                  {#each r.adopted??[] as adopted}
+                    <div class="vote">
+                      <b>{adopted.repo} · Accepted local commit</b>
+                      <div class="runs">
+                        {@render revision(adopted.repo,'Base',adopted.base)}
+                        {@render revision(adopted.repo,'Commit',adopted.commit)}
+                      </div>
+                    </div>
+                  {/each}
+                </details>
+              {/if}
               {#if r.target}<p>Target · {r.target}</p>{/if}
               {#if r.verified}<small>Patch and check reports verified on this computer</small>{/if}
               {#if r.problem}<p class="amber">{r.problem}</p>{/if}
@@ -201,7 +251,7 @@
         {:else}<p>No hosted account is assigned here.</p>{/each}
       </details>
       {#if data.status!=='accepted_document'}
-        <small>{data.publication.label} · {data.publication.detail}</small>
+        <small>Current publication settings · {data.publication.label} · {data.publication.detail}</small>
         <small>Deployment is unobserved.</small>
       {/if}
       <div class="runs">
@@ -227,6 +277,10 @@
   .figures small {display:block}
   .text-btn {min-width:0;white-space:normal;text-align:left}
   .result {border-left:2px solid var(--blue);padding-left:13px;margin:12px 0}
+  .delivery {font-size:13px}
+  .delivery small {display:block;margin:5px 0}
+  .vote {padding-top:9px;margin-top:9px;border-top:1px solid var(--border);min-width:0}
+  .revision {display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
   .finding {border-left:2px solid var(--lilac);padding-left:12px}
   .runs {row-gap:4px}
   .comparison {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:12px}

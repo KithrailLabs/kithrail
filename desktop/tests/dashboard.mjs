@@ -119,7 +119,7 @@ try{
   let needsUpdate=checkRestart, canDispatch=checkRestart, restartCount=0;
   const moveProbe=process.env.KITHRAIL_TEST_RELOCATION==='1';
   let needsMove=moveProbe, transferProbe=null, partialProbe=null, failedProbe=null;
-  let validationProbe=null, goalProbe=null, idleProbe, thermalProbe;
+  let validationProbe=null, goalProbe=null, deliveryProbe=null, idleProbe, thermalProbe;
   const movement={id:'pinned-move',from:'/offline/Kithrail.app',to:'/offline/Current/Kithrail.app',models:['qwen3-0.6b-q8']};
   const discovery=process.env.KITHRAIL_TEST_DISCOVERY==='1'?discoveryFixture(rpc):null;
   const providers=process.env.KITHRAIL_TEST_PROVIDERS==='1'?providerFixture(rpc):null;
@@ -160,6 +160,19 @@ try{
       assert(!(await rpc({op:'status'})).projects.some(p=>p.name==='timetable'));
     }
     const reply=await rpc(request);
+    if(deliveryProbe && request.op==='outcome' && request.objective===deliveryProbe.key){
+      // Rendering fixture only. The read-only daemon stays on its original
+      // task with no execution, publisher or sign-in permissions.
+      const {result}=deliveryProbe;
+      reply.status=result.status;
+      const landed=result.status==='integrated';
+      reply.page_counts.attempts=1;
+      reply.page_counts.implementation_tokens=1340;
+      reply.tasks[0].state=landed?'completed':'integration';
+      reply.tasks[0].next=landed?'The project recorded acceptance.':'Check the publisher route and current repository base.';
+      reply.tasks[0].results=[result];
+      reply.tasks[0].total_results=1;
+    }
     if(goalProbe && request.op==='status' && reply.view?.project===goalProbe.project){
       // Compact status omits the full review ballots and pending proof list.
       reply.goal_status[goalProbe.key].observations=goalProbe.runs;
@@ -540,6 +553,52 @@ try{
     assert(caption.y>=boundary.y+boundary.height,'Goal label overlaps the outcome report');
     await report.scrollIntoViewIfNeeded();
     await capture('outcome');
+    const result={candidate:'7'.repeat(64),authors:['8'.repeat(64)],status:'verified_proposal',
+      gate:'approved',current:true,verified:true,missing:0,checks:[],total_checks:0,findings:[],
+      validator:'a'.repeat(64),policy_epoch:4,review_basis:'operators',risk:'routine',
+      reviews:[
+        {reviewer:'b'.repeat(64),family:'Fixture <family>',weight:1250,approve:true,blocking:false,reason:'The destination remains in the output.'},
+        {reviewer:'c'.repeat(64),family:'Fixture',weight:850,approve:true,blocking:false,reason:'The final route preserves the stop order.'}
+      ],receipts:[],adopted:[]};
+    deliveryProbe={key,result};
+    const refresh=()=>report.getByRole('button',{name:'Refresh evidence'}).click();
+    await refresh();
+    await report.getByText(/No integration has been recorded/).waitFor();
+    await report.getByText('Review and delivery',{exact:true}).click();
+    await report.getByText('Separate operators required · Policy 4 · Routine risk').waitFor();
+    await report.getByText(/Validation device · aaaaaaaa/).waitFor();
+    await report.getByText('Fixture <family> · Review weight 1.25×').waitFor();
+    assert.equal(await report.locator('family').count(),0);
+    await report.getByText('The final route preserves the stop order.').waitFor();
+    assert.equal(await report.getByText(/Merged PR/).count(),0);
+    const base='1'.repeat(40),head='2'.repeat(40),merge='3'.repeat(40);
+    result.status='integrated';
+    result.gate='published';
+    result.receipts=[{repo:'timetable',pr:26,base,head,merge}];
+    await refresh();
+    await report.getByText('timetable · Merged PR #26').waitFor();
+    for(const [role,id] of [['Base',base],['Reviewed',head],['Merge',merge]]){
+      const copy=report.getByRole('button',{name:`Copy timetable ${role} ${id}`,exact:true});
+      assert.equal(await copy.getAttribute('title'),id);
+    }
+    assert.equal(await report.getByText(/No integration has been recorded/).count(),0);
+    await report.getByText(/Current publication settings · Proposals only/).waitFor();
+    await report.getByText('Deployment is unobserved.').waitFor();
+    await fit();
+    if(output){
+      await page.locator('.toast').waitFor({state:'hidden'});
+      await report.getByText('timetable · Merged PR #26').scrollIntoViewIfNeeded();
+      await capture('outcome-delivery');
+    }
+    result.receipts=[];
+    result.gate='adopted';
+    result.review_basis='agents';
+    result.adopted=[{repo:'timetable',base,commit:head,tree:merge}];
+    await refresh();
+    await report.getByText('timetable · Accepted local commit').waitFor();
+    await report.getByText(/Agent-level review/).waitFor();
+    assert.equal(await report.getByText(/Merged PR/).count(),0);
+    deliveryProbe=null;
     await report.getByRole('button',{name:'Close report'}).click();
     await page.locator('button.task-card').filter({hasText:'Shorten the timetable.'}).click();
     await dialog().getByText(/On the final combined change only/).waitFor();

@@ -123,6 +123,51 @@ pub(super) fn verify_tree(repo: &Path, forge: &Fixture) -> Result<()> {
     Ok(())
 }
 
+/// Report the bounded diagnostic the next writer actually sees. Do not
+/// print the prompt, model response, or the contents of the checkout.
+pub(super) fn report_failures(node: &Runtime, v: &View, seen: &mut BTreeSet<Id>) {
+    for c in v.candidates.values().filter(|c| c.failed_evaluation()) {
+        if seen.contains(&c.id) {
+            continue;
+        }
+        let Some(task) = v.tasks.get(&c.task) else {
+            continue;
+        };
+        let findings = node.previous_findings(v, task);
+        if findings.is_empty() {
+            continue;
+        }
+        seen.insert(c.id.clone());
+        let levels = node.load_change(v, c).ok().and_then(|changes| {
+            let [change] = changes.changes.as_slice() else {
+                return None;
+            };
+            if change.path != FILE {
+                return None;
+            }
+            let bytes = change.bytes().ok()??;
+            let text = std::str::from_utf8(&bytes).ok()?;
+            Some(
+                ["Directed", "Dependency", "Improvement", "Evolution"].map(|priority| {
+                    let prefix = format!("Priority::{priority} => ");
+                    text.lines().find_map(|s| {
+                        s.trim()
+                            .strip_prefix(&prefix)?
+                            .strip_suffix(',')?
+                            .parse::<u64>()
+                            .ok()
+                    })
+                }),
+            )
+        });
+        println!(
+            "Scheduler rejection {}. Levels (directed, dependency, improvement, evolution) {levels:?}. Last correction evidence: {:?}",
+            seen.len(),
+            findings.first()
+        );
+    }
+}
+
 #[test]
 fn scheduler_repair_limits_the_edit_to_the_named_function() -> Result<()> {
     let source = include_str!("../../../../scheduler/src/priority.rs");

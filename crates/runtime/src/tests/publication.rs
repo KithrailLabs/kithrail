@@ -4,7 +4,7 @@
 use super::*;
 use kithrail_project::ChangeSet;
 use kithrail_publisher::{Enrollment, Forge, Protection, Status};
-use std::{fs, sync::atomic::AtomicUsize};
+use std::{collections::BTreeSet, fs, sync::atomic::AtomicUsize};
 mod scheduler_repair;
 
 pub(crate) struct Fixture {
@@ -573,6 +573,7 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
         }).await?; }
         let mut last=String::new();
         let mut shown=false;
+        let mut diagnosed=BTreeSet::new();
         loop {
             let status=rt.control(Control::Status{project:Some(project.clone()),focus:None}).await?;
             let jobs=status["jobs"].as_array().unwrap().iter().map(|j|j["label"].as_str().unwrap_or("unknown")).collect::<Vec<_>>();
@@ -580,6 +581,11 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
             let line=format!("{} agents {jobs:?} peers {remote:?} {} {} {} {}",status["view"]["agents"].as_object().unwrap().len(),status["states"],status["gates"],status["blocked"],status["waiting"]);
             if line!=last {println!("{}s {line}",start.elapsed().as_secs());last=line;}
             let v=rt.db.view(&project)?;
+            if repair {
+                scheduler_repair::report_failures(rt,&v,&mut diagnosed);
+            }
+            ensure!(!v.tasks.values().any(|task| task.question.is_some()),
+                "the unattended exercise stopped for guidance");
             if own_source && !shown && let Some(t)=v.tasks.values().next(){
                 println!("Issue plan requires {} s, {} MiB and {} tokens. Guest limit {} s",t.work.needs.seconds,t.work.needs.ram_mib,t.work.needs.tokens,rt.settings().vm.unwrap().limits.seconds);
                 shown=true;
@@ -603,7 +609,7 @@ async fn automatic_exercise(scenario: Scenario) -> Result<()> {
                     ensure!(matches!(v.origins.get(&v.tasks[&c.task].objective),Some(Origin::Github{issue}) if issue.number==1)
                         && v.intake_count(true)==0 && v.intake_count(false)<=1, "unexpected source or repeated follow-up");
                 } else {ensure!(v.tasks.len()==1,"unexpected extra task");}
-                let mut proofs=std::collections::BTreeSet::new();
+                let mut proofs=BTreeSet::new();
                 for checks in std::iter::once(&c.checks).chain(c.reviews.values().map(|r|&r.reruns)) {
                     let result=checks.iter().find(|s|s.check==v.spec.checks[0].name && s.passed).context("missing independent test result")?;
                     if own_source {
@@ -660,10 +666,10 @@ async fn verify_consensus(
     peers: &[Arc<Runtime>],
     v: &View,
     c: &Candidate,
-    proofs: &std::collections::BTreeSet<&Id>,
+    proofs: &BTreeSet<&Id>,
 ) -> Result<()> {
     let publisher = &peers[0];
-    let reviewer_nodes: std::collections::BTreeSet<_> = c
+    let reviewer_nodes: BTreeSet<_> = c
         .reviews
         .keys()
         .map(|id| v.agents[id].node.clone())

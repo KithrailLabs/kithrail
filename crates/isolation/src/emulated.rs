@@ -17,8 +17,64 @@ fn variable(key: &str) -> Result<PathBuf> {
     );
     Ok(path)
 }
+// On rare TCG starts Linux stalls during early clock calibration. Never
+// repeat a request, accept a partial greeting, or extend a suite's deadline.
+fn retry_clock_stall(console: &Path, first: bool, greeting: &[u8]) -> bool {
+    if !first || !greeting.is_empty() {
+        return false;
+    }
+    const LIMIT: u64 = 16 * 1024;
+    let Ok(file) = std::fs::File::open(console) else {
+        return false;
+    };
+    let mut log = String::new();
+    if !matches!(file.take(LIMIT + 1).read_to_string(&mut log), Ok(n) if n as u64 <= LIMIT) {
+        return false;
+    }
+    let mut lines = log.lines().rev();
+    lines.next() == Some("[    0.000000] tsc: No reference (HPET/PMTIMER) available")
+        && lines.next() == Some("[    0.000000] tsc: Unable to calibrate against PIT")
+}
+
+#[test]
+fn retry_only_a_confirmed_pre_channel_clock_stall_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let console = dir.path().join("console.log");
+    let stall = "[    0.000000] tsc: Unable to calibrate against PIT\r\n\
+                 [    0.000000] tsc: No reference (HPET/PMTIMER) available\r\n";
+    assert!(!retry_clock_stall(&console, true, b""));
+    std::fs::write(&console, format!("earlycon\r\n{stall}"))?;
+    assert!(retry_clock_stall(&console, true, b""));
+    assert!(!retry_clock_stall(&console, false, b""));
+    assert!(!retry_clock_stall(&console, true, b"\0"));
+    assert!(!retry_clock_stall(&console, true, b"KITHRAIL"));
+    for other in [
+        stall.lines().last().unwrap().to_owned(),
+        format!("{stall}kernel panic\n"),
+        stall.replace("0.000000", "1.000000"),
+        format!("{}\n{stall}", "x".repeat(16 * 1024)),
+    ] {
+        std::fs::write(&console, other)?;
+        assert!(!retry_clock_stall(&console, true, b""));
+    }
+    Ok(())
+}
+
 async fn boot(suite: &str) -> Result<Session> {
+    if let Some(session) = boot_once(suite, true).await? {
+        return Ok(session);
+    }
+    eprintln!(
+        "TCG stalled during clock calibration before the fixture greeting. Starting one fresh guest."
+    );
+    boot_once(suite, false)
+        .await?
+        .context("guest did not start")
+}
+
+async fn boot_once(suite: &str, first: bool) -> Result<Option<Session>> {
     let work = variable("KITHRAIL_GAME_PROBE")?;
+    let console = work.join("console.log");
     let tools = variable("KITHRAIL_X86_TOOLS")?;
     let dir = tempfile::Builder::new().prefix("tcg-").tempdir_in(&work)?;
     let guard = lifecycle::guard(dir.path())?;
@@ -47,7 +103,7 @@ async fn boot(suite: &str) -> Result<Session> {
         .current_dir(dir.path()).kill_on_drop(true)
         .args(["-machine","microvm,acpi=on,auto-kernel-cmdline=on","-accel","tcg","-cpu","max","-smp",cpus,
             "-m",&memory_mib.to_string(),"-no-reboot","-display","none","-nodefaults","-nic","none","-monitor","none"])
-        .arg("-serial").arg(format!("file:{}",work.join("console.log").display()))
+        .arg("-serial").arg(format!("file:{}",console.display()))
         .arg("-kernel").arg(work.join("vmlinuz-virt"))
         .arg("-initrd").arg(work.join("boot.gz"))
         .arg("-append").arg(format!("console=ttyS0 earlycon=uart,io,0x3f8,115200 loglevel=6 panic=1 random.trust_cpu=on pci=off ipv6.disable=1 rdinit=/test-init kithrail.key={} kithrail.pids=512 kithrail.layer=1",hex::encode(key)))
@@ -57,13 +113,25 @@ async fn boot(suite: &str) -> Result<Session> {
                "-device","virtserialport,chardev=worker,name=fixture,nr=1"])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
     const GREETING: &[u8] = b"KITHRAIL-TCG-1\n";
-    let mut ready = [0; GREETING.len()];
-    tokio::time::timeout(
-        Duration::from_secs(150),
-        proc.stdout.as_mut().unwrap().read_exact(&mut ready),
-    )
-    .await
-    .context("guest boot timed out before opening the fixture channel")??;
+    let mut ready = Vec::with_capacity(GREETING.len());
+    let mut relay = proc
+        .stdout
+        .as_mut()
+        .context("missing fixture output")?
+        .take(GREETING.len() as u64);
+    match tokio::time::timeout(Duration::from_secs(150), relay.read_to_end(&mut ready)).await {
+        Ok(result) => {
+            result?;
+        }
+        Err(_) => {
+            proc.kill().await.context("reaping timed-out test guest")?;
+            if retry_clock_stall(&console, first, &ready) {
+                std::fs::rename(&console, work.join("clock-stall.log"))?;
+                return Ok(None);
+            }
+            bail!("guest boot timed out before opening the fixture channel");
+        }
+    }
     ensure!(ready == GREETING, "wrong fixture relay");
     println!("Fixture channel ready");
     let mut session = Session {
@@ -87,7 +155,7 @@ async fn boot(suite: &str) -> Result<Session> {
         "unexpected worker"
     );
     println!("Guest architecture and identity verified");
-    Ok(session)
+    Ok(Some(session))
 }
 
 fn save_capture(path: &Path, image: &[u8]) -> Result<()> {

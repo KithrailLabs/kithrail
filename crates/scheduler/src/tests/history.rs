@@ -97,6 +97,40 @@ fn changing_the_project_does_not_erase_a_measured_failure() {
 }
 
 #[test]
+fn one_point_at_the_review_threshold_changes_the_gate_and_failure_history() {
+    // The desktop exercises these same two panels. Displaying 0.999 and
+    // 1.001 as 1.00 would make the two decisions look identical.
+    for (first, gate) in [(1000, Gate::Rejected), (1001, Gate::Approved)] {
+        let (mut v, a) = recorded();
+        let c = v.candidates.get_mut("c").unwrap();
+        c.checks[0].passed = true;
+        for (id, weight, approve) in [("a", first, true), ("b", 999, true), ("c", 1000, false)] {
+            c.weights.insert(id.to_string(), weight);
+            c.reviews.insert(
+                id.to_string(),
+                Vote {
+                    reviewer: id.to_string(),
+                    weight,
+                    approve,
+                    evidence: if approve {
+                        "Stop order verified"
+                    } else {
+                        "Route labels are harder to read"
+                    }
+                    .into(),
+                    ..vote(false)
+                },
+            );
+        }
+        assert_eq!(c.gate(v.epoch, &v.spec), gate);
+        assert_eq!(
+            experience(&v, &a, None).personal.rejected,
+            if gate == Gate::Rejected { 1 } else { 0 }
+        );
+    }
+}
+
+#[test]
 fn only_conclusive_rejections_survive_policy_changes() {
     let (mut v, a) = recorded();
     let c = v.candidates.get_mut("c").unwrap();

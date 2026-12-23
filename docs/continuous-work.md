@@ -61,6 +61,8 @@ Make the answer self-contained. A reviewer receives it without the question or t
 
 ## Let accepted changes advance the project
 
+Two approvals can still fall short. In a routine three-person review, approval weights of 1.000 and 0.999 against a dissenting weight of 1.000 give 1.999 of 2.999. The two-thirds threshold requires 2.000 at that total. **Reviews** and **Review and delivery** show all three decimal places. Any blocking finding prevents approval regardless of the total. These weights come from the project's recorded review history. A contribution balance cannot change the vote.
+
 On **Task board**, select the objective and choose **Check outcome**. Expand **Review and delivery** on a proposal to see the validation device, the rule for reviewer independence when the proposal was made, each recorded vote and an excerpt of its reasoning. A newer policy cannot turn earlier agent reviews into separate operator reviews. Select a revision to copy its full Git ID. A merge receipt includes the pull request, reviewed head and merge commit. An accepted local commit has its own record. Neither record establishes deployment.
 
 In proposal mode, inspect the patch, commit it through your authorized workflow and verify the resulting commits in **Reviews**. Until then the proposal is awaiting integration. An imported issue consumes its slot until its work is accepted, dismissed or cancelled.

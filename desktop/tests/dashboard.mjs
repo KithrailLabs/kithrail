@@ -168,8 +168,11 @@ try{
       const landed=result.status==='integrated';
       reply.page_counts.attempts=1;
       reply.page_counts.implementation_tokens=1340;
-      reply.tasks[0].state=landed?'completed':'integration';
-      reply.tasks[0].next=landed?'The project recorded acceptance.':'Check the publisher route and current repository base.';
+      const progress=landed?['completed','The project recorded acceptance.']
+        :result.gate==='rejected'?['rejected','Review the findings.']
+        :result.gate==='review'?['review','Awaiting independent review.']
+        :['integration','Check the publisher route and current repository base.'];
+      [reply.tasks[0].state,reply.tasks[0].next]=progress;
       reply.tasks[0].results=[result];
       reply.tasks[0].total_results=1;
     }
@@ -557,8 +560,9 @@ try{
       gate:'approved',current:true,verified:true,missing:0,checks:[],total_checks:0,findings:[],
       validator:'a'.repeat(64),policy_epoch:4,review_basis:'operators',risk:'routine',
       reviews:[
-        {reviewer:'b'.repeat(64),family:'Fixture <family>',weight:1250,approve:true,blocking:false,reason:'The destination remains in the output.'},
-        {reviewer:'c'.repeat(64),family:'Fixture',weight:850,approve:true,blocking:false,reason:'The final route preserves the stop order.'}
+        {reviewer:'b'.repeat(64),family:'Fixture <family>',weight:1001,approve:true,blocking:false,reason:'The destination remains in the output.'},
+        {reviewer:'c'.repeat(64),family:'Fixture',weight:999,approve:true,blocking:false,reason:'The final route preserves the stop order.'},
+        {reviewer:'d'.repeat(64),family:'Fixture',weight:1000,approve:false,blocking:false,reason:'The long route labels are harder to read.'}
       ],receipts:[],adopted:[]};
     deliveryProbe={key,result};
     const refresh=()=>report.getByRole('button',{name:'Refresh evidence'}).click();
@@ -567,7 +571,11 @@ try{
     await report.getByText('Review and delivery',{exact:true}).click();
     await report.getByText('Separate operators required · Policy 4 · Routine risk').waitFor();
     await report.getByText(/Validation device · aaaaaaaa/).waitFor();
-    await report.getByText('Fixture <family> · Review weight 1.25×').waitFor();
+    await report.getByText('Fixture <family> · Review weight 1.001×').waitFor();
+    await report.getByText('Fixture · Review weight 0.999×').waitFor();
+    await report.getByText('Approval weight 2.000 of 3.000').waitFor();
+    await report.getByText(/two thirds of the weight \(2\.000\)/).waitFor();
+    assert.equal(await report.getByText(/fell short by/).count(),0);
     assert.equal(await report.locator('family').count(),0);
     await report.getByText('The final route preserves the stop order.').waitFor();
     assert.equal(await report.getByText(/Merged PR/).count(),0);
@@ -598,6 +606,38 @@ try{
     await report.getByText('timetable · Accepted local commit').waitFor();
     await report.getByText(/Agent-level review/).waitFor();
     assert.equal(await report.getByText(/Merged PR/).count(),0);
+    // A different candidate is one point short. All three votes previously
+    // appeared as 1.00 even though their recorded weights differ.
+    const close={...result,candidate:'6'.repeat(64),gate:'rejected',status:'rejected',verified:false,adopted:[],
+      reviews:result.reviews.map((vote,i)=>i===0?{...vote,weight:1000}:vote)};
+    deliveryProbe={key,result:close};
+    await refresh();
+    await report.getByText(/Rejected · 66666666/).waitFor();
+    await report.getByText('Review and delivery',{exact:true}).click();
+    await report.getByText('Approval weight 1.999 of 2.999').waitFor();
+    await report.getByText(/two thirds of the weight \(2\.000\)/).waitFor();
+    await report.getByText('Approval weight fell short by 0.001.').waitFor();
+    await report.getByText(/2 of 3 reviewers approved/).waitFor();
+    assert.equal(await report.getByText(/Accepted local commit/).count(),0);
+    await fit();
+    if(output){
+      await report.getByRole('group',{name:'Routine review totals'}).scrollIntoViewIfNeeded();
+      await capture('outcome-close-vote');
+    }
+    close.reviews[2]={...close.reviews[2],blocking:true};
+    await refresh();
+    await report.getByText('A blocking finding prevents approval.').waitFor();
+    assert.equal(await report.getByText(/fell short by/).count(),0);
+    close.risk='high';
+    await refresh();
+    await report.getByText(/High risk/).waitFor();
+    await report.getByText(/Requires unanimous approval/).waitFor();
+    assert.equal(await report.getByRole('group',{name:'Routine review totals'}).count(),0);
+    deliveryProbe={key,result:{...close,risk:'routine',gate:'review',status:'pending',reviews:close.reviews.slice(0,1)}};
+    await refresh();
+    await report.getByText(/· One approval$/).waitFor();
+    await report.getByText(/two thirds of the final weight/).waitFor();
+    assert.equal(await report.getByText(/fell short by/).count(),0);
     deliveryProbe=null;
     await report.getByRole('button',{name:'Close report'}).click();
     await page.locator('button.task-card').filter({hasText:'Shorten the timetable.'}).click();

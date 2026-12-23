@@ -435,6 +435,8 @@ export const label = (s:string) => s.replace(/_/g,' ').replace(/^./, c => c.toUp
 export const ratio = (v:number,max:number) => max > 0 ? Math.min(100,Math.round(v*100/max)) : 0;
 export const rate = (v:number,max:number) => max > 0 ? ratio(v,max)+'%' : '—';
 export const number = (v:number) => Intl.NumberFormat().format(v);
+// Stored as thousandths. Rounding to hundredths can hide a deciding vote.
+export const reviewWeight = (points:number) => (points/1000).toFixed(3);
 export function size(bytes:number) {
   if (bytes < 1024) return bytes+' B';
   const n=Math.min(4,Math.floor(Math.log(bytes)/Math.log(1024)));

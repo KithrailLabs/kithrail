@@ -1,6 +1,7 @@
 <script lang="ts">
   import {ArrowUpRight, Copy, FileCheck2, RotateCw} from '@lucide/svelte';
-  import {elapsed,label,number,request,short,type ExternalCommit} from './client';
+  import {elapsed,label,number,request,reviewWeight,short,type ExternalCommit} from './client';
+  import ReviewTally from './ReviewTally.svelte';
   import type {Desk} from './workspace.svelte';
   import Badge from './Badge.svelte';
 
@@ -25,6 +26,11 @@
     local_allowances:{provider:string;remaining:number;directed:number;estimated:boolean;cap_micros:number;
       billed_micros:number;held_micros:number;open:number}[];
     decisions:{id:string;title:string;current:boolean;text:string}[]};
+  function approvalCount({reviews}:Result){
+    if(!reviews.length)return 'No reviews yet';
+    if(reviews.length===1)return reviews[0].approve?'One approval':'One review without approval';
+    return `${reviews.filter(v=>v.approve).length} of ${reviews.length} reviewers approved`;
+  }
   let {ws,objective}:Desk & {objective:string}=$props();
   let d=$derived(ws.data!);
   let data=$state<Summary>();
@@ -125,7 +131,7 @@
                 </button>
                 <Badge value={r.gate}/>
               </div>
-              <small>By {r.authors.map(id=>ws.name(id)).join(', ')} · {r.reviews.filter(v=>v.approve).length} approvals</small>
+              <small>By {r.authors.map(id=>ws.name(id)).join(', ')} · {approvalCount(r)}</small>
               {#if r.status==='verified_proposal'}
                 <small>Checks and reviews passed. No integration has been recorded for this proposal.</small>
               {/if}
@@ -138,13 +144,14 @@
                   {#if r.validator}
                     <small title={r.validator}>Validation device · {ws.device(r.validator)}</small>
                   {/if}
+                  <ReviewTally risk={r.risk} votes={r.reviews}/>
                   {#each r.reviews as vote}
                     <div class="vote">
                       <div class="line">
                         <b>{ws.name(vote.reviewer)}</b>
                         <span class:amber={!vote.approve||vote.blocking}>{vote.blocking?'Blocking finding':vote.approve?'Approved':'Disagreed'}</span>
                       </div>
-                      <small>{vote.family?`${vote.family} · `:''}Review weight {(vote.weight/1000).toFixed(2)}×</small>
+                      <small>{vote.family?`${vote.family} · `:''}Review weight {reviewWeight(vote.weight)}×</small>
                       <p>{vote.reason}</p>
                     </div>
                   {/each}

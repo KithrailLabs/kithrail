@@ -1,7 +1,8 @@
 <script lang="ts">
   import WorkSource from './WorkSource.svelte';
   import { untrack, onMount } from 'svelte';
-  import { request, short, number, elapsed, resumeLabel, type Note } from './client';
+  import { request, short, number, elapsed, resumeLabel, reviewWeight, type Note } from './client';
+  import ReviewTally from './ReviewTally.svelte';
   import { Download, FileText, ChevronRight, Copy, MessageCircle, LifeBuoy, ShieldCheck, CheckCircle2, CircleAlert, LoaderCircle } from '@lucide/svelte';
   import type {Desk} from './workspace.svelte';
   import DecisionStatus from './DecisionStatus.svelte';
@@ -362,10 +363,11 @@
           {/if}
         </div>
       {/if}
+      <ReviewTally risk={candidate.risk} votes={Object.values(candidate.reviews)}/>
       {#each Object.values(candidate.reviews) as vote}
         {@const voter=view?.agents[vote.reviewer]}
         {@const sample=d.bindings.find(b=>b.agent===vote.reviewer&&b.provider==='local')?.review_benchmark}
-        <div class="item"><div class="row"><strong>{ws.name(vote.reviewer)}</strong><small>{vote.family} · {(vote.weight/1000).toFixed(2)}×</small>
+        <div class="item"><div class="row"><strong>{ws.name(vote.reviewer)}</strong><small>{vote.family} · {reviewWeight(vote.weight)}×</small>
           <Badge value={vote.approve?'approved':vote.blocking?'rejected':'suspended'}
             text={vote.blocking?'Blocking':vote.approve?undefined:'No approval'}/></div>
           {#if voter}<small class="muted" title={vote.reviewer}>{voter.model} · {ws.device(voter.node)}</small>{/if}

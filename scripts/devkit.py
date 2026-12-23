@@ -6,6 +6,7 @@ package installation scripts nor programs from the guest payload.
 """
 import argparse
 import gzip
+import http.client
 import io
 import json
 import os
@@ -14,6 +15,9 @@ from pathlib import Path, PurePosixPath
 import shutil
 import tarfile
 import tempfile
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 from build_tools import create_lock, require, sha
@@ -21,28 +25,63 @@ from build_tools import create_lock, require, sha
 LOCK = Path(__file__).resolve().parents[1] / "packaging/devkit-lock.json"
 ALPINE = "https://dl-cdn.alpinelinux.org/alpine/v3.23"
 RUST = "1.99.1"
+USER_AGENT = "Kithrail-Devkit/1 (+https://github.com/KithrailLabs/kithrail)"
+
+
+def download(cache, url, path, digest, maximum):
+    # Only the approved source and filename belong in a public log. A
+    # redirect, response body or error reason may carry signed parameters.
+    source = f"{urllib.parse.urlsplit(url).hostname}/{path.name}"
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    for attempt in range(3):
+        delay = 2 ** attempt
+        try:
+            with tempfile.TemporaryDirectory(dir=cache) as scratch:
+                dest = Path(scratch) / "download"
+                with urllib.request.urlopen(request, timeout=180) as reader, dest.open("xb") as out:
+                    while data := reader.read(1024 * 1024):
+                        require(out.tell() + len(data) <= maximum, "Download exceeds limit for " + source)
+                        out.write(data)
+                require(sha(dest) == digest, "Hash mismatch for " + source)
+                os.link(dest, path)
+                return
+        except urllib.error.HTTPError as error:
+            error.close()
+            reason = f"HTTP {error.code}"
+            retry = error.code in (408, 429, 500, 502, 503, 504)
+            wait = (error.headers or {}).get("Retry-After")
+            if wait is not None:
+                # Never retry sooner than requested. Let a future invocation
+                # handle a long or date-based delay.
+                if re.fullmatch(r"[0-9]{1,2}", wait) and int(wait) <= 30:
+                    delay = max(delay, int(wait))
+                else:
+                    retry = False
+        except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.IncompleteRead) as error:
+            cause = error.reason if isinstance(error, urllib.error.URLError) else error
+            reason = type(cause).__name__
+            retry = isinstance(cause, (ConnectionError, TimeoutError, http.client.IncompleteRead))
+        message = f"Could not fetch {source} ({reason})"
+        if not retry or attempt == 2:
+            raise RuntimeError(message) from None
+        print(f"{message}. Retrying in {delay}s.", flush=True)
+        time.sleep(delay)
 
 
 def get(cache, url, digest, maximum, offline):
     name = url.rsplit("/",1)[-1]
-    require(name and name not in [".",".."] and url.startswith((ALPINE+"/","https://static.rust-lang.org/dist/",
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._%+~-]*",name) and "?" not in url and "#" not in url
+            and url.startswith((ALPINE+"/","https://static.rust-lang.org/dist/",
             "https://deb.debian.org/debian/pool/","https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/",
             "https://download.blender.org/release/Blender5.1/")),
             "Unapproved package source")
     path=cache/name
     cache.mkdir(parents=True,exist_ok=True)
-    if not path.exists():
+    if not os.path.lexists(path):
         require(not offline,"Missing cached tool "+name)
         print("Downloading",name,flush=True)
-        with urllib.request.urlopen(url,timeout=180) as reader, tempfile.TemporaryDirectory(dir=cache) as scratch:
-            dest=Path(scratch)/"download"
-            with dest.open("xb") as out:
-                while data:=reader.read(1024*1024):
-                    require(out.tell()+len(data)<=maximum,"Download exceeds limit")
-                    out.write(data)
-            require(sha(dest)==digest,"Hash mismatch for "+name)
-            os.link(dest,path)
-    require(path.is_file() and not path.is_symlink() and path.stat().st_size<=maximum and sha(path)==digest,
+        download(cache,url,path,digest,maximum)
+    require(not path.is_symlink() and path.is_file() and path.stat().st_size<=maximum and sha(path)==digest,
             "Invalid cached package "+name)
     return path
 

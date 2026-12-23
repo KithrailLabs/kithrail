@@ -52,6 +52,12 @@ Seven examples exercise known good and defective implementations. The [five-peer
 
 Pull requests, self-hosted runners and other repositories skip this step. Use the [Linux installation procedure](operations.md#linux-host-setup) to qualify the actual worker separately.
 
+### When a guest tool cannot be downloaded
+
+The [tool downloader](../scripts/devkit.py) fetches several locked packages concurrently. The last filename printed can belong to a different request. Use the original host, filename and status in `Could not fetch` to identify the failed request. Redirect parameters and response bodies stay out of the log.
+
+Connection interruptions, HTTP 408, 429 and selected server errors allow at most three attempts in total. Each attempt starts with an empty temporary file. Long or date-based retry instructions end this run. Access refusals, certificate failures, oversize files and incorrect hashes stop the download. The cache accepts a file only after its size and SHA-256 pass. If preparation fails, the runner has no new guest result. Keep the pin and the VM checks in place while investigating.
+
 ## What a passing job means
 
 These are development builds. The jobs do not sign or distribute packages, run model generation, start a desktop session or require hardware virtualization. The tests use no provider accounts. Use the [release checks](verification.md#stable-release-gates) before distributing builds.

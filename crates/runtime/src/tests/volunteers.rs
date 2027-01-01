@@ -1,6 +1,8 @@
 use super::*;
 use kithrail_project::{ChangeSet, Edit, Proposal};
 
+mod included;
+
 pub(super) fn reading(idle: u64) -> Health {
     Health {
         os: std::env::consts::OS.into(),
@@ -11,6 +13,14 @@ pub(super) fn reading(idle: u64) -> Health {
         on_ac: Some(true),
         idle_secs: Some(idle),
         ..Default::default()
+    }
+}
+
+// These guest fixtures drive the scheduler without the background monitor.
+// Keep supplying the chosen idle condition until the test changes it.
+pub(super) fn sample_while_idle(rt: &Runtime, idle: u64) {
+    if now() > rt.state.lock().sampled_at {
+        rt.pressure(reading(idle));
     }
 }
 
@@ -182,20 +192,37 @@ struct Scenario {
 }
 
 async fn scenario() -> Result<Scenario> {
+    scenario_for(Control::CreateExample).await
+}
+
+async fn scenario_for(example: Control) -> Result<Scenario> {
+    scenario_with_peer(example, None).await
+}
+
+async fn scenario_with_peer(example: Control, extra: Option<&Runtime>) -> Result<Scenario> {
     let root = tempfile::tempdir()?;
     let host = node(root.path(), "owner")?;
     let first = node(root.path(), "first")?;
     let next = node(root.path(), "next")?;
-    let info = host.control(Control::CreateExample).await?;
+    let team = matches!(&example, Control::CreateTeamExample { .. });
+    let info = host.control(example).await?;
     let p = info["project"].as_str().unwrap();
+    if team {
+        assert!(host.db.view(p)?.paused);
+        host.db.append(p, Action::Pause { paused: false })?;
+    }
     join(&host, &first, p)?;
     join(&host, &next, p)?;
+    if let Some(peer) = extra {
+        join(&host, peer, p)?;
+    }
     let db = &host.db;
     let v = db.view(p)?;
     let author = prompts::agent(
         &local(p, &["implement"]),
         &db.identity().id(),
         Profile {
+            personality: None,
             name: "Fixture Author".into(),
             presentation: "neutral".into(),
             avatar: Default::default(),
@@ -379,6 +406,7 @@ async fn volunteer_preemption_handoff_and_restart() -> Result<()> {
     next.dispatch()?;
     tokio::time::timeout(Duration::from_secs(90), async {
         while !next.state.lock().jobs.is_empty() {
+            sample_while_idle(&next, 800);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -450,6 +478,7 @@ async fn finish_job(rt: &Arc<Runtime>) -> Result<()> {
     rt.dispatch()?;
     tokio::time::timeout(Duration::from_secs(450), async {
         while !rt.state.lock().jobs.is_empty() {
+            sample_while_idle(rt, 900);
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
@@ -595,6 +624,7 @@ async fn return_during_streamed_review_hands_off_without_partial_vote() -> Resul
 
 struct ReviewProbe {
     binding: Binding,
+    problem: prompts::ReviewProblem,
     calls: AtomicU64,
     guided: AtomicU64,
     pause_on_retry: std::sync::atomic::AtomicBool,
@@ -610,14 +640,14 @@ impl Provider for ReviewProbe {
         &self,
         p: &Prompt,
         cancel: &CancellationToken,
-        _: Stream,
+        stream: Stream,
     ) -> Result<Completion> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         ensure!(
             p.prompt.contains("boarding.py"),
             "expected a blind code review"
         );
-        if p.system.contains(prompts::ReviewProblem::Length.guidance()) {
+        if p.system.contains(self.problem.guidance()) {
             self.guided.fetch_add(1, Ordering::SeqCst);
             if self.pause_on_retry.load(Ordering::SeqCst) {
                 cancel.cancel();
@@ -627,6 +657,14 @@ impl Provider for ReviewProbe {
         let text = if self.grounded {
             json!({"verdict":"approve","source_line":1,"evidence":
                 "The return expression now checks for an open door and available capacity before letting a waiting passenger board a stopped train at that station."})
+        } else if self.problem == prompts::ReviewProblem::Format {
+            // Real adapters report usage even when the completed response
+            // subsequently fails their structured-output check.
+            stream(Update::Usage {
+                input: 44,
+                output: 42,
+            });
+            return Err(kithrail_providers::InvalidOutput.into());
         } else {
             json!({"verdict":"approve","source_line":0,"evidence":"looks good"})
         };
@@ -641,8 +679,18 @@ impl Provider for ReviewProbe {
 }
 
 fn probe(rt: &Runtime, name: &str, grounded: bool) -> Arc<ReviewProbe> {
+    probe_for(rt, name, grounded, prompts::ReviewProblem::Length)
+}
+
+fn probe_for(
+    rt: &Runtime,
+    name: &str,
+    grounded: bool,
+    problem: prompts::ReviewProblem,
+) -> Arc<ReviewProbe> {
     let provider = Arc::new(ReviewProbe {
         binding: rt.settings().bindings[name].clone(),
+        problem,
         calls: AtomicU64::new(0),
         guided: AtomicU64::new(0),
         pause_on_retry: std::sync::atomic::AtomicBool::new(false),
@@ -712,6 +760,7 @@ async fn two_load_interruptions_rotate_only_the_eligible_local_review() -> Resul
                         break;
                     }
                 }
+                sample_while_idle(&first, 900);
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
             Ok::<_, anyhow::Error>(())
@@ -766,6 +815,19 @@ async fn two_load_interruptions_rotate_only_the_eligible_local_review() -> Resul
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "private Linux reruns, a local binding and a scripted interrupted review"]
 async fn restart_after_a_rejected_answer_keeps_only_one_guided_retry() -> Result<()> {
+    use prompts::ReviewProblem::{Format, Length};
+    for (problem, corrected) in [(Length, false), (Format, false), (Format, true)] {
+        resume_review_after_rejection(problem, corrected).await?;
+    }
+    included::review_after_interruption().await?;
+    included::shared_last_call().await?;
+    Ok(())
+}
+
+async fn resume_review_after_rejection(
+    problem: prompts::ReviewProblem,
+    corrected: bool,
+) -> Result<()> {
     let Scenario {
         first,
         next,
@@ -779,7 +841,7 @@ async fn restart_after_a_rejected_answer_keeps_only_one_guided_retry() -> Result
     next.end_offer("Validated")?;
     sync(&next, &first, &p)?;
     let agent = review_offer(&first, &p, false)?;
-    let initial = probe(&first, "local", false);
+    let initial = probe_for(&first, "local", false, problem);
     initial.pause_on_retry.store(true, Ordering::SeqCst);
     finish_job(&first).await?;
     assert_eq!(initial.calls.load(Ordering::SeqCst), 2);
@@ -802,7 +864,7 @@ async fn restart_after_a_rejected_answer_keeps_only_one_guided_retry() -> Result
     };
     let preview = rt.preview_compute(req.clone())?;
     rt.offer_compute(req, preview["approval"].as_str().unwrap())?;
-    let resumed = probe(&rt, "local", false);
+    let resumed = probe_for(&rt, "local", corrected, problem);
     finish_job(&rt).await?;
     assert_eq!(
         resumed.calls.load(Ordering::SeqCst),
@@ -812,9 +874,34 @@ async fn restart_after_a_rejected_answer_keeps_only_one_guided_retry() -> Result
     );
     assert_eq!(resumed.guided.load(Ordering::SeqCst), 1);
     let holds = ReviewHolds::read(&rt.db, &p)?;
-    let token = holds.get(&key, &agent).context("expected a local hold")?;
-    assert!(holds.explanation(token).contains("length limit"));
-    assert!(rt.db.view(&p)?.candidates[&key].reviews.is_empty());
+    let view = rt.db.view(&p)?;
+    let candidate = &view.candidates[&key];
+    if corrected {
+        assert!(holds.get(&key, &agent).is_none());
+        assert_eq!(candidate.reviews.len(), 1);
+        assert!(candidate.reviews[&agent].approve);
+        assert!(!candidate.reviews[&agent].reruns.is_empty());
+        rt.verify(&view, candidate)?;
+    } else {
+        let token = holds.get(&key, &agent).context("expected a local hold")?;
+        assert!(holds.explanation(token).contains(&problem.to_string()));
+        assert!(candidate.reviews.is_empty());
+    }
+    if problem == prompts::ReviewProblem::Format {
+        let usage = rt
+            .db
+            .generation_stats(&p)?
+            .into_iter()
+            .find(|s| s.agent == agent && s.activity == Operation::REVIEWING)
+            .context("missing review usage")?;
+        assert_eq!(
+            (usage.calls, usage.interruptions, usage.unreported),
+            (3, 1, 1)
+        );
+        assert_eq!((usage.input, usage.output), (88, 84));
+        assert_eq!(usage.failures, if corrected { 1 } else { 2 });
+        assert!(rt.db.allowances()?.is_empty());
+    }
     assert!(ReviewHolds::read(&next.db, &p)?.get(&key, &agent).is_none());
     rt.end_offer("Finished")?;
     Ok(())
@@ -823,6 +910,22 @@ async fn restart_after_a_rejected_answer_keeps_only_one_guided_retry() -> Result
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "private Linux checks, two approved local model bindings and scripted review replies"]
 async fn missing_evidence_yields_to_another_model_even_after_restart() -> Result<()> {
+    yield_to_replacement(false).await?;
+    yield_to_replacement(true).await
+}
+
+fn offer_reviewers(rt: &Runtime, p: &str) -> Result<()> {
+    rt.pressure(reading(900));
+    let req = ComputeRequest {
+        review: true,
+        ..request(p)
+    };
+    let preview = rt.preview_compute(req.clone())?;
+    rt.offer_compute(req, preview["approval"].as_str().unwrap())?;
+    Ok(())
+}
+
+async fn yield_to_replacement(capacity: bool) -> Result<()> {
     let Scenario {
         first,
         next,
@@ -835,7 +938,21 @@ async fn missing_evidence_yields_to_another_model_even_after_restart() -> Result
     finish_job(&next).await?;
     next.end_offer("Validated")?;
     sync(&next, &first, &p)?;
-    let agent = review_offer(&first, &p, false)?;
+    let agent = if capacity {
+        // This binding can review 384 bytes per turn. The ordinary boarding
+        // patch fits two such sections, but only one turn is authorized.
+        let mut settings = first.settings();
+        settings.max_generations = 1;
+        let mut small = local(&p, &["review"]);
+        small.context = 2816;
+        let agent = persistence::profile(&first.db, &p, &small)?;
+        settings.bindings.insert(small.id.clone(), small);
+        first.configure(settings)?;
+        offer_reviewers(&first, &p)?;
+        agent
+    } else {
+        review_offer(&first, &p, false)?
+    };
     let weak = probe(&first, "local", false);
     finish_job(&first).await?;
     let token = |rt: &Runtime| -> Result<Id> {
@@ -844,16 +961,24 @@ async fn missing_evidence_yields_to_another_model_even_after_restart() -> Result
         let reason = queue["local"][0]["reason"]
             .as_str()
             .context("missing local reason")?;
-        assert!(reason.contains("length limit"), "{reason}");
+        if capacity {
+            assert!(reason.contains("context"), "{reason}");
+            assert!(reason.contains("another reviewer"), "{reason}");
+            assert!(rt.db.allowances()?.is_empty());
+            assert!(rt.db.generation_stats(&p)?.iter().all(|s| s.calls == 0));
+        } else {
+            assert!(reason.contains("length limit"), "{reason}");
+        }
         assert!(!reason.contains("looks good"));
         Ok(queue["local"][0]["hold"]
             .as_str()
             .context("missing local hold")?
             .to_string())
     };
+    let calls = if capacity { 0 } else { 2 };
     assert_eq!(
         weak.calls.load(Ordering::SeqCst),
-        2,
+        calls,
         "{:?}",
         first.state.lock().feed
     );
@@ -870,7 +995,7 @@ async fn missing_evidence_yields_to_another_model_even_after_restart() -> Result
     let again = token(&first)?;
     assert_ne!(hold, again);
     assert!(first.control(retry(&hold)).await.is_err());
-    assert_eq!(weak.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(weak.calls.load(Ordering::SeqCst), 2 * calls);
     assert!(first.db.view(&p)?.candidates[&key].reviews.is_empty());
     first.end_offer("Restarting")?;
     let who = first.db.identity().clone();
@@ -878,10 +1003,21 @@ async fn missing_evidence_yields_to_another_model_even_after_restart() -> Result
     drop(first);
     let rt = Runtime::new(Store::open(home.join("data"), who)?, home, None)?;
     assert_eq!(token(&rt)?, again);
+    if capacity {
+        assert_eq!(rt.settings().max_generations, 1);
+        offer_reviewers(&rt, &p)?;
+        let reconnected = probe(&rt, "local", false);
+        finish_job(&rt).await?;
+        assert_eq!(reconnected.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(token(&rt)?, again);
+        assert!(rt.db.view(&p)?.candidates[&key].reviews.is_empty());
+        rt.end_offer("Waiting for another reviewer")?;
+    }
     let mut settings = rt.settings();
     let mut b = settings.bindings["local"].clone();
     b.id = "second".into();
     b.model = "qwen3-1.7b-q8".into();
+    b.context = 8192;
     if let Endpoint::Local { worker } = &mut b.endpoint {
         worker.model = b.model.clone();
         worker.weights = std::env::var("KITHRAIL_PLANNER")?.into();
@@ -889,13 +1025,7 @@ async fn missing_evidence_yields_to_another_model_even_after_restart() -> Result
     let second = persistence::profile(&rt.db, &p, &b)?;
     settings.bindings.insert(b.id.clone(), b);
     rt.configure(settings)?;
-    rt.pressure(reading(900));
-    let req = ComputeRequest {
-        review: true,
-        ..request(&p)
-    };
-    let preview = rt.preview_compute(req.clone())?;
-    rt.offer_compute(req, preview["approval"].as_str().unwrap())?;
+    offer_reviewers(&rt, &p)?;
     let held = probe(&rt, "local", false);
     let good = probe(&rt, "second", true);
     finish_job(&rt).await?;
@@ -908,11 +1038,35 @@ async fn missing_evidence_yields_to_another_model_even_after_restart() -> Result
         "{:?}",
         rt.state.lock().feed
     );
+    assert_eq!(candidate.reviews.len(), 1);
     assert!(candidate.reviews[&second].approve);
+    assert!(!candidate.reviews[&second].reruns.is_empty());
     assert!(!candidate.reviews.contains_key(&agent));
     rt.verify(&v, candidate)?;
     sync(&rt, &next, &p)?;
     assert!(ReviewHolds::read(&next.db, &p)?.get(&key, &agent).is_none());
     rt.end_offer("Finished")?;
+    if capacity {
+        // Permit the smaller reviewer to read the complete change across
+        // two sections. Only its own newly completed review may add a vote.
+        rt.control(retry(&again)).await?;
+        let mut settings = rt.settings();
+        settings.max_generations = 2;
+        rt.configure(settings)?;
+        offer_reviewers(&rt, &p)?;
+        let restored = probe(&rt, "local", true);
+        finish_job(&rt).await?;
+        assert_eq!(restored.calls.load(Ordering::SeqCst), 2);
+        let v = rt.db.view(&p)?;
+        let candidate = &v.candidates[&key];
+        assert_eq!(candidate.reviews.len(), 2);
+        let review = &candidate.reviews[&agent];
+        assert!(review.approve && !review.reruns.is_empty());
+        assert!(review.evidence.contains("Section 1 of 2"));
+        assert!(review.evidence.contains("Section 2 of 2"));
+        assert!(rt.db.allowances()?.is_empty());
+        rt.verify(&v, candidate)?;
+        rt.end_offer("Finished")?;
+    }
     Ok(())
 }

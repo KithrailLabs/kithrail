@@ -73,6 +73,24 @@ A single task can be attested as a verified proposal. A multi-task objective req
 
 These files disclose device keys **only in public form**, operator relationships, commitments to work and evidence, findings and voting information. A recipient may correlate them with other records. They omit code, project names, instruction text, raw evidence and provider credentials. Keep the actual proofs on authorized peers and in backups. They are needed to reproduce a finding or contest its credit.
 
+### Funded public tasks on the private testnet
+
+For a single funded [public task](public-work.md#paid-private-test-assignments), save the signed listing with `public-work issue --listing` or `public-work queue --listing`. Share that standalone file privately with the observers. Never send the recipient's invitation envelope to observers or the scheduler.
+
+The owner exports the brief before funding. Use at least four independent trusted operator groups including the owner. The listed author needs an additional group under separate control. This author can sign for their own implementation only. They gain no review, validation or publication rights.
+
+```sh
+kithraild contribution brief PROJECT OBJECTIVE --public-listing "$PRIVATE_DIR/listing.json" --output "$PRIVATE_DIR/brief.json"
+```
+
+After independent validation and review, the publisher records the external adoption. Synchronize the history, then have the owner, author, validator and reviewers each sign the same challenge on their own device with the original listing. Finish before the listing or execution grant expires.
+
+```sh
+kithraild contribution attest PROJECT OBJECTIVE --public-listing "$PRIVATE_DIR/listing.json" --challenge REQUEST --output "$PRIVATE_DIR/observation.json"
+```
+
+The author and validator also export matching candidate receipts. For this route the signed evidence covers the externally adopted commits, the gate is `adopted`, and `repository_receipts` is zero. An approved proposal alone cannot qualify. Dispatch, escrow and payment retain their separate authorization checks.
+
 ## Reproduce the integration test
 
 ```sh

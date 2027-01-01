@@ -57,9 +57,12 @@ impl Runtime {
     pub async fn sync_one(&self, a: &Address) -> Result<usize> {
         let peer = self.peer.as_ref().context("networking disabled")?;
         let guard = PullGuard::start(&self.state, a);
-        let limit = self.state.lock().settings.max_sync_mib;
         let start = std::time::Instant::now();
-        let progress = peer.pull_limited(a, u64::from(limit) * 1048576).await;
+        let progress = peer
+            .pull_controlled(a, || {
+                u64::from(self.state.lock().settings.max_sync_mib) * 1048576
+            })
+            .await;
         let mut inner = self.state.lock();
         let link = inner
             .links

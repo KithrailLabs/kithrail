@@ -251,6 +251,7 @@ impl Runtime {
                     && matches!(b.payment, Payment::Free)
                     && workflow::permitted(&s, &v, b)
                     && a.scoped(b).skills.contains("review")
+                    && self.check_review_dispatch(&v, b, s.max_tokens).is_ok()
                     && workflow::registered(&v, a, b, &workflow::identity(&node, b)).is_some()
                 {
                     reviewers.insert(b.id.clone(), b.model.clone());
@@ -337,8 +338,12 @@ impl Runtime {
         let state = self.state.lock();
         if let Some(offer) = &state.offer {
             let rules = state.execution_rules();
-            let blocked =
-                rules.automatic_guest_blocked(&state.health, now(), offer.scope.request.review);
+            let at = now();
+            let blocked = if state.fresh_reading(at) {
+                rules.automatic_guest_blocked(&state.health, at, offer.scope.request.review)
+            } else {
+                Some(physical::WAITING_FOR_READING)
+            };
             return Ok(
                 json!({"active":offer.active(now()),"summary":offer.summary,"scope":offer.scope,"blocked":blocked}),
             );
@@ -397,6 +402,7 @@ impl Runtime {
         ensure!(
             !job.token.is_cancelled()
                 && !self.stop.is_cancelled()
+                && state.fresh_reading(now())
                 && state
                     .offer
                     .as_ref()

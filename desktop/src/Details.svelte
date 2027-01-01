@@ -106,6 +106,8 @@
 {#snippet validationStatus(key:string)}
   {@const status=d.validation_queue?.[key]}
   {@const peer=ws.peerProgress(key)}
+  {@const risk=view?.candidates[key]?.risk}
+  {@const grouped=!!d.policy?.public_reviews}
   {#if ws.signal}
     <small>Live status unavailable</small>
   {:else if peer}
@@ -117,7 +119,7 @@
     <div class="item">
       <strong class:amber={status.needs_another_device}>{status.reason}</strong>
       {#if status.needs_another_device && !status.remote}
-        <p>Enroll a trusted execution device that did not contribute to this change. Enable candidate checks in its project setup.</p>
+        <p>Enroll a trusted execution device {grouped?'from an eligible operator group separate from all authors':'that did not contribute to this change'}. Enable candidate checks in its project setup.</p>
       {:else if status.remote}
         <small>
           {#if status.remote===1}
@@ -128,8 +130,10 @@
           Each device must allow checks and have the required guest environment.
         </small>
       {/if}
-      {#if status.needs_another_device}
-        <small>Approval also requires three independent reviewers across at least two model families.</small>
+      {#if status.needs_another_device && (risk==='high'||risk==='reserved')}
+        <small>Approval also requires unanimous votes from three independent reviewers across at least two model families.</small>
+      {:else if status.needs_another_device && grouped && risk==='routine'}
+        <small>Routine changes start with two independent reviewers. Each reviewer needs a separate operator group from the authors, validator and other reviewers.</small>
       {/if}
     </div>
   {/if}

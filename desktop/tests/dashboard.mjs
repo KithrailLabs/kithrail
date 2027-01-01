@@ -370,19 +370,28 @@ try{
     if(request.op==='status'&&needsMove&&!needsUpdate)reply.relocation=movement;
     // Display-only fixture. The daemon independently tests both devices'
     // permissions and rejects a validation signed by the authoring device.
+    if(validationProbe?.routine && request.op==='recap'){
+      const item=reply.items.find(row=>row.project===validationProbe.project && row.objective===validationProbe.objective);
+      assert(item);
+      Object.assign(item,{phase:'validator_shortage',attention:true,task:validationProbe.task,candidate:validationProbe.candidate});
+      reply.attention=reply.items.filter(row=>row.attention).length;
+    }
     if(validationProbe && request.op==='status' && reply.view?.project===validationProbe.project){
       const task=Object.values(reply.view.tasks).find(t=>t.work.title==='Plan express services');
       const id='c'.repeat(64), artifact='d'.repeat(64);
-      task.work.risk='high';
+      Object.assign(validationProbe,{objective:task.objective,task:task.id,candidate:id});
+      if(validationProbe.routine)reply.policy.public_reviews={operators:{[reply.policy.owner]:'e'.repeat(64)},excluded:[]};
+      task.work.risk=validationProbe.routine?'routine':'high';
       reply.states[task.id]='validation';
       reply.preferred_candidates[task.id]=id;
       reply.gates[id]='tests';
       reply.view.candidates[id]={id,spec:reply.spec_hash,epoch:reply.view.epoch,task:task.id,attempt:'exercise',
-        artifact,changes:[],authors:[],checks:[],reviews:{},round:task.round,risk:'high',created:reply.time,
+        artifact,changes:[],authors:[],checks:[],reviews:{},round:task.round,risk:task.work.risk,created:reply.time,
         adopted:[],validator:null,permit:false,published:false,reopened:false,staged:{}};
       reply.pending_evidence={[id]:[artifact]};
       reply.validation_queue={[id]:{needs_another_device:true,remote:validationProbe.remote,remote_online:0,
-        reason:'This computer contributed to the change. A different trusted device must validate it.'}};
+        reason:validationProbe.routine?'Public verification needs a separate verified operator':
+          'This computer contributed to the change. A different trusted device must validate it.'}};
       if(validationProbe.scope){
         // An older daemon can still return a hold for an obsolete proposal.
         // Exercise a status refresh while the retry confirmation is open.
@@ -2337,10 +2346,23 @@ try{
     await dialog().getByText(/three independent reviewers/).waitFor();
     await capture('validation-needed');
     await click('Close');
+    validationProbe.routine=true;
+    await navigate('Organization');
+    await click('Catch up across projects');
+    await dialog().getByText('Validator needed',{exact:true}).waitFor();
+    await dialog().getByText(/No eligible validator found/).waitFor();
+    await click('Open proposal');
+    await dialog().getByRole('heading',{name:'Candidate review'}).waitFor();
+    await dialog().getByText(/operator group separate from all authors/).waitFor();
+    await dialog().getByText(/Routine changes start with two independent reviewers/).waitFor();
+    assert.equal(await dialog().getByText(/three independent reviewers/).count(),0);
+    await click('Close');
+    validationProbe.routine=false;
     validationProbe.remote=1;
     await navigate('Reviews');
     await page.locator('.review-card').filter({hasText:'A different trusted device'}).click();
     await dialog().getByText(/other trusted device has not synced/).waitFor({timeout:12000});
+    assert.equal(await dialog().getByText(/Enroll a trusted execution device/).count(),0);
     assert.equal(await dialog().getByText(/Loading artifact/).count(),0);
     await capture('validation-away');
     await click('Close');

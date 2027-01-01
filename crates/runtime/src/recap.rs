@@ -26,6 +26,7 @@ enum Phase {
     VerifyProposal,
     PublisherHold,
     ReviewerShortage,
+    ValidatorShortage,
     SourceHold,
     SourceDelayed,
     Syncing,
@@ -59,6 +60,7 @@ impl Phase {
                 | Self::VerifyProposal
                 | Self::PublisherHold
                 | Self::ReviewerShortage
+                | Self::ValidatorShortage
                 | Self::SourceHold
                 | Self::SourceDelayed
                 | Self::Incomplete
@@ -141,12 +143,25 @@ struct Authority<'a> {
     settings: &'a Settings,
     running_reviews: &'a BTreeSet<Id>,
     delayed: &'a BTreeSet<Id>,
+    local_validation: bool,
     publisher_hold: bool,
     holds: ReviewHolds,
     screening: trials::ReviewRestrictions,
 }
 
 impl Authority<'_> {
+    // Only this device's enrollment is visible here. A trusted peer can
+    // reconnect or finish setting up its guest. Silence, slots and power
+    // restrictions do not establish that a new grant is needed.
+    fn has_validator(&self, view: &View, candidate: &Candidate) -> bool {
+        self.policy.grants.keys().any(|node| {
+            (node != self.node || self.local_validation)
+                && self.policy.evaluator(node, self.at).is_some()
+                && candidate.allows_validation_on(&view.agents, node)
+                && candidate.independent(self.policy, &view.agents, node)
+        })
+    }
+
     fn pool(&self, view: &View, candidate: &Candidate) -> kithrail_scheduler::ReviewPath {
         kithrail_scheduler::remaining_reviewers(
             view,
@@ -271,13 +286,26 @@ fn next(
                         Phase::ReviewerShortage
                     }
                 }
-                (State::Validation, Gate::Tests) => Phase::Validating,
+                // A proposal in review can have a parallel draft still
+                // eligible for checks. Both remain available to dispatch.
+                (State::Validation | State::Review, Gate::Tests) => {
+                    if authority.has_validator(view, candidate) {
+                        Phase::Validating
+                    } else {
+                        Phase::ValidatorShortage
+                    }
+                }
                 (State::Rejected, Gate::Failed | Gate::Rejected) => result.0,
                 _ => continue,
             };
-            // One parallel candidate with enough independent reviewers can
-            // progress while another candidate waits for a larger panel.
-            let rank = |phase| (phase == Phase::ReviewerShortage, phase);
+            // Prefer a viable candidate over a shortage on another proposal
+            // for this same task. Separate tasks still need their own checks.
+            let rank = |phase| {
+                (
+                    matches!(phase, Phase::ReviewerShortage | Phase::ValidatorShortage),
+                    phase,
+                )
+            };
             if result.1.is_none() || rank(matching) < rank(result.0) {
                 result = (matching, Some(candidate.id.clone()));
             }
@@ -456,7 +484,7 @@ impl Runtime {
         let at = now();
         // A zero-slot provider may still finish a specific review. Keep the
         // settings and active keys from the same admission snapshot.
-        let (settings, running_reviews, delayed) = {
+        let (settings, running_reviews, delayed, volunteer) = {
             let state = self.state.lock();
             let running = state
                 .jobs
@@ -470,7 +498,14 @@ impl Runtime {
                 .filter(|(_, until)| **until > at)
                 .map(|(key, _)| key.clone())
                 .collect::<BTreeSet<_>>();
-            (state.settings.clone(), running, delayed)
+            // An active offer can enable checks on its exact snapshot while
+            // ordinary work is paused. Keep other projects' grants intact.
+            let volunteer = state
+                .offer
+                .as_ref()
+                .filter(|_| state.execution_rules().enabled)
+                .cloned();
+            (state.settings.clone(), running, delayed, volunteer)
         };
         let mut rows = vec![];
         let mut marks = Map::new();
@@ -492,6 +527,11 @@ impl Runtime {
                 settings: &settings,
                 running_reviews: &running_reviews,
                 delayed: &delayed,
+                local_validation: settings.projects.get(&p).is_some_and(|a| {
+                    (a.validation || volunteer.as_ref().is_some_and(|offer| offer.covers(&v)))
+                        && (!a.replicated_input || v.spec.git_metadata.is_empty())
+                        && a.covers(&v)
+                }),
                 // A pause also makes a grant unusable. Keep it distinct from
                 // a request for new authority, and never guess a peer's state.
                 publisher_hold: !policy.allow_publish

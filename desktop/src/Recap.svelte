@@ -9,6 +9,7 @@
     permission:'Owner approval needed',visual:'Visual review needed',verify_proposal:'Proposal awaiting integration',
     publisher_hold:'Publication permission needed',
     reviewer_shortage:'More independent reviewers needed',
+    validator_shortage:'Validator needed',
     source_hold:'Intake on hold',source_delayed:'Check source',source_full:'Intake limit reached',source_active:'Intake enabled',
     syncing:'Waiting for synchronization',incomplete:'Cancelled work',correcting:'Correction needed',reopened:'Reopened',
     checkpoint:'Work suspended',reviewing:'In review',validating:'Validation stage',integrating:'Ready for integration',
@@ -106,6 +107,9 @@
           {#if c.failed_round_attempts||c.checkpoints||c.reopened}
             <small>{c.failed_round_attempts} failed attempts this round · {c.checkpoints} recoverable drafts · {c.reopened} reopened tasks</small>
           {/if}
+          {#if item.phase==='validator_shortage'}
+            <small class="amber">No eligible validator found. Open the proposal to see what’s needed to run the checks.</small>
+          {/if}
           {#if item.review}
             {@const review=item.review}
             <small class:amber={item.phase==='reviewer_shortage'}>
@@ -119,7 +123,7 @@
             <button type="button" class="small-btn" disabled={ws.working} onclick={()=>ws.reveal(item,'task')}>{item.phase==='guidance'?'Open question':'Open task'}</button>
           {/if}
           {#if item.candidate}
-            <button type="button" class="small-btn" disabled={ws.working} onclick={()=>ws.reveal(item,'review')}>Review evidence</button>
+            <button type="button" class="small-btn" disabled={ws.working} onclick={()=>ws.reveal(item,'review')}>{item.phase==='validator_shortage'?'Open proposal':'Review evidence'}</button>
           {/if}
           <button type="button" class="text-btn" disabled={ws.working} onclick={()=>ws.reveal(item)}>{item.objective?'Open objective':'Review sources'}<ArrowUpRight size={14}/></button>
         </div>

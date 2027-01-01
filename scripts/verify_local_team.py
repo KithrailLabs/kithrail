@@ -9,48 +9,16 @@ import base64
 import json
 from pathlib import Path
 import shutil
-import sys
 import subprocess
+import sys
 import tempfile
 import time
-from soak import Control
-from verify_install import wait_for_capacity
 
-
-def git(path,*args):
-    return subprocess.check_output(["/usr/bin/git","-c","user.name=Test","-c","user.email=test@example.invalid",
-        "-c","core.hooksPath=/dev/null","-c","commit.gpgSign=false",*args],cwd=path,
-        env={"PATH":"/usr/bin:/bin","HOME":str(path),"TMPDIR":tempfile.gettempdir(),
-             "GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":"/dev/null"},text=True).strip()
-
-
-def code_fixture(root,spec,multi,nested=False):
-    repo=root/"demo"
-    repo.mkdir()
-    git(repo,"init","-b","main","-q")
-    prefix="src/" if nested else ""
-    if nested:
-        (repo/"src").mkdir()
-        (repo/"src/night_route.sh").write_text("echo uptown\n")
-        (repo/"AGENTS.md").write_text("Keep the shell script and the station sign as separate one-line files. Preserve unrelated services.\n")
-    (repo/prefix/"route.sh").write_text("echo uptown\n")
-    files=[prefix+"route.sh"]
-    if multi:
-        (repo/prefix/"sign.txt").write_text("uptown\n")
-        files.append(prefix+"sign.txt")
-    inputs=["src","AGENTS.md"] if nested else files
-    git(repo,"add",*inputs)
-    git(repo,"commit","-qm","Base")
-    spec.update(repos=[dict(name="demo",remote="fixture/demo",branch="main",revision=git(repo,"rev-parse","HEAD"),
-        inputs=inputs,writable=["src"] if nested else files)],checks=[dict(name="destination",repo="demo",
-        argv=["/bin/sh","-ec",'[ "$(sh route.sh)" = downtown ] || { echo expected downtown >&2; exit 1; }'])])
-    title="In repository demo, change route.sh to print downtown instead of uptown. Preserve the shell script format."
-    if multi:
-        title="In repository demo, change route.sh to print downtown and sign.txt to contain downtown. Replace uptown in both files. Keep the shell command in route.sh and plain text in sign.txt."
-        spec["checks"][0]["argv"][2]+='; [ "$(cat sign.txt)" = downtown ] || { echo check sign.txt >&2; exit 2; }'
-    if nested:
-        spec["checks"][0]["argv"][2]="cd src; "+spec["checks"][0]["argv"][2]+'; [ "$(sh night_route.sh)" = uptown ]'
-    return repo,files,title
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from soak import Control, private_home
+from trial_repository import code_fixture, git, stage
+from verify_install import verify_reward_choice, verify_wallet_free, wait_for_capacity
 
 
 def rust_fixture(root,spec):
@@ -257,27 +225,6 @@ fn odd_thread_budget() {
     return repo, title, target
 
 
-def stage(args,root):
-    apple=sys.platform=="darwin"
-    exe=root/("Contents/MacOS" if apple else "bin")
-    exe.mkdir(parents=True)
-    for name,source in [("kithraild",args.daemon),("kithrail-vm",args.vm),("kithrail-model",args.worker)]:
-        shutil.copy2(source,exe/name)
-    resources=root/("Contents/Resources/kithrail" if apple else "share/kithrail")
-    resources.mkdir(parents=True)
-    if getattr(args,"gpu",False):
-        backend=subprocess.check_output([exe/"kithrail-model","--backend"],text=True).strip()
-        if backend not in ("cuda","metal"):
-            raise ValueError("GPU exercise requires an accelerated build")
-        (resources/"local-backend").write_text(backend+"\n")
-    if apple:
-        (resources/"image").symlink_to(args.image.resolve(strict=True))
-    elif args.image.resolve(strict=True)!=Path("/var/lib/kithrail/image"):
-        raise ValueError("Use the installed Linux service image at /var/lib/kithrail/image")
-    (resources/"models").symlink_to(args.weights.resolve())
-    return exe
-
-
 def complete_exercise(root,node,cli,project,candidate,task,original):
     bundle=root/"exercise.bundle"
     def blocked(path):
@@ -374,6 +321,8 @@ def test(args,root):
             if proc.poll() is not None:raise RuntimeError("startup failed")
             if (home/"control.sock").exists() and node.rpc("status")["health"]["total_mib"]:break
             time.sleep(.1)
+        if args.decline_rewards:
+            verify_reward_choice(node.rpc("status"), node.rpc, decline_only=True)
         spec=dict(version=1,name="Railways",vision="A railway across a small valley.",allowed_providers=["local"])
         title="Write a very short specification for an express train that skips intermediate stations. Submit the summary as the deliverable and no edits."
         roots={}
@@ -502,6 +451,8 @@ def test(args,root):
         stalled=0
         while time.monotonic()<stop:
             reply=node.rpc("status")
+            if args.decline_rewards:
+                verify_wallet_free(reply)
             view=reply["view"]
             if args.self_test and len(view["tasks"])>1:
                 raise RuntimeError("One unit test requires a single complete task, including its imports")
@@ -678,6 +629,9 @@ def test(args,root):
                     if not all(w in result["summary"].lower() for w in ["station","train"]):
                         raise RuntimeError("Invalid model content")
                     print("Document accepted after independent model reviews.")
+                if args.decline_rewards:
+                    verify_wallet_free(node.rpc("status"))
+                    print("Reward opt-out remained in force through review and delivery.")
                 return
             if any(t["question"] for t in view["tasks"].values()):raise RuntimeError("Needs input")
             time.sleep(.5)
@@ -697,6 +651,8 @@ def main():
         parser.add_argument("--"+arg,type=Path,required=True)
     from verify_install import add_activity_option
     add_activity_option(parser)
+    parser.add_argument("--decline-rewards", action="store_true",
+                        help="Decline KITH on the empty test node and verify ordinary work stays wallet-free")
     parser.add_argument("--timeout",type=int,help="Overall work deadline, including idle time")
     parser.add_argument("--code",action="store_true")
     parser.add_argument("--measured",action="store_true",
@@ -737,8 +693,8 @@ def main():
     if args.boarding and (args.multi or args.manual_plan):parser.error("Choose the automatic boarding exercise alone")
     if args.multi or args.boarding:args.code=True
     if sum(map(bool,[args.code,args.pilot,args.outline,args.broad]))>1:parser.error("Choose one test scenario")
-    with tempfile.TemporaryDirectory(prefix="kr-real-") as work:
-        test(args,Path(work).resolve())
+    with tempfile.TemporaryDirectory(prefix="kr-real-") as work, private_home(work) as root:
+        test(args,root)
 
 
 if __name__=="__main__":

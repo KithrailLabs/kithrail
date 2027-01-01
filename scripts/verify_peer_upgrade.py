@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse a schema 4 to 5 upgrade with three disposable loopback peers."""
+"""Rehearse an upgrade from schema 4, 5 or 6 with three disposable loopback peers."""
 import argparse
 import json
 import secrets
@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from soak import Node, converge, full_history
+from verify_install import profile_schema
 
 
 def require(ok, problem):
@@ -21,6 +22,9 @@ def version(binary):
 
 
 def rehearse(root, previous, current, nodes):
+    expected_schema = profile_schema(version(previous).split()[-1])
+    require(4 <= expected_schema < profile_schema(version(current).split()[-1]),
+            "Expected a supported earlier schema and a newer destination")
     for i in range(3):
         nodes.append(Node(root, previous, f"peer{i}", mode="local"))
     owner = nodes[0]
@@ -106,13 +110,17 @@ def rehearse(root, previous, current, nodes):
         peer.start()
         view = inspect(peer.rpc("status", project=project))
         backup = peer.rpc("status", project=project)["upgrade_backup"]
-        require(backup and backup["previous_schema"] == 4, "Original encrypted profile missing")
+        require(backup and backup["previous_schema"] == expected_schema, "Original encrypted profile missing")
         copies.append(backup)
         saved = peer.path / backup["name"]
         require(saved.stat().st_size == backup["bytes"] and not (saved.stat().st_mode & 0o077),
                 "Upgrade backup size or permissions changed")
         checked = json.loads(subprocess.check_output(
             [previous, *peer.command[1:], "verify-backup", saved], cwd=root, timeout=45))
+        migrated = json.loads(subprocess.check_output(
+            [current, *peer.command[1:], "verify-backup", saved], cwd=root, timeout=45))
+        require(migrated["verified"] and not migrated["installed"] and migrated["device"] == peer.device["id"],
+                "New daemon could not independently restore a temporary copy of the earlier backup")
         require(checked["verified"] and not checked["installed"] and checked["device"] == peer.device["id"]
                 and project in checked["projects"], "Previous daemon could not verify its backup")
         require(view["paused"] and view["project_paused"] and view["organization_paused"],

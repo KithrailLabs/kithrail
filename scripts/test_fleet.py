@@ -1,7 +1,7 @@
 """Network-free input checks or a local dress rehearsal of the file handoff."""
 import argparse
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import contextlib
 import json
 from pathlib import Path
@@ -12,10 +12,163 @@ import unittest
 
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from fleet_soak import Trial, card, parse_card, open_package, output, require, sync_sample, writer_digests
+from fleet_soak import (PhaseTimeout, Trial, card, collect_results, parse_card, open_package,
+                        output, require, sync_sample, writer_digests)
 
 
 class TestInputs(unittest.TestCase):
+    def wait_trial(self, readings, deadline):
+        # Receipt times include both RPC latency and the preceding wait.
+        clock = SimpleNamespace(now=100.0, waits=[])
+        def wait(seconds):
+            clock.now += seconds
+            clock.waits.append(seconds)
+
+        observations = iter(readings)
+        def state():
+            delay, snapshot = next(observations)
+            clock.now += delay
+            return snapshot
+
+        node = SimpleNamespace(device={"id": "private device"}, path=Path("private/path"))
+        trial = Trial(node, "private project", "private owner", SimpleNamespace(deadline=deadline),
+                      SimpleNamespace(wait=wait))
+        trial.state = state
+        return trial, clock
+
+    def timeout_summary(self, trial, clock, inspect=lambda _: None, label="approved proposal and evidence"):
+        with (patch("fleet_soak.time.monotonic", lambda: clock.now),
+              self.assertRaisesRegex(RuntimeError, "^Timed out waiting for ") as caught):
+            trial.until(label, inspect)
+        message = str(caught.exception)
+        self.assertNotIn("private", message)
+        self.assertLess(len(message), 1024)
+        phase, summary = message.split(" {", 1)
+        self.assertEqual(phase, "Timed out waiting for " + (
+            "unknown phase" if "private" in label else label))
+        return json.loads("{" + summary)
+
+    def test_phase_timeout_uses_observed_intervals_and_clips_the_last_wait(self):
+        free = dict(contribution={"enabled": True}, blocked=None, jobs=[])
+        busy = dict(free, jobs=[dict(label="private task", agent="private agent")])
+        trial, clock = self.wait_trial([
+            (.75, dict(busy, blocked="CPU limit")),
+            (.25, dict(free, blocked="Waiting for CPU load to settle")),
+            (.25, busy), (.5, free), (.25, dict(free, blocked="private hold")),
+            (.25, free), (.25, busy),
+        ], 5.75)
+        report = self.timeout_summary(trial, clock)
+        self.assertEqual(clock.waits, [.5]*6 + [.25])
+        self.assertEqual(report, dict(
+            samples=7, last="ungated", unobserved_ms=750,
+            counts=dict(cpu=1, cpu_wait=1, ungated=4, unknown=1),
+            dwell_ms=dict(cpu=750, cpu_wait=750, ungated=2750, unknown=750),
+            longest_ungated_ms=1750, job_samples=3, job_ms=2000))
+
+    def test_phase_timeout_sanitizes_unknown_samples_and_separates_resource_holds(self):
+        free = dict(contribution={"enabled": True}, blocked=None, jobs=[])
+        reasons = ["GPU limit", "Waiting for GPU load to settle", "Memory pressure",
+                   "Waiting for memory to settle", "Waiting for inactivity", "AC power required",
+                   "Thermal pressure", "Waiting for a fresh temperature reading"]
+        states = [dict(free, blocked=reason) for reason in reasons]
+        states += [dict(free, contribution={"enabled": False}), {},
+                   dict(free, jobs="private job"), dict(free, blocked=["private address"])]
+        states += [dict(free, blocked=f"private account {i}") for i in range(500)]
+        trial, clock = self.wait_trial(((0, row) for row in states), len(states)/2)
+        report = self.timeout_summary(trial, clock, label="private label")
+        self.assertEqual(report["counts"], dict(
+            gpu=1, gpu_wait=1, memory=1, memory_wait=1, idle_wait=1, wait=1,
+            thermal=1, thermal_wait=1, disabled=1, unknown=503))
+        self.assertEqual(report["dwell_ms"], {k: n*500 for k, n in report["counts"].items()})
+        self.assertEqual(report["longest_ungated_ms"], 0)
+        self.assertEqual(report["last"], "unknown")
+
+    def test_phase_timeout_never_grants_early_or_late_eligibility(self):
+        free = dict(contribution={"enabled": True}, blocked=None, jobs=[])
+        inspect = Mock(return_value=True)
+        trial, clock = self.wait_trial([(2, free)], 1)
+        report = self.timeout_summary(trial, clock, inspect)
+        inspect.assert_not_called()
+        self.assertEqual((report["samples"], report["last"], report["unobserved_ms"]), (0, None, 1000))
+        self.assertEqual(report["longest_ungated_ms"], 0)
+        self.assertFalse(report["dwell_ms"])
+
+        trial, clock = self.wait_trial([(.25, free), (1, dict(free, blocked="CPU limit"))], 1)
+        report = self.timeout_summary(trial, clock)
+        self.assertEqual((report["samples"], report["longest_ungated_ms"]), (1, 750))
+        self.assertEqual(report["dwell_ms"], {"ungated": 750})
+
+        trial, clock = self.wait_trial([(.25, free)], 1)
+        def late_success(_):
+            clock.now += 1
+            return True
+        self.assertEqual(self.timeout_summary(trial, clock, late_success)["longest_ungated_ms"], 750)
+        self.assertFalse(clock.waits)
+
+    def test_phase_success_and_inspection_failures_have_no_extra_output(self):
+        from io import StringIO
+        trial, clock = self.wait_trial([(0, {}), (0, {}), (0, {})], 1)
+        with (patch("fleet_soak.time.monotonic", lambda: clock.now),
+              contextlib.redirect_stdout(StringIO()) as trace,
+              contextlib.redirect_stderr(StringIO()) as error):
+            self.assertIs(trial.until("ready", Mock(side_effect=[None, False])), False)
+            self.assertIsNone(trial.wait_report)
+            with self.assertRaisesRegex(ValueError, "inspection failed"):
+                trial.until("ready", Mock(side_effect=ValueError("inspection failed")))
+        self.assertEqual(clock.waits, [.5])
+        self.assertEqual((trace.getvalue(), error.getvalue()), ("", ""))
+
+    def test_local_timeout_attributes_other_peers_only_through_their_observations(self):
+        free = dict(contribution={"enabled": True}, blocked=None, jobs=[])
+        busy = dict(free, jobs=[{"label": "private work"}])
+        cpu = dict(free, blocked="CPU limit")
+        paused = dict(free, contribution={"enabled": False})
+        author, clock = self.wait_trial([(0, free)] * 4, 2)
+        validator, active = self.wait_trial([(0, busy), (.25, cpu), (0, busy)], 2)
+        reviewer, waiting = self.wait_trial([(.125, paused)], 2)
+        author.cycle = validator.cycle = 11
+        reviewer.cycle = "private identifier"
+        with (patch("fleet_soak.time.monotonic", lambda: clock.now),
+              self.assertRaises(PhaseTimeout) as timed_out):
+            author.until("approved proposal and evidence", lambda _: None)
+        first = Future()
+        first.set_exception(timed_out.exception)
+        tasks = {first: author, Future(): validator, Future(): reviewer}
+
+        def collect(_):
+            with self.assertRaises(PhaseTimeout) as failure:
+                collect_results(tasks)
+            self.assertIs(failure.exception, timed_out.exception)
+            return True
+
+        def during_review(_):
+            if active.now == 100:
+                return None
+            if active.now == 100.75:
+                with patch("fleet_soak.time.monotonic", lambda: waiting.now):
+                    reviewer.until("private phase", collect)
+                return None
+            return True
+
+        with patch("fleet_soak.time.monotonic", lambda: active.now):
+            validator.until("approved proposal and evidence", during_review)
+        note, = timed_out.exception.__notes__
+        self.assertNotIn("private", note)
+        owner, voter, deferred = json.loads(note.removeprefix("Local peer observations "))
+        self.assertEqual([row["index"] for row in (owner, voter, deferred)], [0, 1, 2])
+        self.assertEqual([row["reported_timeout"] for row in (owner, voter, deferred)],
+                         [True, False, False])
+        self.assertEqual(owner["wait"]["through_ms"], 2000)
+        self.assertEqual(voter["wait"]["cycle"], 11)
+        self.assertEqual(voter["wait"]["through_ms"], 750)
+        self.assertEqual(voter["wait"]["counts"], {"ungated": 1, "cpu": 1})
+        self.assertEqual(voter["wait"]["job_ms"], 750)
+        self.assertEqual(deferred["wait"]["through_ms"], 125)
+        self.assertEqual(deferred["wait"]["last"], "disabled")
+        self.assertIsNone(deferred["wait"]["cycle"])
+        self.assertIsNone(validator.wait_report)
+        self.assertIsNone(reviewer.wait_report)
+
     def test_network_mode_is_explicit_before_starting_a_device(self):
         from soak import Node
         with (tempfile.TemporaryDirectory() as folder,

@@ -8,6 +8,7 @@ drive, project checkout, authority over a real node or SSH access is needed.
 """
 import argparse
 import base64
+from collections import Counter
 import concurrent.futures
 import contextlib
 import hashlib
@@ -86,6 +87,93 @@ def sync_sample(snapshot, project):
                 busy_seconds=max([0] + [snapshot["time"] - start for start in starts]),
                 longest_last_ms=max([0] + [l.get("last_pull_ms") or 0 for l in links]),
                 failed=sum(l.get("error") is not None for l in links))
+
+
+# Only fixed phase names and gate categories may enter a timeout report.
+WAIT_PHASES = {
+    "signed membership", "hello", "paired", "all test decisions", "recovered", "confirmed",
+    "all three decision histories", "next invitation", "verified", "released", "done", "next",
+    "team roster", "ready", "active project", "preceding team member", "safe VM capacity",
+    "finished baseline", "baseline-0", "baseline-1", "baseline-2", "approved proposal and evidence",
+    "evidence", "reconciled completion", "local stop",
+}
+WAIT_GATES = {
+    "Contributions paused": "disabled", "Waiting for inactivity": "idle_wait",
+    "CPU limit": "cpu", "Waiting for CPU load to settle": "cpu_wait",
+    "GPU limit": "gpu", "Waiting for GPU load to settle": "gpu_wait",
+    "Memory pressure": "memory", "Waiting for memory to settle": "memory_wait",
+    "Thermal pressure": "thermal", "Waiting for a fresh temperature reading": "thermal_wait",
+    "Waiting for a fresh system reading": "wait", "Waiting for a power reading": "wait",
+    "AC power required": "wait", "Outside contribution hours": "wait",
+    "Daily electricity allowance exhausted": "wait",
+    "Check the date. An electricity reservation is ahead of the clock": "wait",
+}
+
+
+def wait_gate(snapshot, *, guest=False):
+    contribution = snapshot.get("contribution")
+    enabled = contribution.get("enabled") if isinstance(contribution, dict) else None
+    if enabled is False:
+        return "disabled"
+    if enabled is not True or "blocked" not in snapshot:
+        return "unknown"
+    reason = snapshot["blocked"]
+    # The VM probe can be cooling down while a local model reports idle wait.
+    if guest and reason in (None, "Waiting for inactivity"):
+        hold = snapshot.get("automatic_guest_blocked")
+        if hold not in (None, "Waiting for inactivity"):
+            reason = hold
+    if reason is None:
+        return "ungated" if isinstance(snapshot.get("jobs"), list) else "unknown"
+    return WAIT_GATES.get(reason, "unknown") if isinstance(reason, str) else "unknown"
+
+
+class PhaseTimeout(RuntimeError):
+    """A participant exhausted a phase deadline in Trial.until."""
+
+
+class PhaseSamples:
+    """Attribute each interval to the last observed state, including the tail.
+
+    Jobs can overlap a gate. Ungated means no reported local resource hold,
+    with no claim that a particular task was runnable or made progress.
+    """
+    def __init__(self):
+        self.counts, self.dwell = Counter(), Counter()
+        self.last = None
+        self.busy = False
+        self.job_samples = self.job_ms = 0
+        self.at = self.unobserved = self.span = self.longest = 0
+
+    def advance(self, elapsed_ms):
+        delta = elapsed_ms - self.at
+        self.at = elapsed_ms
+        if self.last is None:
+            self.unobserved = elapsed_ms
+            return
+        self.dwell[self.last] += delta
+        if self.busy:
+            self.job_ms += delta
+        if self.last == "ungated":
+            self.span += delta
+            self.longest = max(self.longest, self.span)
+
+    def observe(self, snapshot, elapsed_ms, *, guest=False):
+        self.advance(elapsed_ms)
+        self.last = wait_gate(snapshot, guest=guest)
+        self.counts[self.last] += 1
+        if self.last != "ungated":
+            self.span = 0
+        self.busy = isinstance(snapshot.get("jobs"), list) and bool(snapshot["jobs"])
+        self.job_samples += int(self.busy)
+
+    def summary(self):
+        # The coordinator can read the previous observation while this peer
+        # records another. Never share a mutable counter or a status payload.
+        return dict(samples=sum(self.counts.values()), last=self.last, counts=dict(self.counts),
+                    dwell_ms=dict(self.dwell), unobserved_ms=self.unobserved,
+                    job_samples=self.job_samples, job_ms=self.job_ms,
+                    longest_ungated_ms=self.longest)
 
 
 def output(**fields):
@@ -219,6 +307,7 @@ class Trial:
         self.worst_lag = 0
         self.build = None
         self.builds = None
+        self.wait_report = None
 
     def check_daemon(self, state=None):
         # A process can survive replacement of the program on disk. Recheck
@@ -263,13 +352,35 @@ class Trial:
 
     def until(self, label, inspect):
         start = time.monotonic()
-        while time.monotonic() - start < self.args.deadline:
+        end = start + self.args.deadline
+        samples = PhaseSamples()
+        phase = label if isinstance(label, str) and label in WAIT_PHASES else "unknown phase"
+        cycle = getattr(self, "cycle", None)
+        if type(cycle) is not int or not 1 <= cycle <= 90:
+            cycle = None
+
+        def record():
+            self.wait_report = dict(phase=phase, cycle=cycle, through_ms=samples.at, **samples.summary())
+
+        record()
+        while time.monotonic() < end:
             snapshot = self.state()
+            observed = time.monotonic()
+            if observed >= end:
+                break
+            samples.observe(snapshot, round((observed - start) * 1000), guest=phase == "safe VM capacity")
+            record()
             value = inspect(snapshot)
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                break
             if value is not None:
+                self.wait_report = None
                 return value
-            self.stop.wait(0.5)
-        raise RuntimeError(f"Timed out waiting for {label}")
+            self.stop.wait(min(0.5, remaining))
+        samples.advance(round(self.args.deadline * 1000))
+        record()
+        raise PhaseTimeout(f"Timed out waiting for {phase} {encode(samples.summary())}")
 
     def barrier(self, phase):
         def gather(snapshot):
@@ -482,6 +593,23 @@ def temporary_node(args):
             node.stop()
 
 
+def collect_results(tasks):
+    """Record each local wait before the first timeout stops the group."""
+    results = []
+    for future in concurrent.futures.as_completed(tasks):
+        try:
+            results.append(future.result())
+        except PhaseTimeout as error:
+            # Index follows the invitation order. Only the reporting peer
+            # gets the full deadline. Others stop at their last observation,
+            # or have no active wait. Do not ask a busy daemon for more data.
+            peers = [dict(index=i, wait=runner.wait_report, reported_timeout=task is future)
+                     for i, (task, runner) in enumerate(tasks.items())]
+            error.add_note("Local peer observations " + encode(peers))
+            raise
+    return results
+
+
 def rehearse(args, stop, *, prepare=temporary_node, create_project=create, trial=Trial):
     """Exercise the same public card, invite and session paths on one host."""
     with contextlib.ExitStack() as stack:
@@ -495,10 +623,10 @@ def rehearse(args, stop, *, prepare=temporary_node, create_project=create, trial
             packet = open_package(file, owner.device["id"])
             require(accept(node, packet) == project, "Unexpected project")
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.size) as pool:
-            tasks = [pool.submit(trial(n, project, owner.device["id"], args, stop).exercise)
-                     for n in nodes]
+            participants = [trial(n, project, owner.device["id"], args, stop) for n in nodes]
+            tasks = {pool.submit(runner.exercise): runner for runner in participants}
             try:
-                return [future.result() for future in concurrent.futures.as_completed(tasks)]
+                return collect_results(tasks)
             finally:
                 stop.set()
 

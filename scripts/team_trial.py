@@ -22,6 +22,7 @@ import time
 from fleet_soak import encode, enroll, output, rehearse, require
 from team_series import Series, arguments, schedule, valid
 from soak import Node
+from verify_install import baseline_hold
 
 ROLES = ("author", "validator", "reviewer")
 WORKERS = (
@@ -355,11 +356,28 @@ class Team(Series):
                 "Unexpected local scope or installed models")
 
     def baseline(self, passed):
-        self.until("safe VM capacity", lambda s: True if (
-            not s["jobs"] and s["health"]["total_mib"] and not s["health"]["memory_pressure"]
-            and not s["health"]["memory_retry_secs"] and s["blocked"] in (None,"Waiting for inactivity")
-            and s["health"]["free_mib"] >= s["contribution"]["min_free_mib"]+512
-        ) else None)
+        # A local-model idle label can hide a CPU cooldown on the guest.
+        # Keep the quiet interval inside the existing phase deadline. A
+        # baseline that actually starts is never retried by this exercise.
+        quiet = None
+
+        def ready(state):
+            nonlocal quiet
+            if (state["jobs"] or state["contribution"]["enabled"] is not True
+                    or state["blocked"] not in (None, "Waiting for inactivity")
+                    or state["automatic_guest_blocked"] == "Contributions paused"
+                    or state["health"].get("memory_pressure") is not False
+                    or state["health"].get("memory_retry_secs") != 0
+                    or state["resource_limits"]["guest"]["memory_mib"] < 512
+                    or baseline_hold(state) is not None):
+                quiet = None
+                return None
+            now = time.monotonic()
+            if quiet is None:
+                quiet = now
+            return True if now - quiet >= 15 else None
+
+        self.until("safe VM capacity", ready)
         self.node.rpc("baseline", project=self.project)
         report = self.until("finished baseline", lambda s: s["baseline"] if not s["jobs"] else None)
         require(not report["failure"] and report["passed"] is passed and len(report["checks"]) == 1,

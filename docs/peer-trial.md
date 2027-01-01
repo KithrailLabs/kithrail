@@ -20,7 +20,7 @@ To practice the owner and peer prompts yourself on one computer, add `--loopback
 
 ### Rehearse a rolling upgrade
 
-Use two trusted local binaries on macOS or Linux. Point `OLD_BIN` at the directory containing a 0.1.13 daemon and `BIN` at 0.1.14. The test creates three new identities under the system temporary directory. It never opens an installed profile.
+Use two trusted local binaries on macOS or Linux. Point `OLD_BIN` at the directory containing a 0.1.14 or 0.1.15 daemon and `BIN` at 0.1.16. The test creates three new identities under the system temporary directory. It never opens an installed profile.
 
 ```sh
 python3 -B scripts/verify_peer_upgrade.py --previous "$OLD_BIN/kithraild" --current "$BIN/kithraild"
@@ -98,7 +98,7 @@ Each contributor starts with only the owner’s contact ticket. The contributors
 
 The default switch drops frames while each interface still reports a connection. It requires traffic to hit every partition, records incoming and outgoing drops, and never writes packet contents to disk. A passing 96-round run ends with 97 partitions, 97 restarts, 290 decisions and three decisions in the second shared project. Use `--fault carrier` to test a disconnected cable instead. That mode verifies every virtual link transition inside Linux and stops if the emulated interface fails to respond. A monitor acknowledgement alone cannot satisfy the check.
 
-On ARM64, optionally supply `--x86-linux` and `--x86-bridge` with matching x86-64 builds. Include the pinned x86-64 Alpine files and install QEMU's x86 system emulator. Only the last contributor uses CPU emulation. Its elapsed times include that overhead. All these tests share a physical host. Use separate machines for real network and power interruptions.
+On ARM64, optionally supply `--x86-linux` and `--x86-bridge` with matching x86-64 builds. Include the pinned x86-64 Alpine files and install QEMU's x86 system emulator. Only the last contributor uses CPU emulation. It gets one virtual CPU on a Q35 machine, with a private virtual Ethernet interface, a serial control channel and an entropy device. On the test Mac a translated microvm could stop before Linux calibrated its clock. Native guests keep two virtual CPUs. Measured recovery times include emulation overhead. All these tests share a physical host. Use separate machines for real network and power interruptions.
 
 ## Check three computers
 
@@ -134,20 +134,20 @@ Two people joining a project at once can change membership halfway through a syn
 Use the matching source version of the verifier to compare the saved results. Provide one plain UTF-8 log per participant in any order. Only the final JSON lines are required. Keep public device cards and sealed invitations out of the logs you share.
 
 ```sh
-python3 -B scripts/verify_team_results.py --kind sync --require-release 0.1.14 --minimum-seconds 604800 owner.log peer-a.log peer-b.log
+python3 -B scripts/verify_team_results.py --kind sync --require-release 0.1.16 --minimum-seconds 604800 owner.log peer-a.log peer-b.log
 ```
 
 For a shorter local rehearsal, use `--kind sync --local` with a single combined log and set `--minimum-seconds` to the chosen duration. The verifier checks the shared schedule, writer identities and counts, decision digest, per-device restart timing, profile limits and restore results. It cannot authenticate a text file or determine whether devices ran on separate computers.
 
 Each participant’s signed pairing message includes the platform, architecture, daemon release and SHA-256 of its test daemon. The trial compares a digest of that ordered list on every peer. The local test checks the executable before a forced restart and the version and executable again when the daemon returns. Version and hash records contain no installation path. Use the current scripts together across the trial.
 
-The offline verifier reports each daemon hash and the shared `builds_sha256`. Use `--require-release 0.1.14` to require that version throughout the run. Different commits and signatures can share that version. Add `--require-binary "$BIN/kithraild"` for a single build on every participant. For a mixed fleet, repeat the flag once per participant in index order, starting at zero. Log file order is independent. For a work trial, supply the author, validator and reviewer binaries in that order. The verifier hashes the ordinary files you supply without running them. `binaries_checked` is true only when the check was requested and every participant matched. These checks cannot authenticate a text log, establish hardware identity or measure what a compromised process actually executed. For older logs without build information, omit both build requirements. The verifier reports a null build digest and rejects partial or inconsistent coverage.
+The offline verifier reports each daemon hash and the shared `builds_sha256`. Use `--require-release 0.1.16` to require that version throughout the run. Different commits and signatures can share that version. Add `--require-binary "$BIN/kithraild"` for a single build on every participant. For a mixed fleet, repeat the flag once per participant in index order, starting at zero. Log file order is independent. For a work trial, supply the author, validator and reviewer binaries in that order. The verifier hashes the ordinary files you supply without running them. `binaries_checked` is true only when the check was requested and every participant matched. These checks cannot authenticate a text log, establish hardware identity or measure what a compromised process actually executed. For older logs without build information, omit both build requirements. The verifier reports a null build digest and rejects partial or inconsistent coverage.
 
 Record the hardware, start and end times, and any manual disruptions separately. A local rehearsal can validate the protocol. The release test also requires real separate computers, sustained development work, budget checks, isolation qualification and independent review of results. See the [verification record](verification.md).
 
 ## Try a coding task on three computers
 
-Use `scripts/team_trial.py` from the source build for a separate development test. It imports `team_series.py`, `fleet_soak.py` and `soak.py` from the same folder. The three trusted operators need the same Kithrail build, private VM support, and the Python guest toolchain. The owner also needs `/usr/bin/git`. Use AC power, a private network with direct UDP connectivity and a temporary directory on each system drive.
+Use `scripts/team_trial.py` from the source build for a separate development test. Keep `team_series.py`, `fleet_soak.py`, `soak.py` and `verify_install.py` from the same build in that folder. The three trusted operators need the same Kithrail build, private VM support, and the Python guest toolchain. The owner also needs `/usr/bin/git`. Use AC power, a private network with direct UDP connectivity and a temporary directory on each system drive.
 
 The trial creates three new test identities. Each operator's device checks the signed project against its own built-in Valley Express example before granting execution. Peer grants last one day. The invitation files last an hour. The trial uses no real project, provider account or hosted repository. Each device can inspect the inputs it receives.
 
@@ -169,6 +169,8 @@ python3 -B scripts/team_trial.py peer --binary "$BIN/kithraild" --owner-id OWNER
 
 This preflight loads no models. Each machine should reproduce the initial failed boarding assertion in a separate guest. A missing interpreter, a skipped test or a VM boot failure stops the trial. All three terminals should report `original_reproduced` and agree on the run ID.
 
+Before each baseline, including the final check of the adopted change, the driver waits for 15 seconds of available guest capacity within the phase deadline. A busy sample restarts that interval. The explicit baseline can run while you use the computer. The driver respects CPU cooldown and the guest memory reserve even when a model is waiting for inactivity. An interrupted baseline fails the exercise without an automatic retry.
+
 ### Run the development exercise
 
 Start again with fresh identities and invitations. Add `--work` on each computer. If a computer is missing a bundled model, supply `--weights /absolute/path/to/models` on that computer, with the licensed GGUF files under their original filenames. The test uses the [offline import](operations.md#carry-a-model-to-an-offline-peer) into its own temporary profile. It does not download models. Grant `--while-active` separately on each device that may generate text during computer use. Otherwise the normal idle threshold applies. The default phase deadline is 40 minutes. Use `--deadline SECONDS` for slower nodes.
@@ -181,6 +183,8 @@ For a rehearsal on a single computer, use the commands below. The first exercise
 python3 -B scripts/test_fleet.py --team --binary "$BIN/kithraild"
 python3 -B scripts/team_trial.py local --binary "$BIN/kithraild" --work --while-active
 ```
+
+On a phase timeout in `local` mode, look for `Local peer observations` on standard error. Indices 0, 1 and 2 correspond to the owner, validator and reviewer. The entry with `reported_timeout` set to true identifies the first timeout reported by the driver. Check each peer’s `phase`, `cycle`, `dwell_ms` and `job_ms` through its last recorded `through_ms`. A null `wait` means there was no recorded wait. Jobs can overlap a hold, and an ungated interval alone does not prove progress. Keep diagnostics separate from the standard output used for verification.
 
 ### Repeat the exercise and compare results
 
@@ -200,11 +204,11 @@ The first round requires the manual fingerprint and invitation checks. Each late
 Compare the three logs on one trusted machine. These files include public test identifiers, platform names, aggregate resource usage and evidence digests. Exchange them privately. Each operator should confirm the final `series_sha256` directly.
 
 ```sh
-python3 -B scripts/verify_team_results.py --kind preflight --require-release 0.1.14 \
+python3 -B scripts/verify_team_results.py --kind preflight --require-release 0.1.16 \
   "$RUN/owner.log" "$RUN/validator.log" "$RUN/reviewer.log"
 ```
 
-Use `--kind work --require-release 0.1.14 --require-decisions` for a current development run. Omit `--require-decisions` only when reading an older log without the decision receipts. With a current package, every participant waits for both the plan and acceptance decision to arrive. Each participant independently rechecks all three protected reports against the recorded proposal and command settings, including after restart. They check the task and signed action links and verify that the acceptance cites exactly the patch, validator report and both reviewer reports. After all three devices agree, the trial removes its local grant. The dashboard stops treating that project as an enrolled example. The trial compares the recorded commit to the original input revision and agreed result, checks that the remaining specification is identical and verifies that execution stayed disabled. A restart must preserve those records. The resulting `decision_sha256` covers both explanations, including the evidence links. For a current development run, check that `decision_cycles` equals `cycles`. Older logs with validation reports alone show zero decision cycles. Preflights do not create decisions.
+Use `--kind work --require-release 0.1.16 --require-decisions` for a current development run. Omit `--require-decisions` only when reading an older log without the decision receipts. With a current package, every participant waits for both the plan and acceptance decision to arrive. Each participant independently rechecks all three protected reports against the recorded proposal and command settings, including after restart. They check the task and signed action links and verify that the acceptance cites exactly the patch, validator report and both reviewer reports. After all three devices agree, the trial removes its local grant. The dashboard stops treating that project as an enrolled example. The trial compares the recorded commit to the original input revision and agreed result, checks that the remaining specification is identical and verifies that execution stayed disabled. A restart must preserve those records. The resulting `decision_sha256` covers both explanations, including the evidence links. For a current development run, check that `decision_cycles` equals `cycles`. Older logs with validation reports alone show zero decision cycles. Preflights do not create decisions.
 
 The verifier checks all rounds, the device order, fresh project IDs, evidence digests, review counts, timings and restart records. It sums project outcomes once and adds the three separate local token reports. Use `--local` with one combined log only for a single-computer rehearsal.
 

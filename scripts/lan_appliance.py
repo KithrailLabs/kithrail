@@ -112,20 +112,26 @@ def guest_args(index, arch, *, external_switch=False):
     accel = "hvf" if platform.system() == "Darwin" else "kvm"
     if arch == "aarch64":
         machine, console = "virt,gic-version=3", "ttyAMA0"
+    elif mixed:
+        # A translated microvm can stall before the kernel has calibrated
+        # its first timer. Q35 provides an independent clock reference. Use
+        # PCI variants of the same three devices, still without an uplink.
+        machine, console = "q35", "ttyS0"
     else:
         machine, console = "microvm,acpi=on,auto-kernel-cmdline=on", "ttyS0"
-    args = [qemu, "-machine", machine, "-accel", "tcg" if mixed else accel,
-            "-cpu", "max" if mixed else "host", "-smp", "2",
+    bus_type = "pci" if mixed else "device"
+    args = [qemu, "-no-user-config", "-machine", machine, "-accel", "tcg" if mixed else accel,
+            "-cpu", "max" if mixed else "host", "-smp", "1" if mixed else "2",
             "-m", "512", "-no-reboot", "-display", "none", "-nodefaults", "-monitor", "none",
             "-serial", f"file:console{index}.log",
             "-kernel", arch + "/vmlinuz", "-initrd", arch + "/boot.gz", "-append",
             f"console={console} panic=1 loglevel=3 peer={index + 21} epoch={int(time.time())}",
-            "-chardev", "stdio,id=control,signal=off", "-device", "virtio-serial-device",
+            "-chardev", "stdio,id=control,signal=off", "-device", f"virtio-serial-{bus_type}",
             "-device", "virtserialport,chardev=control,name=lab-control,nr=1",
-            "-device", "virtio-rng-device"]
+            "-device", f"virtio-rng-{bus_type}"]
     if external_switch:
         return args + ["-netdev", f"stream,id=wire,server=off,addr.type=unix,addr.path=link{index}",
-                       "-device", f"virtio-net-device,netdev=wire,id=ethernet,mac={mac(index)}"]
+                       "-device", f"virtio-net-{bus_type},netdev=wire,id=ethernet,mac={mac(index)}"]
     args += ["-qmp", f"unix:monitor{index},server=on,wait=off"]
     for i in ((1, 2) if index == 0 else (index,)):
         server = "on" if index == 0 else "off"
@@ -135,7 +141,7 @@ def guest_args(index, arch, *, external_switch=False):
     bus = "hub" if index == 0 else f"wire{index}"
     if index == 0:
         args += ["-netdev", "hubport,id=hub,hubid=0"]
-    args += ["-device", f"virtio-net-device,netdev={bus},id=ethernet,mac={mac(index)}"]
+    args += ["-device", f"virtio-net-{bus_type},netdev={bus},id=ethernet,mac={mac(index)}"]
     return args
 
 

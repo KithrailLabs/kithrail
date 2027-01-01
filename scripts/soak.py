@@ -5,6 +5,7 @@ Qualify a physical network separately with fleet_soak.py.
 The digest check uses signed projections, excluding local operational counters.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -17,6 +18,32 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+@contextmanager
+def private_home(directory):
+    """One disposable, single-threaded CLI driver and its child processes."""
+    root = Path(directory).resolve(strict=True)
+    info = root.stat()
+    if os.name != "posix" or not root.is_dir() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError("Use an owner-only temporary directory")
+    original = os.environ.copy()
+    original_temp = tempfile.tempdir
+    try:
+        # No user-selected provider, developer tool, proxy, Git, account,
+        # wallet or host profile settings should reach the test daemons.
+        os.environ.clear()
+        os.environ.update(HOME=str(root), CFFIXED_USER_HOME=str(root), TMPDIR=str(root),
+                          PATH="/usr/bin:/bin:/usr/sbin:/sbin", GIT_CONFIG_NOSYSTEM="1",
+                          GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
+                          XDG_CACHE_HOME=str(root/"cache"), XDG_CONFIG_HOME=str(root/"config"),
+                          XDG_DATA_HOME=str(root/"data"))
+        tempfile.tempdir = str(root)
+        yield root
+    finally:
+        tempfile.tempdir = original_temp
+        os.environ.clear()
+        os.environ.update(original)
 
 
 class Control:
@@ -110,7 +137,7 @@ class Node(Control):
 
 
 
-def converge(nodes, project, count, deadline=60):
+def converge(nodes, project, count, deadline=60, *, sample=None):
     start = time.monotonic()
     while time.monotonic() - start < deadline:
         states = [n.rpc("status", project=project) for n in nodes]
@@ -125,6 +152,8 @@ def converge(nodes, project, count, deadline=60):
             if all(v == views[0] for v in views[1:]) and len({s.get("decision_digest") for s in states})==1:
                 if views[0]["conflicts"]:
                     raise RuntimeError("unexpected conflicts")
+                if sample is not None:
+                    sample(states)
                 return time.monotonic() - start
         time.sleep(0.4)
     raise RuntimeError(f"convergence timed out, notes per node: {[len(s['view']['knowledge']) for s in states]}")
@@ -148,7 +177,9 @@ def full_history(peer,project,count,inspect=None):
     return current["decision_digest"],digest
 
 
-def run(args, root, nodes):
+def run(args, root, nodes, *, recorder=None):
+    if not __debug__:
+        raise RuntimeError("Run the reliability checks without Python optimization")
     binary = root / "kithraild"
     shutil.copy2(args.binary, binary)
     for name in ["owner", "reviewer", "worker"]:
@@ -196,17 +227,24 @@ def run(args, root, nodes):
     max_recovery = 0
     budget = args.max_mib * 1048576
     baseline = size = sum(p.stat().st_size for p in root.rglob("*") if p.is_file() and p != binary)
+    if recorder:
+        recorder.begin(binary, nodes, start, baseline)
+    stopped = False
     while time.monotonic() - start < args.seconds:
         if args.stop_file and args.stop_file.exists() and count > 0:
+            stopped = True
             break
+        began = time.monotonic()
         interrupted = nodes[disruptions % 3] if count % args.disrupt_every == 0 else None
+        crash = disruptions % 2 == 0
         if interrupted:
-            interrupted.stop(crash=disruptions % 2 == 0)
+            interrupted.stop(crash=crash)
             disruptions += 1
         writer = next(n for n in nodes[count % 3:] + nodes[:count % 3] if n is not interrupted)
         count += 1
-        writer.rpc("note", project=project, note=dict(title=f"Durable note {count}",
-            text="Control " + secrets.token_hex(32), evidence=[], alternatives=[], links=[]))
+        note = dict(title=f"Durable note {count}", text="Control " + secrets.token_hex(32),
+                    evidence=[], alternatives=[], links=[])
+        writer.rpc("note", project=project, note=note)
         if interrupted:
             if disruptions % 3 == 0:
                 # An organization can lose every live socket. Rely solely on the
@@ -217,22 +255,30 @@ def run(args, root, nodes):
                     peer.start()
             else:
                 interrupted.start()
-        wait = converge(nodes, project, count)
+        wait = converge(nodes, project, count, sample=recorder.observe if recorder else None)
         max_recovery = max(max_recovery, wait)
         size = sum(p.stat().st_size for p in root.rglob("*") if p.is_file() and p != binary)
         if size > budget:
             raise RuntimeError("disk growth exceeded test ceiling")
+        if recorder:
+            recorder.step(began, nodes.index(writer), nodes.index(interrupted) if interrupted else None,
+                          bool(interrupted and crash), bool(interrupted and disruptions % 3 == 0),
+                          note, wait, size)
         if count % 25 == 0 or interrupted:
             print(json.dumps(dict(elapsed=round(time.monotonic()-start,2),notes=count,disruptions=disruptions,
                                   recovery_seconds=round(wait,2),bytes=size)), flush=True)
         time.sleep(max(0, min(args.interval, args.seconds - (time.monotonic() - start))))
     # An encrypted checkpoint must open on an empty installation with the same
     # device seed and reproduce the authorized state byte-for-byte.
-    reference=full_history(owner,project,count)
+    ended=time.monotonic()
+    inspect=recorder.history if recorder else None
+    reference=full_history(owner,project,count,inspect)
     for peer in nodes[1:]:
-        assert full_history(peer,project,count)==reference
+        assert full_history(peer,project,count,inspect)==reference
     snapshot = root / "backup"
     owner.rpc("backup", path=str(snapshot))
+    if recorder:
+        recorder.reject_wrong_owner(binary, root, snapshot, nodes[1].key)
     restore = root / "restore"
     cmd = [binary, "--home", restore, "--key-file", owner.key]
     info = json.loads(subprocess.check_output(cmd + ["restore", snapshot], timeout=180, cwd=root))
@@ -247,13 +293,17 @@ def run(args, root, nodes):
             time.sleep(0.1)
         view = json.loads(subprocess.check_output(cmd + ["status", "--project", project], timeout=60))["view"]
         assert hashlib.sha256(json.dumps(view, sort_keys=True).encode()).hexdigest() == digest
-        assert full_history(Control(restore),project,count)==reference
+        assert full_history(Control(restore),project,count,inspect)==reference
         held=Control(restore).rpc("status",project=hidden)["view"]
         assert held["project_paused"] and held["paused"] and not held["organization_paused"]
     finally:
         restored.terminate()
         restored.wait(timeout=20)
-    print(json.dumps(dict(result="passed",seconds=round(time.monotonic()-start,2),notes=count,
+    if recorder:
+        restored_size=sum(p.stat().st_size for p in root.rglob("*") if p.is_file() and p != binary)
+        recorder.finish(stopped, ended, reference, digest, restored_size, snapshot.stat().st_size)
+        return
+    print(json.dumps(dict(result="stopped" if stopped else "passed",seconds=round(time.monotonic()-start,2),notes=count,
         disruptions=disruptions,peak_recovery_seconds=round(max_recovery,2),bytes=size,
         growth_bytes=size-baseline,restored=True,projection=digest,decisions=reference[1])), flush=True)
 
@@ -267,10 +317,10 @@ if __name__ == "__main__":
     parser.add_argument("--max-mib",type=int,default=1024)
     parser.add_argument("--stop-file",type=Path)
     args=parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="kr-soak-") as name:
+    with tempfile.TemporaryDirectory(prefix="kr-soak-") as name, private_home(name) as root:
         nodes=[]
         try:
-            run(args,Path(name).resolve(),nodes)
+            run(args,root,nodes)
         finally:
             for node in nodes:
                 node.stop()

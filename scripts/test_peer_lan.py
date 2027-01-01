@@ -82,6 +82,28 @@ class PeerLab(unittest.TestCase):
             guest_args(2, "../other")
 
     @patch("lan_appliance.shutil.which", return_value="qemu")
+    @patch("lan_appliance.ARCH", "aarch64")
+    def test_mixed_guest_has_one_translated_cpu_and_only_a_private_wire(self, _which):
+        for external in (True, False):
+            args = guest_args(2, "x86_64", external_switch=external)
+            self.assertEqual(args[args.index("-machine")+1], "q35")
+            self.assertEqual(args[args.index("-smp")+1], "1")
+            for flag in ("-no-user-config", "-nodefaults", "virtio-serial-pci", "virtio-rng-pci"):
+                self.assertIn(flag, args)
+            self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "-netdev"], [
+                "stream,id=wire,server=off,addr.type=unix,addr.path=link2" if external else
+                "stream,id=wire2,server=off,addr.type=unix,addr.path=link2"
+            ])
+            self.assertEqual(sum(s.startswith("virtio-net-pci,netdev=") for s in args), 1)
+            for flag in ("-nic", "-net", "-drive", "-virtfs", "-fsdev", "-blockdev"):
+                self.assertNotIn(flag, args)
+        with patch("lan_appliance.ARCH", "x86_64"):
+            native = guest_args(2, "x86_64")
+            self.assertTrue(native[native.index("-machine")+1].startswith("microvm,"))
+            self.assertEqual(native[native.index("-smp")+1], "2")
+            self.assertIn("virtio-serial-device", native)
+
+    @patch("lan_appliance.shutil.which", return_value="qemu")
     def test_partition_uses_one_private_stream_per_guest_without_a_monitor(self, _which):
         with patch("lan_appliance.ARCH", "aarch64"):
             for index in range(3):

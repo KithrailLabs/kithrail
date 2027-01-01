@@ -1,14 +1,94 @@
 """No accounts, subprocesses, network, model files or VM required."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from team_trial import approved_proposal, assess, decision_receipt, participants, verify_scope
+from team_trial import Team, approved_proposal, assess, decision_receipt, participants, verify_scope
 from verify_peer_os import Linux, goal_progress, launch
+
+
+class BaselineCapacity(unittest.TestCase):
+    def setUp(self):
+        self.ready = dict(
+            jobs=[], blocked="Waiting for inactivity", automatic_guest_blocked="Waiting for inactivity",
+            contribution=dict(enabled=True, max_cpu_percent=85, min_free_mib=1024),
+            resource_limits={"guest": {"memory_mib": 512}},
+            health=dict(total_mib=4096, free_mib=1536, cpu_pct=84, hot=False,
+                        memory_retry_secs=0, memory_pressure=False))
+
+    def run_trial(self, change=None, *, deadline=31, late=False, failed=False):
+        self.now, self.starts = 0, []
+
+        def wait(seconds):
+            self.now += seconds
+
+        def start(op, *, project):
+            self.assertEqual((op, project), ("baseline", "exercise"))
+            self.starts.append(self.now)
+
+        def state():
+            if self.starts:
+                return dict(self.ready, baseline=dict(
+                    failure="Interrupted" if failed else None, passed=True,
+                    checks=[dict(name="boarding", status=0, output="OK", millis=1)]))
+            if self.now == 14.5:
+                if late:
+                    self.now += 20
+                if change:
+                    return dict(self.ready, **change)
+            return self.ready
+
+        node = SimpleNamespace(device={"id": "fixture"}, path=Path("test"), rpc=start)
+        team = Team(node, "exercise", "owner", SimpleNamespace(deadline=deadline),
+                    SimpleNamespace(wait=wait))
+        team.state, team.index = state, 1
+        with patch("team_trial.time.monotonic", lambda: self.now), patch("team_trial.output"):
+            team.baseline(True)
+
+    def test_first_baseline_needs_continuous_capacity_under_the_same_deadline(self):
+        self.run_trial()
+        self.assertEqual(self.starts, [15])
+        for change in (
+                dict(automatic_guest_blocked="Waiting for CPU load to settle"),
+                dict(automatic_guest_blocked="Contributions paused"),
+                dict(health=dict(self.ready["health"], cpu_pct=85)),
+                dict(health=dict(self.ready["health"], free_mib=1535)),
+                dict(health={k: v for k, v in self.ready["health"].items() if k != "memory_retry_secs"}),
+                dict(health=dict(self.ready["health"], memory_pressure=True)),
+                dict(health=dict(self.ready["health"], memory_retry_secs=1)),
+                dict(health=dict(self.ready["health"], hot=True)),
+                dict(resource_limits={"guest": {"memory_mib": 513}}),
+                dict(contribution=dict(self.ready["contribution"], enabled=False)),
+                dict(jobs=[{}]), dict(blocked="GPU limit")):
+            with self.subTest(change=change):
+                self.run_trial(change)
+                self.assertEqual(self.starts, [30])
+
+    def test_deadline_or_late_capacity_never_starts_a_baseline(self):
+        for deadline, late in [(15, False), (31, True)]:
+            with self.assertRaisesRegex(RuntimeError, "Timed out waiting for safe VM capacity"):
+                self.run_trial(deadline=deadline, late=late)
+            self.assertFalse(self.starts)
+
+    def test_interrupted_baseline_is_not_repeated(self):
+        with self.assertRaisesRegex(RuntimeError, "Unexpected VM baseline result"):
+            self.run_trial(failed=True)
+        self.assertEqual(self.starts, [15])
+
+    def test_hidden_guest_cooldown_is_visible_on_timeout(self):
+        self.ready["automatic_guest_blocked"] = "Waiting for CPU load to settle"
+        with self.assertRaisesRegex(RuntimeError, "Timed out waiting for safe VM capacity") as error:
+            self.run_trial(deadline=31)
+        report = json.loads("{" + str(error.exception).split(" {", 1)[1])
+        self.assertEqual(report["dwell_ms"], {"cpu_wait": 31000})
+        self.assertNotIn("Waiting for", str(error.exception))
+        self.assertFalse(self.starts)
 
 
 class ReviewCapacity(unittest.TestCase):
@@ -209,6 +289,112 @@ class TeamScope(unittest.TestCase):
                 node.rpc.return_value = dict(local, **{field: value})
                 with self.assertRaisesRegex(RuntimeError, "loopback-only"):
                     state(node, "trial")
+
+    def test_four_daemon_review_requires_distinct_operators_and_no_rewards(self):
+        from verify_distributed_team import check_groups, verify_groups
+        nodes = [Mock(device=dict(id=str(n)*64)) for n in range(1, 5)]
+        ids = {n.device["id"] for n in nodes}
+        operators = {n.device["id"]: str(i)*64 for i, n in enumerate(nodes, start=5)}
+        roster = dict(operators=operators, excluded=[])
+        check_groups(roster, ids)
+        for invalid in (None, dict(roster, excluded=[next(iter(operators.values()))]),
+                        dict(roster, operators={i:"a"*64 for i in ids}),
+                        dict(roster, operators={**operators, "f"*64:"b"*64})):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                check_groups(invalid, ids)
+        policy = dict(public_reviews=roster, allow_publish=False)
+        snapshot = dict(network=True, loopback_only=True, accounts=[], bindings=[],
+                        view=dict(spec=dict(publish=False, allowed_providers=["local"]), tasks={}),
+                        policy=policy, rewards={"state":"disabled"})
+        for node in nodes:
+            node.rpc.return_value = snapshot
+        verify_groups(nodes, "trial", roster)
+        for change in (dict(rewards={"state":"enabled"}), dict(policy=dict(policy, allow_publish=True)),
+                       dict(policy=dict(policy, public_reviews=None))):
+            nodes[-1].rpc.return_value = dict(snapshot, **change)
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                verify_groups(nodes, "trial", roster)
+
+    def test_distributed_team_never_mixes_packaged_and_staged_binaries(self):
+        from verify_distributed_team import options
+        args = options(["--binary", "trusted", "--separate-operators"])
+        self.assertEqual(args.binary, Path("trusted"))
+        self.assertTrue(args.separate_operators)
+        self.assertFalse(args.while_active)
+        staged = ["--daemon", "one", "--vm", "two", "--worker", "three",
+                  "--image", "four", "--weights", "five"]
+        self.assertIsNone(options(staged).binary)
+        for argv in ([], ["--binary", "trusted", "--weights", "other"],
+                     staged[:-2], staged+["--binary", "trusted"]):
+            with patch("sys.stderr"), self.subTest(argv=argv), self.assertRaises(SystemExit):
+                options(argv)
+
+    @unittest.skipUnless(os.name == "posix", "Unix profile ownership")
+    def test_team_cli_isolated_from_provider_and_profile_environment(self):
+        from soak import private_home
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            secrets = dict(CURSOR_API_KEY="fixture", KITHRAIL_HOME="user",
+                           KITHRAIL_KEY_FILE="user", SSH_AUTH_SOCK="user", HTTPS_PROXY="user",
+                           CLAUDE_CONFIG_DIR="user", CODEX_HOME="user", GIT_DIR="user")
+            original = tempfile.gettempdir()
+            with patch.dict(os.environ, secrets):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    with private_home(directory) as scratch:
+                        self.assertEqual(root, scratch)
+                        self.assertEqual(tempfile.gettempdir(), str(root))
+                        env = os.environ.copy()
+                        raise RuntimeError("interrupted")
+                self.assertTrue(secrets.items() <= os.environ.items())
+                self.assertEqual(tempfile.gettempdir(), original)
+            self.assertFalse(set(secrets) & env.keys())
+            self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+            self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+            for name in ("HOME", "TMPDIR", "CFFIXED_USER_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+                self.assertTrue(Path(env[name]).is_relative_to(root))
+
+    @unittest.skipUnless(os.name == "posix", "Unix profile ownership")
+    def test_private_home_refuses_shared_storage(self):
+        from soak import private_home
+        with tempfile.TemporaryDirectory() as directory:
+            shared = Path(directory) / "shared"
+            shared.mkdir()
+            shared.chmod(0o750)
+            with self.assertRaisesRegex(ValueError, "owner-only"), private_home(shared):
+                self.fail("A group-readable profile was accepted")
+
+    def test_four_daemon_evidence_cannot_substitute_a_reviewer_for_the_validator(self):
+        from verify_distributed_team import check_evidence
+        owner, *peers = [Mock(device={"id":name}) for name in ("owner", "one", "two", "validator")]
+        change = dict(published=False, adopted=False, validator="one")
+        owner.rpc.return_value = dict(network=True, loopback_only=True, accounts=[], bindings=[],
+             view=dict(spec=dict(publish=False, allowed_providers=["local"]), tasks={}, candidates={"c":change}))
+        with self.assertRaisesRegex(RuntimeError, "validator"):
+            check_evidence(owner, "trial", "c", peers[:2], peers[-1])
+
+    def test_four_daemons_must_observe_the_exact_useful_outcome(self):
+        from verify_distributed_team import check_observation
+        owner = dict(owner="author", scope="scope")
+        statement = dict(work="work", proposal="candidate", evidence="reruns")
+        task = dict(statement, authors=["author"], verifier="validator", status="integrated",
+                    reviews=[dict(device="A", approved=True), dict(device="B", approved=True)])
+        result = dict(challenge="nonce", tasks=[task], findings=[])
+        signed = dict(brief=owner, observer="A", version=1, result=result)
+
+        def check(data):
+            check_observation(data, owner, "A", statement, "nonce", "integrated",
+                              "validator", {"A", "B"})
+        check(signed)
+        for changed in (dict(observer="B"), dict(brief=dict(owner, scope="other")),
+                        dict(result=dict(result, challenge="old"))):
+            with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                check(dict(signed, **changed))
+        for changed in (dict(verifier="A"), dict(authors=["B"]), dict(status="verified_proposal"),
+                        dict(proposal="replaced"), dict(evidence="different"),
+                        dict(reviews=[task["reviews"][0]]*2),
+                        dict(reviews=[task["reviews"][0], dict(device="B", approved=False)])):
+            with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                check(dict(signed, result=dict(result, tasks=[dict(task, **changed)])))
 
     def test_receipt_requires_the_explanations_and_all_three_proofs(self):
         plan = dict(text="Plan a task", links=["task", "a"*64])

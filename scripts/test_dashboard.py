@@ -27,11 +27,14 @@ class DashboardScope(unittest.TestCase):
         self.assertEqual([k for k in env if k.startswith("KITHRAIL_TEST_")], ["KITHRAIL_TEST_CPU_BROWSER"])
 
     def test_offline_suite_cannot_inherit_or_request_extra_authority(self):
-        conflicts = (("--scenario", "coding"), ("--scenario", "controls"), ("--fetch-tools",),
-                     ("--while-active",), ("--prepare-registry",), ("--ollama-library", "/other"))
+        conflicts = (("--scenario", "coding"), ("--scenario", "controls"), ("--scenario=controls",),
+                     ("--fetch-tools",), ("--while-active",), ("--prepare-registry",),
+                     ("--ollama-library", "/other"))
         for extra in conflicts:
-            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                self.setup_env("--offline-suite", *extra)
+            for args in (("--offline-suite", *extra), (*extra, "--offline-suite")):
+                with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    self.setup_env(*args)
+        self.assertEqual(self.setup_env(), self.setup_env("--scenario", "controls"))
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             options(["--binary", "missing", "--offline-suite"])
 

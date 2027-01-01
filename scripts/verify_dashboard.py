@@ -29,7 +29,7 @@ def options(argv=None):
     parser.add_argument("--fetch-tools", action="store_true",
                         help="Allow locked npm dependencies and the matching Playwright shell to download")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--scenario", default="controls",
+    mode.add_argument("--scenario",
                       choices=(*OFFLINE_CASES, "guests", "coding", "self", "scheduler", "ollama", "connect"))
     mode.add_argument("--offline-suite", action="store_true",
                       help="Run ten dashboard checks with fresh profiles and cached tools. "
@@ -42,6 +42,10 @@ def options(argv=None):
     parser.add_argument("--prepare-registry", action="store_true",
                         help="For scheduler, allow a 64 MiB public registry download and offline tests")
     args = parser.parse_args(argv)
+    # Older argparse versions can treat an explicit value identical to the
+    # default as absent when checking mutually exclusive options.
+    if args.scenario is None:
+        args.scenario = "controls"
     if args.offline_suite and args.fetch_tools:
         parser.error("--offline-suite requires an existing --cache and excludes downloads")
     if not args.cache and not args.fetch_tools:

@@ -380,7 +380,7 @@
             {:else if choice==='develop'}
               <p>Give the team work on scheduling, search, editing context, avatars and tests. A private Linux guest builds a workspace of six Rust crates. Prepare Rust dependencies once, then set up Continuous work in Projects.</p>
             {:else if choice==='runtime'}
-              <p>Include planning, agent coordination, work allocation and workforce coverage. A private Linux guest tests a workspace of 16 Rust crates. Each guest needs at least 3 GiB of memory, 6 GiB of disk and the OpenSSL development tools. Prepare dependencies once in Projects.</p>
+              <p>Include planning, agent coordination, work allocation and workforce coverage. A private Linux guest tests the runtime together with the fleet, scheduler and other dependencies. Each guest needs at least 3 GiB of memory, 6 GiB of disk and the OpenSSL development tools. Prepare dependencies once in Projects.</p>
             {:else if choice==='schedule'}
               <p>Propose changes to priority, project focus and scheduler tests. The private guest checks the core and scheduler crates together using the pinned lockfile. Prepare offline Rust dependencies before validation.</p>
             {:else}

@@ -1398,7 +1398,7 @@ try{
     await click('Import ProjectSpec');
     await click('Kithrail source');
     await click('Develop runtime');
-    await dialog().getByText(/16 Rust crates/).waitFor();
+    await dialog().getByText(/tests the runtime together with the fleet, scheduler/).waitFor();
     await click('Develop Kithrail');
     await dialog().getByText(/six Rust crates/).waitFor();
     await click('Choose kithrail checkout');

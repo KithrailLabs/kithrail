@@ -367,18 +367,37 @@ async fn development_suite(runtime: bool) -> Result<()> {
             .contains("Verified scheduler priority contract"),
         "the independent scheduler priority check did not complete"
     );
+    // Each whole crate in the approved checkout must appear once in the
+    // guest's completed workspace. Single-file inputs are support files.
+    let mut expected: Vec<_> = spec.repos[0]
+        .inputs
+        .iter()
+        .filter_map(|path| path.strip_prefix("crates/"))
+        .filter(|name| !name.contains('/'))
+        .collect();
+    let header = format!("Kithrail development {} crates, ", expected.len());
+    ensure!(
+        report.stdout.lines().any(|line| line.starts_with(&header)),
+        "missing {header}"
+    );
+    let mut summaries = report
+        .stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("Passed workspace checks for "));
+    let mut checked: Vec<_> = summaries
+        .next()
+        .context("missing completed workspace")?
+        .split(", ")
+        .collect();
+    ensure!(summaries.next().is_none(), "ambiguous workspace report");
+    expected.sort_unstable();
+    checked.sort_unstable();
+    assert_eq!(checked, expected);
     if runtime {
-        for proof in [
-            "Kithrail development 16 crates",
-            "test result: ok.",
-            "Passed workspace checks for",
-            "supervision, sync, runtime",
-        ] {
-            ensure!(report.stdout.contains(proof), "missing {proof}");
-        }
+        assert!(checked.contains(&"fleet"));
+        assert!(report.stdout.contains("test result: ok."));
     } else {
         for proof in [
-            "Kithrail development 6 crates",
             "every_part_is_reproducible ... ok",
             "bounded_exploration_and_eligibility ... ok",
             "connected_scopes_are_local_and_bound_to_reviewable_changes ... ok",

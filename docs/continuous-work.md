@@ -20,7 +20,7 @@ For wallet-free work choose **No, continue without rewards** on first launch. Us
 | Scope | Eligible changes | Required check | Minimum per guest |
 | --- | --- | --- | --- |
 | **Develop Kithrail** | Scheduling, focus, source search, symbol matching, editing context, avatars and related tests | Six Rust crates | 2 cores, 2 GiB RAM, 2 GiB disk, 192 MiB transfers, 20 minutes |
-| **Develop runtime** | The smaller scope plus planning, work allocation, agent coordination, role coverage and runtime tests | Sixteen Rust crates including the daemon runtime and its dependencies | 2 cores, 3 GiB RAM, 6 GiB disk, 512 MiB transfers, 40 minutes |
+| **Develop runtime** | The smaller scope plus planning, work allocation, agent coordination, role coverage and runtime tests | The entire approved Rust workspace for this preset, including the runtime, fleet and scheduler crates | 2 cores, 3 GiB RAM, 6 GiB disk, 512 MiB transfers, 40 minutes |
 
 If **Setup guide** shows **Prepare Rust dependencies**, open it to review the selected lockfile and package checksums. **Projects → Local baseline** opens the same review when required dependencies are missing. An empty-cache run of **Develop runtime** downloaded about 136 MiB. The initial limit is 128 MiB. For that runtime package selection, you can choose the suggested 256 MiB limit or enter your own. Review the amount and confirm before choosing **Prepare registry**. Fully cached installations use a zero download allowance and still require confirmation. Return to **Projects** to run the baseline.
 

@@ -1,8 +1,9 @@
-<p align="center">
-  <img src="desktop/src-tauri/icons/app.svg" width="88" height="88" alt="">
-</p>
-
-<h1 align="center">Kithrail</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/core-on-dark.svg">
+    <img src="docs/images/core-on-light.svg" width="452" alt="Kithrail Core">
+  </picture>
+</h1>
 
 <p align="center"><strong>Next-generation AI agent and model management</strong></p>
 <p align="center">All your models. All your machines. One development team.</p>
@@ -20,7 +21,7 @@
 
 Queue a feature in one project, report a bug in another and close the dashboard. Your agents keep working.
 
-![Kithrail agent network concept. Four agents shown by role across three computers. The planner coordinates a search improvement, the coder updates the index, the tester measures speed and an idle Mac Studio hosts the reviewer.](docs/images/kithrail-network.png)
+![Kithrail agent network concept. Four agents shown by role across three computers. The planner coordinates a search improvement, the coder updates the index, the tester measures speed and an idle Mac Studio hosts the reviewer.](docs/images/kithrail-network.svg)
 
 <p align="center"><em>Product concept · Four local agents working across three machines. <a href="#try-the-preview">See what runs today.</a></em></p>
 

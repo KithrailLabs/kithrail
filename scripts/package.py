@@ -204,7 +204,8 @@ def rewrite_guide_links(data, pathname, revision):
 def reference_files():
     """Shared allowlist for packaging and the independent bundle checker."""
     return (
-        "README.md", "SECURITY.md", "desktop/src-tauri/icons/app.svg", "docs/images/kithrail-network.png",
+        "README.md", "SECURITY.md", "desktop/src-tauri/icons/app.svg", "docs/images/kithrail-network.svg",
+        "docs/images/core-on-dark.svg", "docs/images/core-on-light.svg",
         "docs/getting-started.md", "docs/continuous-work.md", "docs/focus.md", "docs/models.md",
         "docs/contributions.md", "docs/native-builds.md", "docs/project-controls.md",
         "docs/public-work.md",

@@ -152,7 +152,8 @@ def notices(src, data, arch=ARCH):
     # Preserve the relative links in the operator guide. Include the installer
     # source and its lockfile, but never a downloaded SDK or user profile.
     for pathname in [
-        "README.md", "SECURITY.md", "desktop/src-tauri/icons/app.svg", "docs/images/kithrail-network.png",
+        "README.md", "SECURITY.md", "desktop/src-tauri/icons/app.svg", "docs/images/kithrail-network.svg",
+        "docs/images/core-on-dark.svg", "docs/images/core-on-light.svg",
         "docs/getting-started.md", "docs/continuous-work.md", "docs/focus.md", "docs/models.md",
         "docs/THIRD_PARTY.md", "docs/operations.md", "docs/verification.md",
         "docs/security.md", "docs/peer-trial.md", "docs/v2-scope.md",

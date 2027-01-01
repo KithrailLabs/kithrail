@@ -2,6 +2,12 @@
 use super::*;
 use rusqlite::TransactionBehavior;
 
+pub enum SubscriberCheck {
+    Inspect,
+    Enroll,
+    Assigned,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct Exposure {
     pub units: u64,
@@ -24,6 +30,10 @@ pub struct Allowance {
     pub cap_micros: u64,
     pub billed_micros: u64,
     pub outstanding: Map<Exposure>,
+    /// A private work digest maps to the one unresolved included invocation.
+    /// Models on the same account share this guard across process restarts.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub pending_work: Map<Id>,
     /// A single owner-authorized reservation may cover sequential requests.
     /// The money stays held until the owner confirms the final statement.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,11 +52,18 @@ impl Default for Allowance {
             cap_micros: 0,
             billed_micros: 0,
             outstanding: Map::new(),
+            pending_work: Map::new(),
             batch: None,
         }
     }
 }
 impl Allowance {
+    /// The device grant covers [start, reset). Only the owner can open a new
+    /// window. A provider's reset does not renew a local allowance.
+    pub fn in_window(&self, at: u64) -> bool {
+        self.start <= at && self.reset.is_none_or(|end| at < end)
+    }
+
     pub fn reserve_floor(&self, at: u64, urgent: bool) -> u64 {
         let percent =
             |n: u8| ((self.capacity as u128) * u128::from(n) / 100).min(u64::MAX as u128) as u64;
@@ -66,6 +83,9 @@ impl Allowance {
         }
     }
     pub fn available(&self, at: u64, urgent: bool) -> Exposure {
+        if !self.in_window(at) {
+            return Exposure::default();
+        }
         let mut e = Exposure {
             units: self
                 .capacity
@@ -85,10 +105,7 @@ impl Allowance {
             "duplicate reservation"
         );
         ensure!(worst.micros > 0 || worst.units > 0, "no enforceable bound");
-        ensure!(
-            self.start <= at && self.reset.is_none_or(|v| v > at),
-            "refresh allowance before reuse"
-        );
+        ensure!(self.in_window(at), "refresh allowance before reuse");
         // The funding check happens again inside the write transaction.
         // Never overlap metered work, even if the local account limit is
         // higher than the enforceable provider ceiling.
@@ -119,6 +136,7 @@ impl Allowance {
         }
         self.batch = None;
         self.outstanding.remove(token);
+        self.pending_work.retain(|_, held| held != token);
         self.spent = self.spent.saturating_add(actual.units);
         self.billed_micros = self.billed_micros.saturating_add(actual.micros);
         Ok(())
@@ -133,6 +151,80 @@ fn receipt(db: &Connection, account: &str, action: &str, detail: &impl Serialize
 }
 
 impl Store {
+    /// Pin one opaque, device-keyed login label per dedicated CLI profile.
+    /// An expired or withdrawn session may never replace another login.
+    pub fn check_subscriber(
+        &self,
+        alias: &str,
+        provider: &str,
+        tag: &str,
+        mode: SubscriberCheck,
+    ) -> Result<()> {
+        ensure!(
+            (matches!(
+                (provider, alias),
+                ("codex", "codex-included") | ("claude", "claude-included")
+            ) || (provider == "cursor"
+                && valid_name(alias)
+                && !matches!(alias, "codex-included" | "claude-included")))
+                && valid_hash(tag),
+            "invalid personal subscription identity"
+        );
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if matches!(mode, SubscriberCheck::Assigned) {
+            let grant = tx
+                .query_row(
+                    "SELECT data FROM local WHERE id=?1",
+                    [format!("account-authorization/{alias}")],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .map(load::<serde_json::Value>)
+                .transpose()?;
+            ensure!(
+                grant.as_ref().is_some_and(|g| g["provider"] == provider),
+                "subscription authority was withdrawn"
+            );
+        }
+        let key = format!("provider-login/{alias}");
+        if provider == "cursor" {
+            // Multiple keys can draw from the same subscription. Comparing an
+            // owner-only keyed commitment catches active duplicate aliases
+            // without storing a plaintext provider identity.
+            let other:bool=tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM local WHERE id GLOB 'provider-login/*' AND id!=?1 AND data=?2)",
+                params![key,bytes(&tag)?], |row|row.get(0))?;
+            ensure!(
+                !other,
+                "this Cursor user already has a shared allowance under another alias"
+            );
+        }
+        let old = tx
+            .query_row("SELECT data FROM local WHERE id=?1", [&key], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .map(load::<Id>)
+            .transpose()?;
+        if let Some(previous) = old {
+            ensure!(
+                previous == tag,
+                "provider login changed. Withdraw the previous subscription and approve this account separately"
+            );
+        } else if !matches!(mode, SubscriberCheck::Inspect) {
+            ensure!(
+                provider != "cursor" || !matches!(mode, SubscriberCheck::Assigned),
+                "review the current Cursor account and reconnect these models before assigning work"
+            );
+            tx.execute(
+                "INSERT INTO local(id,data) VALUES(?1,?2)",
+                params![key, bytes(&tag)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub fn billing_history(
         &self,
         account: &str,
@@ -195,7 +287,25 @@ impl Store {
         authorization: &impl Serialize,
         settings: &impl Serialize,
     ) -> Result<Allowance> {
+        self.configure_account_and_registry(account, new, authorization, settings, None)
+    }
+    /// Account changes and worker generations must commit together. A crash
+    /// cannot attach a new credential grant to an older technical history.
+    pub fn configure_account_and_registry(
+        &self,
+        account: &str,
+        new: Allowance,
+        authorization: &impl Serialize,
+        settings: &impl Serialize,
+        registry: Option<&serde_json::Value>,
+    ) -> Result<Allowance> {
         self.replace_allowance(account, new, |tx| {
+            if let Some(value) = registry {
+                tx.execute(
+                    "INSERT OR REPLACE INTO local(id,data) VALUES('agent-incarnations/v1',?1)",
+                    [bytes(value)?],
+                )?;
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO local(id,data) VALUES(?1,?2)",
                 params![
@@ -222,6 +332,7 @@ impl Store {
                 && new.reserve_percent <= 100
                 && new.emergency_percent <= new.reserve_percent
                 && new.outstanding.is_empty()
+                && new.pending_work.is_empty()
                 && new.batch.is_none(),
             "invalid policy"
         );
@@ -234,6 +345,7 @@ impl Store {
             receipt(tx, account, "allowance", &new)?;
             // Editing a limit may never refund settled or unresolved charges.
             new.outstanding = std::mem::take(&mut a.outstanding);
+            new.pending_work = std::mem::take(&mut a.pending_work);
             if a.reset.is_none_or(|r| r > now() || new.start < r) {
                 new.spent = new.spent.max(a.spent);
                 new.billed_micros = new.billed_micros.max(a.billed_micros);
@@ -249,15 +361,87 @@ impl Store {
         worst: Exposure,
         urgent: bool,
     ) -> Result<Allowance> {
+        self.reserve_for(account, token, worst, urgent, None)
+    }
+    /// Check the pending invocation and create its hold in one transaction.
+    /// Always use a fresh reservation ID so a prior statement cannot settle
+    /// another attempt at the same work.
+    pub fn reserve_for(
+        &self,
+        account: &str,
+        token: Id,
+        worst: Exposure,
+        urgent: bool,
+        work: Option<Id>,
+    ) -> Result<Allowance> {
+        self.reserve_for_with_minimum(account, token, worst, urgent, work, 1)
+    }
+    /// Admit one call only when the remaining included work could still
+    /// finish. Check the shared balance and create the hold in the same
+    /// transaction. Later calls still need their own admission and receipt.
+    pub fn reserve_for_with_minimum(
+        &self,
+        account: &str,
+        token: Id,
+        worst: Exposure,
+        urgent: bool,
+        work: Option<Id>,
+        minimum: u64,
+    ) -> Result<Allowance> {
         self.change_ledger(account, |a, tx| {
+            let at = now();
+            ensure!(minimum > 0, "empty call requirement");
+            if minimum > 1 {
+                ensure!(
+                    work.is_some() && a.available(at, urgent).units >= minimum,
+                    "not enough included calls to finish this review"
+                );
+            }
+            if let Some(key) = work {
+                ensure!(
+                    valid_hash(&key) && worst.units == 1 && worst.micros == 0,
+                    "invalid included work reservation"
+                );
+                ensure!(
+                    !a.pending_work.contains_key(&key),
+                    "included request awaits reconciliation"
+                );
+                a.pending_work.insert(key, token.clone());
+            }
             receipt(
                 tx,
                 account,
                 "reserve",
                 &serde_json::json!({"reservation":token,"maximum":worst,"urgent":urgent}),
             )?;
-            a.hold(token, worst, now(), urgent)
+            a.hold(token, worst, at, urgent)
         })
+    }
+    /// A complete but malformed review has consumed an evidence attempt.
+    /// Only retire the replay marker for that exact invocation. Its original
+    /// maximum stays reserved until a separate billing reconciliation.
+    pub fn acknowledge_review_format(&self, account: &str, work: &str, token: &str) -> Result<()> {
+        self.change_ledger(account, |a, tx| {
+            // The owner can settle between dispatch and saving the review.
+            // A late acknowledgement must never release a newer request.
+            if !a.outstanding.contains_key(token) {
+                return Ok(());
+            }
+            ensure!(
+                a.pending_work.get(work).is_some_and(|id| id == token)
+                    && a.outstanding[token].units == 1
+                    && a.outstanding[token].micros == 0,
+                "review reservation changed"
+            );
+            a.pending_work.remove(work);
+            receipt(
+                tx,
+                account,
+                "review-format",
+                &serde_json::json!({"reservation":token}),
+            )
+        })?;
+        Ok(())
     }
     pub fn settle(&self, account: &str, token: &str, actual: &Exposure) -> Result<Allowance> {
         self.change_ledger(account, |a, tx| {
@@ -287,9 +471,23 @@ impl Store {
         Ok(values)
     }
     pub fn withdraw_account(&self, account: &str, settings: &impl Serialize) -> Result<()> {
+        self.withdraw_account_and_registry(account, settings, None)
+    }
+    pub fn withdraw_account_and_registry(
+        &self,
+        account: &str,
+        settings: &impl Serialize,
+        registry: Option<&serde_json::Value>,
+    ) -> Result<()> {
         ensure!(valid_name(account), "invalid account alias");
         let mut db = self.db()?;
         let tx = db.transaction()?;
+        if let Some(value) = registry {
+            tx.execute(
+                "INSERT OR REPLACE INTO local(id,data) VALUES('agent-incarnations/v1',?1)",
+                [bytes(value)?],
+            )?;
+        }
         tx.execute(
             "DELETE FROM local WHERE id=?1",
             [format!("account-authorization/{account}")],
@@ -297,6 +495,10 @@ impl Store {
         tx.execute(
             "DELETE FROM local WHERE id=?1",
             [format!("limits/account/{account}")],
+        )?;
+        tx.execute(
+            "DELETE FROM local WHERE id=?1",
+            [format!("provider-login/{account}")],
         )?;
         receipt(&tx, account, "withdraw", &())?;
         tx.execute(

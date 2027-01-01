@@ -162,7 +162,15 @@ async fn exercise(fault: Fault) -> Result<()> {
         stalled: stalled.clone(),
     };
     let router = Router::builder(endpoint).accept(ALPN, handler).spawn();
-    let run = client.pull_inner(&address, 4096, GAP);
+    // An accelerated handshake timeout can trigger a valid retry before the
+    // test server has even observed the request that triggers revocation.
+    // Exercise these membership changes with the actual production idle
+    // limit. The test still requires one connection and an eight-second cap.
+    let idle = match fault {
+        Fault::Deny | Fault::Revoke => IDLE,
+        _ => GAP,
+    };
+    let run = client.pull_inner(&address, || 4096, idle);
     let count = || connections.load(Ordering::SeqCst);
     match fault {
         Fault::Deny => {
@@ -172,14 +180,18 @@ async fn exercise(fault: Fault) -> Result<()> {
             assert_eq!(a.view(&project)?.knowledge.len(), 1);
         }
         Fault::Revoke => {
-            let revoke = async {
-                stalled.notified().await;
-                a.revoke(&project, &b.identity().id())
-            };
-            let (result, changed) = tokio::join!(run, revoke);
-            changed?;
-            assert!(result.is_err());
-            assert_eq!(count(), 1);
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                _ = stalled.notified() => {}
+                _ = &mut run => bail!("inventory ended before the first stalled response"),
+            }
+            assert_eq!(count(), 1, "a retry preceded revocation");
+            a.revoke(&project, &b.identity().id())?;
+            let error = run.await.unwrap_err();
+            assert_eq!(error.to_string(), "peer is not a different enrolled device");
+            assert_eq!(count(), 1, "a second connection used a revoked grant");
+            assert_eq!(a.view(&project)?.knowledge.len(), 1);
             assert!(a.get(&project, &proof).is_err());
         }
         Fault::BusyTwice => {
@@ -258,9 +270,12 @@ async fn a_silent_first_handshake_refreshes_the_enrolled_contact() -> Result<()>
         project: project.clone(),
         addr: EndpointAddr::new(good.addr.id).with_ip_addr(silent.local_addr()?),
     };
-    let progress = timeout(Duration::from_secs(5), client.pull_inner(&stale, 4096, GAP))
-        .await
-        .context("initial handshake blocked the refreshed ticket")??;
+    let progress = timeout(
+        Duration::from_secs(5),
+        client.pull_inner(&stale, || 4096, GAP),
+    )
+    .await
+    .context("initial handshake blocked the refreshed ticket")??;
     assert!(progress.reconnected && progress.changed);
     assert_eq!(member.view(&project)?.spec.name, "Onboarding");
     client.close().await?;
@@ -329,6 +344,7 @@ async fn invitation_invalidates_the_snapshot_but_revocation_denies_the_request()
     let server = Peer::loopback(owner.clone(), 0).await?;
     let client = Peer::loopback(caller.clone(), 0).await?;
     let exchange = Exchange {
+        db: caller.clone(),
         conn: client
             .router
             .endpoint()

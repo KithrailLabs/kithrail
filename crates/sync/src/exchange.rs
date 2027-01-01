@@ -23,6 +23,7 @@ impl fmt::Display for Retry {
 impl std::error::Error for Retry {}
 
 pub(super) struct Exchange {
+    db: Store,
     pub conn: Connection,
     project: Id,
     idle: Option<Duration>,
@@ -83,6 +84,10 @@ impl Exchange {
             project: self.project.clone(),
             query,
         })?;
+        ensure!(
+            self.db.reserve_peer_payload(data.len() as u64)?,
+            "peer transfer allowance exhausted"
+        );
         let mut rx = self
             .wait(async {
                 let (mut tx, rx) = self.conn.open_bi().await?;
@@ -99,6 +104,10 @@ impl Exchange {
             ensure!(
                 chunk.len() <= PACKET_LIMIT - bytes.len(),
                 "manifest too large"
+            );
+            ensure!(
+                self.db.reserve_peer_payload(chunk.len() as u64)?,
+                "peer transfer allowance exhausted"
             );
             bytes.extend_from_slice(&chunk);
         }
@@ -176,6 +185,7 @@ impl Peer {
             return Err(Retry::PolicyChanged.into());
         }
         let mut session = Exchange {
+            db: self.server.db.clone(),
             conn,
             project: p.to_owned(),
             idle,

@@ -52,6 +52,14 @@ pub fn vault_get(name: &str) -> Result<Zeroizing<String>> {
         .context("credential unavailable in this device's key store")?;
     Ok(Zeroizing::new(value))
 }
+/// An unavailable or locked credential store is not an empty slot.
+pub fn vault_optional(name: &str) -> Result<Option<Zeroizing<String>>> {
+    match keyring::Entry::new("dev.kithrail.node", name)?.get_password() {
+        Ok(value) => Ok(Some(Zeroizing::new(value))),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => bail!("unlock this device's operating system credential store first"),
+    }
+}
 pub fn vault_delete(name: &str) -> Result<()> {
     keyring::Entry::new("dev.kithrail.node", name)?.delete_credential()?;
     Ok(())
@@ -121,6 +129,14 @@ impl Identity {
     }
     pub fn database(&self) -> Zeroizing<Key> {
         Zeroizing::new(self.derive("dev.kithrail/sqlcipher/v1"))
+    }
+    /// Domain-separated, device-private commitment. Even predictable hardware
+    /// and account details cannot be compared between different devices.
+    /// Never return the key or pass agent-controlled text into this method.
+    pub fn local_commitment<T: Serialize>(&self, domain: &str, value: &T) -> Id {
+        let key = Zeroizing::new(self.derive("dev.kithrail/local-commitment/v1"));
+        let bytes = Zeroizing::new(signing_bytes(domain, value));
+        blake3::keyed_hash(&key, &bytes).to_hex().to_string()
     }
     fn box_pair(&self) -> (<BoxKem as Kem>::PrivateKey, <BoxKem as Kem>::PublicKey) {
         BoxKem::derive_keypair(&self.derive("dev.kithrail/hpke/v1"))
@@ -212,6 +228,18 @@ impl<T: Serialize> Signed<T> {
 }
 
 pub type Record = Signed<Event>;
+
+/// Validate an operator's public signing point before requesting an
+/// independent attestation. Possession still requires a strict signature.
+pub fn check_operator_key(value: &str) -> Result<()> {
+    ensure!(
+        valid_hash(value),
+        "expected a lowercase Ed25519 operator key"
+    );
+    let key = VerifyingKey::from_bytes(&hex::decode(value)?.as_slice().try_into()?)?;
+    ensure!(!key.is_weak(), "invalid operator key");
+    Ok(())
+}
 
 pub fn encrypt(key: &Key, context: &str, data: &[u8]) -> Result<Vec<u8>> {
     let mut nonce = [0u8; 24];

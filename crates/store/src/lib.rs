@@ -1,6 +1,8 @@
 //! All writes, including projection updates, are transactional. Only signed
 //! policy and event records and project-scoped objects cross a device boundary.
 mod backup;
+mod discovery;
+pub use discovery::{RejectedOpportunity, discovery_key};
 mod organization;
 pub use backup::UpgradeBackup;
 mod replay;
@@ -12,10 +14,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 mod measure;
 pub use measure::*;
 mod ledger;
+mod resources;
 use anyhow::{Context, Result, ensure};
 use kithrail_core::*;
 use kithrail_identity::{Charter, Identity, Record};
 pub use ledger::*;
+pub use resources::{EnergyPlan, PhysicalLimits};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -26,11 +30,21 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-// A v4 writer would silently drop the last project and organization control
-// IDs when it next serialized a view. Keep it out of migrated profiles.
-const SCHEMA: i64 = 5;
+// A v6 peer can already have the complete signed history but still reject
+// a failed-CI cross-round checkpoint in its cached projection. Force one
+// replay even on a quiet peer and keep older writers off the rebuilt view.
+const SCHEMA: i64 = 7;
 
-fn private_temp(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DatabaseMode {
+    OpenOrCreate,
+    Existing,
+    Backup,
+}
+
+/// Exclusively stage a private file alongside its intended destination.
+/// Publish only after syncing, using `persist_noclobber`.
+pub fn private_temp(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     #[cfg(windows)]
     return tempfile::Builder::new().make_in(parent, kithrail_windows::create_file);
     #[cfg(unix)]
@@ -58,12 +72,14 @@ pub const MAX_RECORD: usize = 768 * 1024;
 
 #[derive(Clone)]
 pub struct Store {
+    meter: Arc<Mutex<resources::Meter>>,
     db: Arc<Mutex<Connection>>,
     path: PathBuf,
     who: Identity,
     limit: Arc<AtomicU64>,
     disk_floor: Arc<AtomicU64>,
     writing: Arc<AtomicUsize>,
+    leases_started: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,7 +163,9 @@ fn index(db: &Connection, project: &str, id: &str, action: &Action) -> Result<()
         } => ("Assistance request", text),
         Action::Question { text, .. } => ("Open question", text),
         Action::Answer { text, .. } => ("Maintainer guidance", text),
-        Action::Reopen { reason, .. } => ("Reopened work", reason),
+        Action::Reopen { reason, .. } | Action::ReopenAfterCheck { reason, .. } => {
+            ("Reopened work", reason)
+        }
         Action::Objective { title, .. } | Action::Goal { title, .. } => ("Objective", title),
         Action::Continue { summary, .. } => ("Next step", summary),
         _ => return Ok(()),
@@ -161,22 +179,35 @@ fn index(db: &Connection, project: &str, id: &str, action: &Action) -> Result<()
 
 impl Store {
     pub fn open(path: impl AsRef<Path>, who: Identity) -> Result<Self> {
-        Self::open_database(path.as_ref(), who, false)
+        Self::open_database(path.as_ref(), who, DatabaseMode::OpenOrCreate)
+    }
+    /// A supervised restart must never create a database, even if it disappears
+    /// between checking the profile and opening it. Keep normal upgrade backups.
+    pub fn open_existing(path: &Path, who: Identity) -> Result<Self> {
+        Self::open_database(path, who, DatabaseMode::Existing)
     }
     /// Only open a private copy of an existing, closed Kithrail backup.
     /// Opening a newly created empty database is never a recovery success.
     pub fn open_backup(path: &Path, who: Identity) -> Result<Self> {
-        Self::open_database(path, who, true)
+        Self::open_database(path, who, DatabaseMode::Backup)
     }
-    fn open_database(path: &Path, who: Identity, recovering: bool) -> Result<Self> {
+    fn open_database(path: &Path, who: Identity, mode: DatabaseMode) -> Result<Self> {
+        use rusqlite::OpenFlags;
         let path = path.to_path_buf();
         ensure!(!path.is_symlink(), "refusing symlink database");
-        let db = if recovering {
+        let db = if mode != DatabaseMode::OpenOrCreate {
             ensure!(
                 path.is_file() && path.metadata()?.len() >= 4096,
-                "not an encrypted Kithrail backup"
+                "expected an existing encrypted Kithrail database"
             );
-            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?
+            if mode == DatabaseMode::Existing {
+                Connection::open_with_flags(
+                    backup::sql_path(&path).as_ref(),
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?
+            } else {
+                Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+            }
         } else {
             Connection::open(&path)?
         };
@@ -185,12 +216,12 @@ impl Store {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .context("incorrect device key or damaged database")?;
         ensure!((0..=SCHEMA).contains(&version), "newer database format");
-        if recovering {
-            ensure!(version >= 1, "uninitialized backup");
+        if mode != DatabaseMode::OpenOrCreate {
+            ensure!(version >= 1, "uninitialized Kithrail database");
             let expected:i64=db.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('projects','events','objects','local')",[],|r|r.get(0))?;
-            ensure!(expected == 4, "incomplete Kithrail backup");
+            ensure!(expected == 4, "incomplete Kithrail database");
         }
-        let old = if !recovering && (1..SCHEMA).contains(&version) {
+        let old = if mode != DatabaseMode::Backup && (1..SCHEMA).contains(&version) {
             Some(backup::before_upgrade(&db, &path, &who, version)?)
         } else {
             None
@@ -198,22 +229,24 @@ impl Store {
         db.execute_batch(include_str!("schema.sql"))?;
         db.busy_timeout(std::time::Duration::from_secs(3))?;
         let store = Self {
+            meter: Default::default(),
             db: Arc::new(Mutex::new(db)),
             path,
             who,
             limit: Arc::new(AtomicU64::new(u64::MAX)),
             disk_floor: Arc::new(AtomicU64::new(0)),
             writing: Arc::new(AtomicUsize::new(0)),
+            leases_started: Arc::new(AtomicU64::new(0)),
         };
         if version < SCHEMA {
-            // A v4 view contains flags but no IDs, even after a resume. Recover
-            // the accepted events from the signed log. Change the projections,
-            // schema marker and rollback reference in the same transaction.
+            // Recover pause IDs and previously unrecognized checkpoints from
+            // signed history. Change the projections, schema marker and
+            // rollback reference in the same transaction.
             let projects = store.projects()?;
             let mut db = store.db()?;
             let tx = db.transaction()?;
             for project in projects {
-                let before = (version == 4)
+                let before = (version >= 4)
                     .then(|| read_view(&tx, &project))
                     .transpose()?
                     .map(|v| (v.paused, v.project_paused, v.organization_paused));
@@ -228,7 +261,10 @@ impl Store {
                     );
                 }
             }
-            tx.execute("DELETE FROM local WHERE id=?1", [backup::OLD_UPGRADE_KEY])?;
+            // Retire only the pointers. Older encrypted snapshots stay intact.
+            for key in backup::OLD_UPGRADE_KEYS {
+                tx.execute("DELETE FROM local WHERE id=?1", [key])?;
+            }
             if let Some(old) = old {
                 tx.execute(
                     "INSERT OR REPLACE INTO local(id,data) VALUES(?1,?2)",
@@ -238,6 +274,7 @@ impl Store {
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }
+        store.load_meter()?;
         store.discard_staged(None)?;
         Ok(store)
     }
@@ -363,6 +400,23 @@ impl Store {
             self.begin(&*self.db()?, &ch)?;
         }
         Ok(project)
+    }
+    /// Installing a recipient-specific public invitation also records its
+    /// dispatch restriction. A racing manual enrollment must never be replaced.
+    pub fn join_public(&self, charter: &Charter, records: &impl Serialize) -> Result<()> {
+        let p = charter.current();
+        charter.verify_recipient(&p.owner, Some(&self.who.id()))?;
+        p.execution_grant(&self.who.id(), now())?;
+        charter.keys(&self.who)?;
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        self.begin(&tx, charter)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO local(id,data) VALUES('private-farm/public-projects/v1',?1)",
+            [bytes(records)?],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
     /// A signed charter supersedes a known prefix only. A revoked peer
     /// processes its own revocation without receiving the new project key.
@@ -568,8 +622,8 @@ impl Store {
         tx.commit()?;
         Ok(record)
     }
-    /// A plan or integration and its explanation must survive a crash together.
-    /// Keep two ordinary signed events for compatibility with existing peers.
+    /// A plan, correction or integration and its explanation must survive a crash together.
+    /// Keep the signed decision and its searchable explanation separate.
     /// The direct parent is also an explicit link, so a concurrent losing
     /// decision remains auditable but cannot inform a later generation.
     pub fn append_decision(
@@ -597,6 +651,10 @@ impl Store {
                     | Action::Accept { .. }
                     | Action::Adopt { .. }
                     | Action::Reproduce { .. }
+                    | Action::Reopen { accepted: None, .. }
+                    | Action::ReopenAfterCheck { .. }
+                    | Action::RejectRepeatedCorrection { .. }
+                    | Action::ConfirmClosed { .. }
             ),
             "invalid decision action"
         );
@@ -620,16 +678,80 @@ impl Store {
     ) -> Result<Record> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        let bytes = tx
-            .query_row("SELECT data FROM local WHERE id=?1", [key], |row| {
-                row.get(0)
-            })
-            .optional()?
-            .context("local result no longer available")?;
-        guard(&read_view(&tx, project)?, load(bytes)?)?;
+        guard(&read_view(&tx, project)?, Self::observation(&tx, key)?)?;
         let record = self.append_tx(&tx, project, action)?;
         tx.commit()?;
         Ok(record)
+    }
+
+    /// Couple a first-start scheduling decision to its project event. Hold
+    /// one transaction across the latest projection and the node-private
+    /// counter, including when several workers finish arbitration together.
+    /// Do not call back into the store from the guard.
+    pub fn append_start_with_local<T: Default + DeserializeOwned + Serialize>(
+        &self,
+        project: &str,
+        attempt: &str,
+        key: &str,
+        update: impl FnOnce(&View, &mut T) -> Result<()>,
+    ) -> Result<Record> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let mut value = Self::local_in(&tx, key)?.unwrap_or_default();
+        let action = Action::Start {
+            attempt: attempt.to_owned(),
+        };
+        let record = self.append_tx_if(&tx, project, action, |view| update(view, &mut value))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO local(id,data) VALUES(?1,?2)",
+            params![key, bytes(&value)?],
+        )?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    fn observation<T: DeserializeOwned>(tx: &Connection, key: &str) -> Result<T> {
+        load(
+            tx.query_row("SELECT data FROM local WHERE id=?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .context("local result no longer available")?,
+        )
+    }
+
+    /// Publish a new objective only if the local restriction commits with it.
+    /// Recheck an optional private observation (baseline or issue consent) against
+    /// the same snapshot. Neither local value enters the signed objective.
+    pub fn append_objective_with_local<T, U>(
+        &self,
+        project: &str,
+        action: Action,
+        local: (&str, &T, &T),
+        observation: Option<&str>,
+        guard: impl FnOnce(&Charter, &View, Option<U>) -> Result<()>,
+    ) -> Result<Record>
+    where
+        T: Default + DeserializeOwned + Eq + Serialize,
+        U: DeserializeOwned,
+    {
+        ensure!(
+            matches!(
+                action,
+                Action::Objective { revision: 1, .. }
+                    | Action::Goal { revision: 1, .. }
+                    | Action::ImportIssue { .. }
+            ),
+            "expected a new objective"
+        );
+        let (key, previous, next) = local;
+        self.replace_local(key, previous, next, |tx| {
+            let source = observation
+                .map(|id| Self::observation(tx, id))
+                .transpose()?;
+            let charter = read_charter(tx, project)?;
+            self.append_tx_if(tx, project, action, |view| guard(&charter, view, source))
+        })
     }
 
     fn append_tx(&self, tx: &Connection, project: &str, action: Action) -> Result<Record> {
@@ -688,7 +810,8 @@ impl Store {
         let record = self.who.sign("event", e);
         let hash = record.hash();
         ensure!(bytes(&record)?.len() <= MAX_RECORD, "record too large");
-        v.apply(&hash, &record.value, p)?;
+        v.apply(&hash, &record.value, p)
+            .map_err(|error| discovery::classify(&record.value.action, error))?;
         replay::insert(tx, &record)?;
         index(tx, project, &hash, &record.value.action)?;
         let pending: usize = tx
@@ -697,6 +820,11 @@ impl Store {
             })?
             .try_into()?;
         store_view(tx, &v, &[hash], pending)?;
+        if let Action::Opportunity { basis, .. } = &record.value.action {
+            // Local only. A remote proposal or historical replay cannot
+            // consume this machine's private discovery allowance.
+            discovery::mark(tx, project, basis)?;
+        }
         Ok(record)
     }
     pub fn record_ids(&self, project: &str) -> Result<Vec<String>> {
@@ -893,8 +1021,11 @@ impl Store {
     }
 
     pub fn local<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
-        self.db()?
-            .query_row("SELECT data FROM local WHERE id=?1", [key], |r| r.get(0))
+        let db = self.db()?;
+        Self::local_in(&db, key)
+    }
+    fn local_in<T: DeserializeOwned>(db: &Connection, key: &str) -> Result<Option<T>> {
+        db.query_row("SELECT data FROM local WHERE id=?1", [key], |r| r.get(0))
             .optional()?
             .map(load)
             .transpose()
@@ -906,11 +1037,87 @@ impl Store {
         )?;
         Ok(())
     }
-    /// Atomically store the local model, audit trail and trial allowance.
-    /// No replicated event is created.
-    pub fn set_local_batch(&self, entries: &[(&str, serde_json::Value)]) -> Result<()> {
+    /// Commit an owner decision against both the last local state and the
+    /// exact project revision under review. No shared event is created.
+    /// Keep the guard free of calls back into this store.
+    pub fn set_local_if<T: Default + DeserializeOwned + Eq + Serialize, R>(
+        &self,
+        key: &str,
+        previous: &T,
+        next: &T,
+        project: &str,
+        guard: impl FnOnce(&Charter, &View) -> Result<R>,
+    ) -> Result<R> {
+        self.replace_local(key, previous, next, |tx| {
+            guard(&read_charter(tx, project)?, &read_view(tx, project)?)
+        })
+    }
+    /// Keep local-only updates, including withdrawals after losing project
+    /// access, from overwriting a concurrent decision.
+    pub fn compare_set_local<T: Default + DeserializeOwned + Eq + Serialize>(
+        &self,
+        key: &str,
+        previous: &T,
+        next: &T,
+    ) -> Result<()> {
+        self.replace_local(key, previous, next, |_| Ok(()))
+    }
+    fn replace_local<T: Default + DeserializeOwned + Eq + Serialize, R>(
+        &self,
+        key: &str,
+        previous: &T,
+        next: &T,
+        guard: impl FnOnce(&Connection) -> Result<R>,
+    ) -> Result<R> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
+        let current: T = Self::local_in(&tx, key)?.unwrap_or_default();
+        ensure!(
+            &current == previous,
+            "local decisions changed. Reopen this profile and review the current state"
+        );
+        let reviewed = guard(&tx)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO local(id,data) VALUES(?1,?2)",
+            params![key, bytes(next)?],
+        )?;
+        tx.commit()?;
+        Ok(reviewed)
+    }
+    /// Atomically store related local state, such as a model and its trial
+    /// allowance or a consumed maintenance attempt and its reason.
+    /// No replicated event is created.
+    pub fn set_local_batch(&self, entries: &[(&str, serde_json::Value)]) -> Result<()> {
+        self.write_local_batch(entries, |_| Ok(()))
+    }
+    /// Apply multiple local changes only against a synchronized project.
+    /// The guard runs inside the transaction and must not call this store.
+    pub fn set_local_batch_if(
+        &self,
+        entries: &[(&str, serde_json::Value)],
+        project: &str,
+        guard: impl FnOnce(&Charter, &View) -> Result<()>,
+    ) -> Result<()> {
+        self.write_local_batch(entries, |tx| {
+            let pending: i64 =
+                tx.query_row("SELECT pending FROM projects WHERE id=?1", [project], |r| {
+                    r.get(0)
+                })?;
+            ensure!(
+                pending == 0,
+                "Wait for project synchronization before setup."
+            );
+            guard(&read_charter(tx, project)?, &read_view(tx, project)?)
+        })
+    }
+    fn write_local_batch(
+        &self,
+        entries: &[(&str, serde_json::Value)],
+        guard: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        guard(&tx)?;
         for (key, value) in entries {
             tx.execute(
                 "INSERT OR REPLACE INTO local(id,data) VALUES(?1,?2)",
@@ -924,6 +1131,50 @@ impl Store {
         self.db()?.execute("DELETE FROM local WHERE id=?1", [key])?;
         Ok(())
     }
+    /// Consume precisely the one-use decision observed by this dispatcher.
+    /// A replacement by a different revision must remain untouched.
+    pub fn consume_local(&self, key: &str, expected: &serde_json::Value) -> Result<bool> {
+        Ok(self.db()?.execute(
+            "DELETE FROM local WHERE id=?1 AND data=?2",
+            params![key, bytes(expected)?],
+        )? == 1)
+    }
+    /// Update the hardware record and invalidate hardware-specific decisions
+    /// together. A crash must never leave a new host with previous authority.
+    pub fn record_hardware_change(
+        &self,
+        key: &str,
+        state: &impl Serialize,
+        replacement: bool,
+    ) -> Result<()> {
+        ensure!(key == "machine/profile/v1", "invalid hardware state key");
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let archive = format!("before-hardware-change/{}/", kithrail_core::id());
+        tx.execute("INSERT INTO local(id,data) SELECT ?1 || id,data FROM local WHERE id LIKE 'benchmark/%' OR id='idle-benchmarks/v1'", [&archive])?;
+        tx.execute(
+            "DELETE FROM local WHERE id LIKE 'benchmark/%' OR id='idle-benchmarks/v1'",
+            [],
+        )?;
+        if replacement {
+            tx.execute("DELETE FROM local WHERE id LIKE 'provider-login/%'", [])?;
+            tx.execute(
+                "INSERT INTO local(id,data) SELECT ?1 || id,data FROM local WHERE id='settings'",
+                [&archive],
+            )?;
+            tx.execute("DELETE FROM local WHERE id='settings' OR id LIKE 'account-authorization/%' OR id LIKE 'limits/%' OR id LIKE 'intake/%' OR id='model-trials/grants/v1' OR id='model-trials/staging/v1' OR id='private-rewards/session/v1' OR id LIKE 'private-study/live/%' OR id LIKE 'private-study/preview/%'",[])?;
+            tx.execute(
+                "DELETE FROM local WHERE id IN ('private-supervision/grants/v1','private-farm/public-enabled/v1','private-farm/public-outbox/v1')",
+                [],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO local(id,data) VALUES(?1,?2)",
+            params![key, bytes(state)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
     /// Only run on a private, staged recovery copy before it is made live.
     /// Keep commitments and outstanding reservations, but never treat a
     /// historical spending limit, checkout path or signing grant as current.
@@ -935,8 +1186,21 @@ impl Store {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         tx.execute("INSERT OR REPLACE INTO local(id,data) SELECT 'restored-settings',data FROM local WHERE id='settings'",[])?;
-        tx.execute("DELETE FROM local WHERE id='settings' OR id LIKE 'account-authorization/%' OR id LIKE 'limits/%' OR id LIKE 'intake/%' OR id='model-trials/grants/v1' OR id='model-trials/staging/v1'",[])?;
+        tx.execute("DELETE FROM local WHERE id='settings' OR id LIKE 'account-authorization/%' OR id LIKE 'limits/%' OR id LIKE 'intake/%' OR id='model-trials/grants/v1' OR id='model-trials/staging/v1' OR id LIKE 'private-study/live/%' OR id LIKE 'private-study/preview/%'",[])?;
+        tx.execute(
+            "DELETE FROM local WHERE id IN ('private-supervision/grants/v1','private-farm/public-enabled/v1','private-farm/public-outbox/v1')",
+            [],
+        )?;
         tx.execute("DELETE FROM local WHERE id=?1", [backup::UPGRADE_KEY])?;
+        // A restored snapshot may predate spending a scheduler opportunity.
+        // Start the local counters afresh instead of reusing that allowance.
+        tx.execute("DELETE FROM local WHERE id LIKE 'exploration/v1/%'", [])?;
+        // A backup can recover evidence, never a live wallet authorization
+        // or a replayable challenge. Pair this installation explicitly.
+        tx.execute(
+            "DELETE FROM local WHERE id='private-rewards/session/v1'",
+            [],
+        )?;
         tx.execute("DELETE FROM package_refs", [])?;
         tx.execute("DELETE FROM packages", [])?;
         tx.execute(
@@ -948,6 +1212,52 @@ impl Store {
             [bytes(&now())?],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod service_recovery {
+    use super::*;
+
+    #[test]
+    fn opening_an_existing_store_never_initializes_a_missing_or_empty_profile() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("organization.sqlite");
+        let who = Identity::generate();
+        assert!(Store::open_existing(&path, who.clone()).is_err());
+        assert!(!path.exists());
+        fs::File::create(&path)?;
+        assert!(Store::open_existing(&path, who.clone()).is_err());
+        assert_eq!(path.metadata()?.len(), 0);
+        let store = Store::open(&path, who.clone())?;
+        store.db()?.pragma_update(None, "user_version", 0)?;
+        drop(store);
+        assert!(Store::open_existing(&path, who).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn supervised_upgrade_keeps_one_rollback_copy_and_saved_peer_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("organization.sqlite");
+        let who = Identity::generate();
+        let store = Store::open(&path, who.clone())?;
+        let key = "network/desktop-start/v1";
+        store.set_local(key, &"offline")?;
+        store
+            .db()?
+            .pragma_update(None, "user_version", SCHEMA - 1)?;
+        drop(store);
+
+        assert!(Store::open_existing(&path, Identity::generate()).is_err());
+        let store = Store::open_existing(&path, who.clone())?;
+        let saved = store.upgrade_backup()?.expect("rollback copy");
+        assert_eq!(saved.previous_schema, SCHEMA - 1);
+        drop(store);
+        let again = Store::open_existing(&path, who)?;
+        assert_eq!(again.local::<String>(key)?.as_deref(), Some("offline"));
+        assert_eq!(again.upgrade_backup()?.unwrap().name, saved.name);
         Ok(())
     }
 }

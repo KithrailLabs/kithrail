@@ -89,7 +89,7 @@ impl Store {
     }
 
     /// A sealed receipt can survive a crash between local storage and the
-    /// project event. Store its usage and first profile together. Never
+    /// project event. Store its usage, account binding and first profile together. Never
     /// replace a user edit or re-count a receipt on replay.
     pub fn record_introduction(
         &self,
@@ -97,12 +97,13 @@ impl Store {
         sample: ModelUsage,
         account: &str,
         profile: &Profile,
+        registry: &serde_json::Value,
     ) -> Result<()> {
         ensure!(
             valid_hash(&sample.agent) && profile.avatar.valid() && (1..=2).contains(&sample.calls),
             "invalid profile receipt"
         );
-        self.save_measurement(project, sample, Some(account), Some(profile))
+        self.save_measurement(project, sample, Some(account), Some((profile, registry)))
     }
 
     fn save_measurement(
@@ -110,7 +111,7 @@ impl Store {
         project: &str,
         mut sample: ModelUsage,
         account: Option<&str>,
-        profile: Option<&Profile>,
+        profile: Option<(&Profile, &serde_json::Value)>,
     ) -> Result<()> {
         // Only a verified two-part introduction may account for two turns.
         let calls = if profile.is_some() { sample.calls } else { 1 };
@@ -128,12 +129,17 @@ impl Store {
         );
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        if let Some(profile) = profile {
+        if let Some((profile, registry)) = profile {
+            tx.execute(
+                "INSERT OR REPLACE INTO local(id,data) VALUES('agent-incarnations/v1',?1)",
+                [bytes(registry)?],
+            )?;
             let n = tx.execute(
                 "INSERT OR IGNORE INTO local(id,data) VALUES(?1,?2)",
                 params![format!("agent/{}", sample.agent), bytes(profile)?],
             )?;
             if n == 0 {
+                tx.commit()?;
                 return Ok(());
             }
         }

@@ -5,6 +5,89 @@ use kithrail_store::Store;
 use kithrail_sync::Peer;
 use tempfile::tempdir;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn either_peer_can_defer_artifacts_without_losing_their_references() -> Result<()> {
+    let tmp = tempdir()?;
+    let a = Store::open(tmp.path().join("author"), Identity::generate())?;
+    let b = Store::open(tmp.path().join("reader"), Identity::generate())?;
+    let p = a.create(ProjectSpec::observe("Offline", "Resumable artifacts"))?;
+    let ticket = a.invite(
+        &p,
+        Grant {
+            device: b.identity().device(),
+            role: Role::Contributor,
+            trusted: false,
+            expires: 0,
+        },
+        600,
+    )?;
+    b.join(&a.identity().id(), &ticket)?;
+    // A packet that fills the entire minute leaves no room for the request
+    // and inventory. This is the exact boundary shown in Device budgets.
+    const PACKET: usize = 2 * 1024 * 1024;
+    let payload = vec![7; PACKET - 48];
+    let id = a.put(&p, &payload)?;
+    assert_eq!(a.packet(&p, &id)?.len(), PACKET);
+    a.append(
+        &p,
+        Action::Knowledge {
+            note: Note {
+                title: "Evidence".into(),
+                text: "Attached".into(),
+                evidence: vec![id.clone()],
+                alternatives: vec![],
+                links: vec![],
+            },
+        },
+    )?;
+    let server = Peer::loopback(a.clone(), 0).await?;
+    let client = Peer::loopback(b.clone(), 0).await?;
+    let remote = server.address(&p);
+    let limit = |db: &Store, mib| -> Result<()> {
+        let status = db.physical_limits()?;
+        db.configure_physical_limits(
+            status["expected"].as_str().unwrap(),
+            kithrail_store::PhysicalLimits {
+                power: None,
+                peer_mib_per_minute: Some(mib),
+            },
+        )?;
+        Ok(())
+    };
+    limit(&b, 1)?;
+    let first = client.pull(&remote).await?;
+    assert!(first.events > 0);
+    assert_eq!(first.deferred, 1);
+    assert_eq!(first.largest_deferred, PACKET as u64);
+    assert!(b.get(&p, &id).is_err());
+    assert_eq!(digest(&a.view(&p)?), digest(&b.view(&p)?));
+    limit(&b, 2)?;
+    let at_limit = client.pull(&remote).await?;
+    assert_eq!(at_limit.deferred, 1);
+    assert_eq!(at_limit.largest_deferred, PACKET as u64);
+    assert_eq!(at_limit.objects, 0);
+    assert!(b.get(&p, &id).is_err());
+    limit(&b, 4)?;
+    limit(&a, 1)?;
+    assert_eq!(client.pull(&remote).await?.deferred, 1);
+    assert!(b.get(&p, &id).is_err());
+    limit(&b, 8)?;
+    limit(&a, 2)?;
+    let remote_held = client.pull(&remote).await?;
+    assert_eq!(remote_held.deferred, 1);
+    assert_eq!(remote_held.largest_deferred, PACKET as u64);
+    assert!(b.get(&p, &id).is_err());
+    limit(&a, 8)?;
+    assert_eq!(client.pull(&remote).await?.objects, 1);
+    assert_eq!(b.get(&p, &id)?, payload);
+    for node in [&a, &b] {
+        assert!(node.physical_limits()?["payload_bytes"].as_u64().unwrap() > payload.len() as u64);
+    }
+    client.close().await?;
+    server.close().await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn quic_partition_object_and_restart() -> Result<()> {
     let dir = tempdir()?;
@@ -71,6 +154,33 @@ async fn quic_partition_object_and_restart() -> Result<()> {
     assert_eq!(limited.deferred_bytes, payload.len() as u64 + 48);
     assert_eq!(a.get(&p, &small)?, b"small note");
     assert!(a.get(&p, &obj).is_err());
+    // One large packet remains. Shrink a live per-pull allowance during
+    // inventory, before the body and while the body is arriving. Raising
+    // the limit cannot widen a pull that started with no authority.
+    for stop_at in 0..=3 {
+        let readings = std::cell::Cell::new(0);
+        let blocked = pa
+            .pull_controlled(&pb.address(&p), || {
+                let sample = readings.get();
+                readings.set(sample + 1);
+                if sample == stop_at {
+                    0
+                } else {
+                    4 * 1024 * 1024
+                }
+            })
+            .await?;
+        assert_eq!((blocked.objects, blocked.deferred), (0, 1));
+        assert_eq!(
+            blocked.bytes,
+            if stop_at == 3 {
+                payload.len() as u64 + 48
+            } else {
+                0
+            }
+        );
+        assert!(a.get(&p, &obj).is_err());
+    }
     let restored = pa.pull(&pb.address(&p)).await?;
     assert_eq!(restored.objects, 1);
     assert_eq!(a.get(&p, &obj)?, payload);

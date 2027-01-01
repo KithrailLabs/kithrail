@@ -38,6 +38,8 @@ pub use confirmation::{Confirmation, Integrity, confirmations, last_integrity, v
 mod discovery;
 mod exchange;
 mod inventory;
+pub mod offers;
+pub mod supervision;
 use discovery::Card;
 use inventory::{Inventory, Summary};
 const ALPN: &[u8] = b"kithrail/event-log/2";
@@ -228,24 +230,59 @@ impl fmt::Debug for Server {
     }
 }
 impl Server {
-    fn save_peer(&self, a: &Address) -> Result<()> {
+    fn save_peer(&self, a: &Address, seed_policy: Option<&str>) -> Result<()> {
         let _guard = self
             .peer_lock
             .lock()
             .map_err(|_| anyhow::anyhow!("contact book unavailable"))?;
         let ch = self.db.charter(&a.project)?;
         let peer = a.addr.id.to_string();
-        ensure!(
-            member(&ch, &peer) && self.db.identity().device().endpoint != peer,
-            "endpoint lacks an active grant"
-        );
+        let me = self.db.identity();
+        let check = |ch: &Charter| -> Result<()> {
+            ensure!(
+                member(ch, &peer) && me.device().endpoint != peer,
+                "endpoint lacks an active grant"
+            );
+            if let Some(expected) = seed_policy {
+                ensure!(
+                    ch.head() == expected,
+                    "project policy changed during contact recovery"
+                );
+                ch.current().execution_grant(&me.id(), now())?;
+            }
+            Ok(())
+        };
+        check(&ch)?;
         self.validate_address(&a.addr)?;
         let key = contact_key(&a.project);
         let mut addresses: Map<EndpointAddr> = self.db.local(&key)?.unwrap_or_default();
+        if seed_policy.is_some() {
+            // Manual pairings and learned addresses take precedence over a
+            // possibly older invitation. Check under the same writer lock.
+            if addresses.contains_key(&peer)
+                || self
+                    .cards(&ch)?
+                    .values()
+                    .any(|card| card.value.addr.id == a.addr.id)
+            {
+                return Ok(());
+            }
+        }
         if addresses.get(&peer) != Some(&a.addr) {
+            if seed_policy.is_some() {
+                // A simultaneous policy rotation can happen independently of
+                // the contact lock. Check it in the contact write transaction.
+                let mut next = addresses.clone();
+                next.insert(peer.clone(), a.addr.clone());
+                self.db
+                    .set_local_if(&key, &addresses, &next, &a.project, |current, _| {
+                        check(current)
+                    })?;
+            } else {
+                addresses.insert(peer, a.addr.clone());
+                self.db.set_local(&key, &addresses)?;
+            }
             self.lookup.add_endpoint_info(a.addr.clone());
-            addresses.insert(peer, a.addr.clone());
-            self.db.set_local(&key, &addresses)?;
             self.wake.signal_peer(&a.project, a.addr.id);
         }
         Ok(())
@@ -256,13 +293,18 @@ impl Server {
         let mut sent = 0u64;
         let mut inventory: Option<Inventory> = None;
         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-            let req: Request = serde_json::from_slice(&recv.read_to_end(64 * 1024).await?)?;
+            let raw = recv.read_to_end(64 * 1024).await?;
+            let req: Request = serde_json::from_slice(&raw)?;
             let p = &req.project;
             let ch = self.db.charter(p)?;
             let mut blob = None;
             let active =
                 member(&ch, &other) && ch.current().grant(&self.db.identity().id(), now()).is_ok();
             let answer = if active {
+                ensure!(
+                    self.db.reserve_peer_payload(raw.len() as u64)?,
+                    "peer transfer allowance exhausted"
+                );
                 let snapshot = || {
                     inventory
                         .as_ref()
@@ -320,7 +362,9 @@ impl Server {
                     Query::Blob { id, remaining } => {
                         ensure!(valid_hash(&id), "invalid object id");
                         let bytes = snapshot()?.object_len(&id).context("unreferenced object")?;
-                        if bytes > remaining.min((512 * 1024 * 1024u64).saturating_sub(sent)) {
+                        if bytes > remaining.min((512 * 1024 * 1024u64).saturating_sub(sent))
+                            || !self.db.reserve_peer_payload(bytes)?
+                        {
                             Answer::Deferred
                         } else {
                             let data = self.db.packet(p, &id)?;
@@ -351,6 +395,10 @@ impl Server {
             };
             let data = serde_json::to_vec(&answer)?;
             ensure!(data.len() <= PACKET_LIMIT, "manifest too large");
+            ensure!(
+                self.db.reserve_peer_payload(data.len() as u64)?,
+                "peer transfer allowance exhausted"
+            );
             send.write_all(&data).await?;
             send.finish()?;
             if let Some((temp, tag)) = blob {
@@ -396,6 +444,8 @@ impl Drop for Subscription {
 pub struct Peer {
     router: Router,
     server: Server,
+    supervision: supervision::Service,
+    offers: offers::Service,
     gossip: Gossip,
     topics: Mutex<BTreeMap<Id, Subscription>>,
 }
@@ -513,13 +563,19 @@ impl Peer {
             peer_lock: Arc::new(std::sync::Mutex::new(())),
             activity: Default::default(),
         };
+        let supervision = supervision::Service::new(server.db.clone());
+        let offers = offers::Service::new(server.db.clone());
         let router = Router::builder(endpoint)
             .accept(ALPN, server.clone())
+            .accept(supervision::PROTOCOL, supervision.clone())
+            .accept(offers::PROTOCOL, offers.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
             .spawn();
         Ok(Self {
             router,
             server,
+            supervision,
+            offers,
             gossip,
             topics: Mutex::new(BTreeMap::new()),
         })
@@ -542,7 +598,12 @@ impl Peer {
         self.server.validate_address(&a.addr)
     }
     pub fn pair(&self, a: &Address) -> Result<()> {
-        self.server.save_peer(a)
+        self.server.save_peer(a, None)
+    }
+    /// Recover a verified first contact without replacing a route installed
+    /// independently while the original invitation was being processed.
+    pub fn pair_if_absent(&self, a: &Address, expected_policy: &str) -> Result<()> {
+        self.server.save_peer(a, Some(expected_policy))
     }
     pub fn contacts(&self, project: &str) -> Result<Vec<Address>> {
         let mut addresses: Map<EndpointAddr> = self
@@ -671,24 +732,41 @@ impl Peer {
         self.pull_limited(address, 512 * 1024 * 1024).await
     }
     pub async fn pull_limited(&self, address: &Address, max_bytes: u64) -> Result<Progress> {
+        self.pull_controlled(address, || max_bytes).await
+    }
+    /// The inventory can take several round trips. A receiver may loosen
+    /// its disk reserve and tighten its network budget in the same edit.
+    /// Never authorize a packet using the old budget with the new free space.
+    pub async fn pull_controlled(
+        &self,
+        address: &Address,
+        budget: impl Fn() -> u64,
+    ) -> Result<Progress> {
         timeout(
             SESSION_LIMIT,
-            self.pull_inner(address, max_bytes, exchange::IDLE),
+            self.pull_inner(address, budget, exchange::IDLE),
         )
         .await
         .context("peer timeout")?
     }
-    async fn pull_inner(&self, a: &Address, max_bytes: u64, idle: Duration) -> Result<Progress> {
+    async fn pull_inner(
+        &self,
+        a: &Address,
+        budget: impl Fn() -> u64,
+        idle: Duration,
+    ) -> Result<Progress> {
         let db = &self.server.db;
         let p = &a.project;
         let mut progress = Progress::default();
+        let mut max_bytes = budget().min(512 * 1024 * 1024);
         let (session, needed) = self.inventory(a, &mut progress, idle).await?;
         for (id, advertised) in &needed {
-            let remaining = max_bytes
-                .min(512 * 1024 * 1024)
-                .saturating_sub(progress.bytes)
-                .min(db.cache_remaining()?);
-            if remaining < *advertised {
+            let cache = db.cache_remaining()?;
+            // A higher limit takes effect only on the next pull. Observe a
+            // smaller limit before requesting, streaming or accepting data.
+            max_bytes = max_bytes.min(budget());
+            let remaining = max_bytes.saturating_sub(progress.bytes).min(cache);
+            if remaining < *advertised || !db.reserve_peer_payload(*advertised)? {
                 progress.defer(*advertised);
                 continue;
             }
@@ -712,6 +790,11 @@ impl Peer {
                     && bytes <= remaining,
                 "invalid object size"
             );
+            max_bytes = max_bytes.min(budget());
+            if bytes > max_bytes.saturating_sub(progress.bytes) {
+                progress.defer(bytes);
+                continue;
+            }
             // Inspect the BAO stream length before allocating. A peer may lie
             // about the length on the independent inventory stream.
             let request = fsm::start(
@@ -730,9 +813,15 @@ impl Peer {
             };
             done.next().await?;
             ensure!(packet.len() as u64 == bytes, "object length mismatch");
+            max_bytes = max_bytes.min(budget());
+            progress.bytes += bytes;
+            if progress.bytes > max_bytes {
+                // In-flight bytes still count against the rolling allowance.
+                progress.defer(bytes);
+                continue;
+            }
             db.accept_packet(p, id, &packet)?;
             progress.objects += 1;
-            progress.bytes += bytes;
         }
         session.conn.close(0u32.into(), b"synced");
         progress.changed |= progress.events + progress.objects > 0;

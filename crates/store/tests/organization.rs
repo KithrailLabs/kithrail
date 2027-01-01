@@ -4,6 +4,46 @@ use kithrail_identity::Identity;
 use kithrail_store::*;
 use tempfile::tempdir;
 
+#[test]
+fn local_write_failure_rolls_back_the_shared_objective_and_search_index() -> Result<()> {
+    // Serialization occurs after the event and its search entry are inserted.
+    #[derive(Default, serde::Deserialize, Eq, PartialEq)]
+    struct FailedWrite;
+    impl serde::Serialize for FailedWrite {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("simulated local write failure"))
+        }
+    }
+    let dir = tempdir()?;
+    let db = Store::open(dir.path().join("profile"), Identity::generate())?;
+    let p = db.create(ProjectSpec::observe("Example", "Document updates"))?;
+    let before = db.record_ids(&p)?;
+    let result = db.append_objective_with_local(
+        &p,
+        Action::Objective {
+            id: id(),
+            title: "UncommittedObjective".into(),
+            priority: Priority::Directed,
+            revision: 1,
+        },
+        ("restriction", &FailedWrite, &FailedWrite),
+        None,
+        |_, _, _: Option<String>| Ok(()),
+    );
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("simulated local write failure")
+    );
+    assert_eq!(db.record_ids(&p)?, before);
+    assert!(db.view(&p)?.objectives.is_empty());
+    assert!(db.search(&p, "UncommittedObjective", 1024)?.is_empty());
+    assert!(db.local::<FailedWrite>("restriction")?.is_none());
+    Ok(())
+}
+
 fn memory(title: &str) -> Action {
     Action::Knowledge {
         note: Note {
@@ -184,6 +224,67 @@ fn reserve_releases_only_when_window_known() {
 }
 
 #[test]
+fn advertised_budget_and_reservations_observe_the_same_window() -> Result<()> {
+    let mut window = Allowance {
+        capacity: 100,
+        spent: 40,
+        start: 100,
+        reset: Some(200),
+        estimated: false,
+        cap_micros: 1_200,
+        billed_micros: 100,
+        ..Default::default()
+    };
+    let bound = Exposure {
+        units: 2,
+        micros: 500,
+    };
+    for urgent in [false, true] {
+        assert_eq!(window.available(99, urgent), Exposure::default());
+        assert!(
+            window
+                .hold("early".into(), bound.clone(), 99, urgent)
+                .is_err()
+        );
+    }
+    assert_eq!(window.available(100, false).units, 40);
+    assert_eq!(window.available(100, true).units, 55);
+    window.hold("pending".into(), bound.clone(), 100, false)?;
+    let last = window.available(199, false);
+    assert_eq!((last.units, last.micros), (53, 600));
+    for at in [200, 201, u64::MAX] {
+        for urgent in [false, true] {
+            assert_eq!(window.available(at, urgent), Exposure::default());
+        }
+    }
+    // A closed window hides capacity but keeps the statement reconcilable.
+    assert_eq!(window.outstanding["pending"], bound);
+    window.settle(
+        "pending",
+        &Exposure {
+            units: 1,
+            micros: 300,
+        },
+    )?;
+    assert_eq!((window.spent, window.billed_micros), (41, 400));
+    assert!(window.outstanding.is_empty());
+    assert!(window.hold("late".into(), bound, 200, true).is_err());
+    assert_eq!(window.available(200, false), Exposure::default());
+
+    let mut unknown = Allowance {
+        reset: None,
+        estimated: true,
+        ..window.clone()
+    };
+    assert_eq!(unknown.available(99, false), Exposure::default());
+    assert_eq!(unknown.available(200, false).units, 39);
+    assert_eq!(unknown.available(u64::MAX, false).micros, 800);
+    unknown.reset = Some(220);
+    assert_eq!(unknown.available(220, true), Exposure::default());
+    Ok(())
+}
+
+#[test]
 fn linear_history_matches_causal_replay_and_excludes_private_discussions() -> Result<()> {
     let dir = tempdir()?;
     let a = Store::open(dir.path().join("owner"), Identity::generate())?;
@@ -278,7 +379,15 @@ fn encrypted_quota_is_atomic_and_collection_respects_pending_references() -> Res
     drop(lease);
     assert_eq!(db.collect_unreferenced(&p, &Default::default())?, 0);
     db.set_cache_limit(104);
-    db.put(&p, b"temp")?;
+    // A complete writer can fit between reading the private roots and
+    // sweeping. Its lease has ended by the time the collector takes the lock.
+    let collected = db.collect_with_private_refs(&p, || {
+        let _lease = db.preserve();
+        db.put(&p, b"temp")?;
+        Ok(Default::default())
+    })?;
+    assert_eq!(collected, 0);
+    assert_eq!(db.cache_usage()?, 104);
     assert_eq!(db.collect_unreferenced(&p, &Default::default())?, 1);
     assert_eq!(db.cache_usage()?, 52);
     drop(db);
@@ -372,6 +481,196 @@ fn every_plan_obeys_the_risk_floor_and_guidance_starts_a_new_round() -> Result<(
         Risk::Routine
     );
     assert_eq!(minimum_risk("Apply save-file migrations"), Risk::High);
+    Ok(())
+}
+
+#[test]
+fn completed_review_format_keeps_the_charge_and_cannot_unlock_a_later_call() -> Result<()> {
+    let root = tempdir()?;
+    let who = Identity::generate();
+    let path = root.path().join("ledger");
+    let db = Store::open(&path, who.clone())?;
+    db.configure_allowance(
+        "shared",
+        Allowance {
+            capacity: 10,
+            ..Default::default()
+        },
+    )?;
+    let work = digest(&("included-review/v1", "project", "candidate", "agent"));
+    let unit = Exposure {
+        units: 1,
+        micros: 0,
+    };
+    let original = id();
+    let first = db.reserve_for(
+        "shared",
+        original.clone(),
+        unit.clone(),
+        true,
+        Some(work.clone()),
+    )?;
+    assert!(
+        db.acknowledge_review_format("shared", &digest(&"different"), &original)
+            .is_err()
+    );
+    assert_eq!(db.allowance("shared")?, first);
+    db.acknowledge_review_format("shared", &work, &original)?;
+    drop(db);
+    let db = Store::open(&path, who)?;
+    let after = db.allowance("shared")?;
+    assert!(after.pending_work.is_empty());
+    assert_eq!(after.outstanding, first.outstanding);
+    assert_eq!(after.available(now(), true), first.available(now(), true));
+    let correction = id();
+    let both = db.reserve_for(
+        "shared",
+        correction.clone(),
+        unit.clone(),
+        true,
+        Some(work.clone()),
+    )?;
+    assert_eq!(both.outstanding.len(), 2);
+    assert!(
+        db.acknowledge_review_format("shared", &work, &original)
+            .is_err()
+    );
+    assert_eq!(db.allowance("shared")?, both);
+    db.settle("shared", &original, &unit)?;
+    db.acknowledge_review_format("shared", &work, &original)?;
+    let current = db.allowance("shared")?;
+    assert_eq!(current.pending_work[&work], correction);
+    assert_eq!(current.spent, 1);
+    assert_eq!(current.outstanding.len(), 1);
+    let finished = db.settle("shared", &correction, &unit)?;
+    assert_eq!(finished.spent, 2);
+    assert_eq!(finished.billed_micros, 0);
+    assert!(finished.outstanding.is_empty() && finished.pending_work.is_empty());
+    Ok(())
+}
+
+#[test]
+fn multi_section_review_admission_respects_concurrent_calls_and_reserves_only_one() -> Result<()> {
+    let root = tempdir()?;
+    let db = Store::open(root.path().join("ledger"), Identity::generate())?;
+    let account = "shared";
+    db.configure_allowance(
+        account,
+        Allowance {
+            capacity: 3,
+            reserve_percent: 34,
+            emergency_percent: 0,
+            ..Default::default()
+        },
+    )?;
+    let unit = Exposure {
+        units: 1,
+        micros: 0,
+    };
+    let requests = (0..8)
+        .map(|i| {
+            let db = db.clone();
+            let unit = unit.clone();
+            std::thread::spawn(move || {
+                let key = digest(&("project", i, "review"));
+                db.reserve_for_with_minimum(account, id(), unit, false, Some(key), 2)
+            })
+        })
+        .collect::<Vec<_>>();
+    let successful = requests
+        .into_iter()
+        .map(|t| t.join().unwrap())
+        .filter(Result::is_ok)
+        .count();
+    assert_eq!(successful, 1);
+    let state = db.allowance(account)?;
+    assert_eq!(state.available(now(), false).units, 1);
+    assert_eq!(state.available(now(), true).units, 2);
+    assert_eq!(state.pending_work.len(), 1);
+    assert_eq!(state.outstanding.len(), 1);
+    assert_eq!(state.outstanding.values().next(), Some(&unit));
+    for (work, minimum) in [(None, 2), (Some(digest(&"a")), 0), (Some(digest(&"b")), 3)] {
+        assert!(
+            db.reserve_for_with_minimum(account, id(), unit.clone(), true, work, minimum)
+                .is_err()
+        );
+    }
+    assert_eq!(db.allowance(account)?, state);
+    assert_eq!(db.billing_history(account, None)?.len(), 2);
+    let last = db.reserve_for_with_minimum(account, id(), unit, true, Some(digest(&"c")), 2)?;
+    assert_eq!(last.outstanding.len(), 2);
+    assert_eq!(last.available(now(), true).units, 1);
+    assert_eq!(last.spent, 0);
+    Ok(())
+}
+
+#[test]
+fn one_unresolved_included_call_per_account_and_work_item() -> Result<()> {
+    let root = tempdir()?;
+    let path = root.path().join("ledger");
+    let who = Identity::generate();
+    let db = Store::open(&path, who.clone())?;
+    let policy = Allowance {
+        capacity: 100,
+        ..Default::default()
+    };
+    let unit = Exposure {
+        units: 1,
+        micros: 0,
+    };
+    let scope = digest(&("project", "plan", 1));
+    for account in ["shared", "alternative"] {
+        db.configure_allowance(account, policy.clone())?;
+    }
+    let attempts: Vec<_> = (0..8)
+        .map(|_| {
+            let (db, unit, scope) = (db.clone(), unit.clone(), scope.clone());
+            std::thread::spawn(move || db.reserve_for("shared", id(), unit, true, Some(scope)))
+        })
+        .collect();
+    let successes = attempts
+        .into_iter()
+        .map(|t| t.join().unwrap())
+        .filter(Result::is_ok)
+        .count();
+    assert_eq!(successes, 1);
+    let ledger = db.allowance("shared")?;
+    let original = &ledger.pending_work[&scope];
+    assert_eq!(ledger.outstanding.len(), 1);
+    assert_eq!(ledger.outstanding[original], unit);
+    assert_eq!(db.billing_history("shared", None)?.len(), 2);
+    // Changing limits and opening a fresh connection must preserve the hold.
+    db.configure_allowance("shared", policy)?;
+    drop(db);
+    let db = Store::open(&path, who)?;
+    assert_eq!(db.allowance("shared")?, ledger);
+    let reserve =
+        |account, work: &Id| db.reserve_for(account, id(), unit.clone(), true, Some(work.clone()));
+    assert!(reserve("shared", &scope).is_err());
+    reserve("alternative", &scope)?;
+    let revision = digest(&("project", "plan", 2));
+    reserve("shared", &revision)?;
+    assert!(
+        db.settle(
+            "shared",
+            original,
+            &Exposure {
+                units: 2,
+                micros: 0
+            }
+        )
+        .is_err()
+    );
+    assert!(reserve("shared", &scope).is_err());
+    db.settle("shared", original, &unit)?;
+    let next = reserve("shared", &scope)?;
+    assert_ne!(next.pending_work[&scope], *original);
+    assert!(db.settle("shared", original, &unit).is_err());
+    assert!(reserve("shared", &revision).is_err());
+    assert_eq!(next.spent, 1);
+    assert_eq!(next.pending_work.len(), 2);
+    assert_eq!(next.billed_micros, 0);
+    assert_eq!(db.allowance("shared")?, next);
     Ok(())
 }
 
@@ -498,6 +797,7 @@ fn visual_checks_require_review_of_the_current_pixels() -> Result<()> {
                 capabilities.insert("visual".to_owned());
             }
             let a = Agent {
+                generation: None,
                 weight_license: None,
                 node: db.identity().id(),
                 provider: if i == 0 {
@@ -508,6 +808,7 @@ fn visual_checks_require_review_of_the_current_pixels() -> Result<()> {
                 model: format!("model{i}"),
                 family: format!("family{i}"),
                 profile: Profile {
+                    personality: None,
                     name: format!("Review{i}"),
                     presentation: "neutral".into(),
                     avatar: Avatar::default(),
@@ -799,12 +1100,14 @@ fn reopening_an_accepted_decision_invalidates_its_transitive_consumers_after_rep
     let mut agents = vec![];
     for i in 0..3 {
         let agent = Agent {
+            generation: None,
             weight_license: None,
             node: db.identity().id(),
             provider: "local".into(),
             model: format!("writer{i}"),
             family: "family".into(),
             profile: Profile {
+                personality: None,
                 name: format!("Writer{i}"),
                 presentation: "neutral".into(),
                 avatar: Avatar::default(),
@@ -1122,12 +1425,14 @@ fn late_claims_and_submissions_keep_the_original_git_basis() -> Result<()> {
     b.join(&a.identity().id(), &invite)?;
     let profile = |store: &Store, n: usize| -> Result<Id> {
         let agent = Agent {
+            generation: None,
             weight_license: None,
             node: store.identity().id(),
             provider: "local".into(),
             model: format!("model{n}"),
             family: format!("family{n}"),
             profile: Profile {
+                personality: None,
                 name: format!("Author{n}"),
                 presentation: "neutral".into(),
                 avatar: Avatar::default(),

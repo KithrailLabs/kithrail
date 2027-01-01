@@ -138,6 +138,13 @@ pub struct Candidate {
     /// the original regression to the dependent author or reviewers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalidated_by: Option<Id>,
+    /// Publisher's signed comparison, separate from guest tests and votes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeated_ci: Option<Id>,
+    /// The signed closure selected this correction. A later offline bid
+    /// cannot displace it while it remains approved in this exact round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_correction: Option<Id>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -269,7 +276,8 @@ impl Candidate {
     /// change. It confers no authority to continue, retry or publish work.
     /// Stale or incomplete evidence alone never counts as a failed attempt.
     pub fn failed_evaluation(&self) -> bool {
-        self.checks.iter().any(|f| !f.passed)
+        self.repeated_ci.is_some()
+            || self.checks.iter().any(|f| !f.passed)
             || self.review_gate() == Some(Gate::Rejected)
             || self.visual.as_ref().is_some_and(|v| !v.approve)
     }
@@ -338,6 +346,9 @@ impl Candidate {
         if self.epoch != epoch || self.spec != digest(spec) {
             return Gate::Stale;
         }
+        if self.repeated_ci.is_some() {
+            return Gate::Rejected;
+        }
         if self.checks.iter().any(|v| !v.passed) {
             return Gate::Failed;
         }
@@ -393,6 +404,18 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub announcement: bool,
 }
+/// Set only by replay of an authorized Opportunity. A note, shared phrase
+/// or low priority alone cannot make a request look agent-initiated.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaintenanceSource {
+    pub agent: Id,
+    pub note: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal: Option<RenewalOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivery: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct View {
     pub project: Id,
@@ -414,11 +437,21 @@ pub struct View {
     /// specification edit. A signed snapshot may precede some of these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publication_order: Vec<Id>,
+    /// Signed failure event and its typed evidence for the current hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_failure: Option<(Id, FailedPublication)>,
+    /// Candidate to signed closure event. Leave the original stages intact.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub closed_publications: Map<Id>,
     pub objectives: Map<Objective>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intake: Option<Intake>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub origins: Map<Origin>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub maintenance: Map<MaintenanceSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewals: Option<RenewalWindow>,
     /// Dismissed source IDs stay known across restarts, re-enrollment and
     /// peer reconciliation. A direct revision explicitly returns one to work.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -431,8 +464,15 @@ pub struct View {
     /// Most recent recoverable attempt per persistent task, in event order.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub recovery_points: Map<Id>,
+    /// Optional draft visible to the initial replacement claim. A subsequent
+    /// renewal or edit on the original peer cannot change this attribution.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub claim_drafts: Map<Attempt>,
     pub tasks: Map<Task>,
     pub agents: Map<Agent>,
+    /// A retired identity stays addressable for historical evidence.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub retired_agents: Map<Id>,
     pub attempts: Map<Attempt>,
     pub candidates: Map<Candidate>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
@@ -598,9 +638,20 @@ impl View {
             .candidates
             .get(id)
             .context("unknown previous candidate")?;
+        let base = self.rebase_inputs(c, &task.id, task.round, agent, target)?;
+        Ok((c, base))
+    }
+    fn rebase_inputs(
+        &self,
+        c: &Candidate,
+        task: &str,
+        round: u32,
+        agent: &str,
+        target: &str,
+    ) -> Result<ProjectSpec> {
         ensure!(
-            c.task == task.id
-                && c.round == task.round
+            c.task == task
+                && c.round == round
                 && c.epoch == self.epoch
                 && c.risk == Risk::Routine
                 && self
@@ -629,7 +680,7 @@ impl View {
                 && c.gate(self.epoch, &base) == Gate::Approved,
             "unverified previous work or intervening regression"
         );
-        Ok((c, base))
+        Ok(base)
     }
     pub(crate) fn similar_work(&self, title: &str) -> bool {
         let terms = title_terms(title);
@@ -644,37 +695,6 @@ impl View {
                 .any(|t| similar_title(&terms, &t.work.title))
     }
 
-    /// One accepted maintenance objective per vision or revision of human direction.
-    /// Routine publication and agent-authored work cannot renew this allowance.
-    pub fn discovery_basis(&self) -> Option<Id> {
-        if self.paused
-            || !substantive(&self.spec.vision)
-            || self.objectives.values().any(|o| self.needs_plan(o))
-            || self.tasks.values().any(|t| {
-                !t.cancelled
-                    && t.accepted.is_none()
-                    && self
-                        .objectives
-                        .get(&t.objective)
-                        .is_some_and(|o| o.revision == t.revision)
-            })
-        {
-            return None;
-        }
-        let directions: Vec<_> = self
-            .objectives
-            .values()
-            .filter(|o| o.priority >= Priority::Directed)
-            .map(|o| (&o.id, &o.title, o.revision, o.priority))
-            .collect();
-        let basis = digest(&(
-            "maintenance/v1",
-            &self.project,
-            &self.spec.vision,
-            directions,
-        ));
-        (!self.objectives.contains_key(&basis)).then_some(basis)
-    }
     pub fn state(&self, t: &Task, at: u64) -> State {
         if self
             .objectives
@@ -761,8 +781,8 @@ impl View {
             .max_by_key(|a| (a.started, a.score, std::cmp::Reverse(&a.id)))
     }
     /// A publisher outage may leave an open PR or a partially merged set.
-    /// Keep this project on that candidate until it finishes, or until the
-    /// publisher reconciles the branch tips in a new project revision.
+    /// Keep the project on that candidate until delivery, a signed closure
+    /// after failed CI, or reconciliation in a new project revision.
     pub fn publishing(&self) -> Option<&Candidate> {
         if self.spec.repos.is_empty() {
             return None;
@@ -770,7 +790,12 @@ impl View {
         let spec = digest(&self.spec);
         self.candidates
             .values()
-            .filter(|c| c.spec == spec && !c.integrated() && !c.staged.is_empty())
+            .filter(|c| {
+                c.spec == spec
+                    && !c.integrated()
+                    && !c.staged.is_empty()
+                    && !self.closed_publications.contains_key(&c.id)
+            })
             .min_by_key(|c| {
                 (
                     !c.staged.values().any(|s| s.merge.is_some()),
@@ -779,6 +804,155 @@ impl View {
                 )
             })
     }
+    fn failed_stage(&self, p: &Policy, at: u64, failure: &FailedPublication) -> Result<&Candidate> {
+        let publisher = p.grant(&p.publisher, at)?;
+        let old = self.publishing().context("no publication to reconcile")?;
+        ensure!(
+            !self.paused
+                && self.spec.publish
+                && p.allow_publish
+                && p.project == self.project
+                && p.epoch == self.epoch
+                && publisher.maintain()
+                && publisher.trusted
+                && old.epoch == self.epoch
+                && old.id == failure.candidate
+                && failure.app_id > 0
+                && failure.run_id > 0
+                && valid_hash(&failure.enrollment)
+                && failure.journal == digest(&old.staged)
+                && old.staged.contains_key(&failure.repo)
+                && old.changes.len() == old.staged.len()
+                && old
+                    .changes
+                    .iter()
+                    .all(|name| old.staged.get(name).is_some_and(|s| s.merge.is_none())),
+            "stale, incomplete or partially merged publication"
+        );
+        Ok(old)
+    }
+
+    /// Only the first round after an attested remote failure inherits the
+    /// prior file comparison. A generic reopen or changed inputs do not.
+    pub fn ci_source(&self, task: &Task) -> Option<&Candidate> {
+        let (_, failure) = self.publication_failure.as_ref()?;
+        let old = self.candidates.get(&failure.candidate)?;
+        (old.task == task.id
+            && old.round.checked_add(1) == Some(task.round)
+            && old.epoch == self.epoch
+            && old.invalidated_by.as_ref() == Some(&task.id)
+            && self
+                .live_task(&task.id)
+                .is_ok_and(|current| current.round == task.round)
+            && self.publishing().is_some_and(|c| c.id == old.id))
+        .then_some(old)
+    }
+
+    /// The only cross-round draft handoff. Recheck the signed publisher's
+    /// authority and *all* original stages before exposing source. The same
+    /// predicate applies again when the new worker signs its checkpoint.
+    pub fn ci_draft(&self, task: &Task, p: &Policy, at: u64) -> Option<&Candidate> {
+        let source = self.ci_source(task)?;
+        let (_, proof) = self.publication_failure.as_ref()?;
+        let old = self.attempts.get(&source.attempt)?;
+        (self.tasks[&task.id].question.is_none()
+            && old.task == task.id
+            && old.round == source.round
+            && old.epoch == self.epoch
+            && old.basis == source.spec
+            && old.result.as_ref() == Some(&source.id)
+            && self.failed_stage(p, at, proof).is_ok())
+        .then_some(source)
+    }
+
+    /// Validate the provenance of a *previously* rebased failed publication.
+    /// ReopenAfterCheck invalidates both candidates in the same round. Check
+    /// the ancestor as it stood immediately before that invalidation, but
+    /// return the original stale record. No current approval is granted.
+    pub fn ci_rebase_origin(
+        &self,
+        failed: &Candidate,
+        policy: &Policy,
+        at: u64,
+    ) -> Result<(&Candidate, ProjectSpec)> {
+        let task = self
+            .tasks
+            .get(&failed.task)
+            .context("unknown failed task")?;
+        let source = self
+            .ci_draft(task, policy, at)
+            .context("no eligible failed CI source")?;
+        ensure!(digest(source) == digest(failed), "failed CI source changed");
+        let key = source
+            .rebased_from
+            .as_ref()
+            .context("not a rebased publication")?;
+        let previous = self.candidates.get(key).context("unknown rebase origin")?;
+        let attempt = self
+            .attempts
+            .get(&previous.attempt)
+            .context("unknown original attempt")?;
+        ensure!(
+            previous.id == *key
+                && previous.invalidated_by.as_ref() == Some(&task.id)
+                && previous.changes == source.changes
+                && attempt.result.as_ref() == Some(key)
+                && attempt.task == task.id
+                && attempt.round == source.round
+                && attempt.basis == previous.spec
+                && attempt.epoch == self.epoch,
+            "unrelated historical rebase"
+        );
+        let mut before = previous.clone();
+        before.invalidated_by = None;
+        let base = self.rebase_inputs(
+            &before,
+            &task.id,
+            source.round,
+            &self.attempts[&source.attempt].agent,
+            &source.spec,
+        )?;
+        Ok((previous, base))
+    }
+
+    /// Both the receipt watcher and signed replay require a fresh winning
+    /// candidate in the immediately following round of this same task.
+    pub fn approved_correction(&self, p: &Policy, at: u64) -> Result<&Candidate> {
+        let (_, failure) = self
+            .publication_failure
+            .as_ref()
+            .context("no signed CI failure")?;
+        let old = self.failed_stage(p, at, failure)?;
+        let task = self.tasks.get(&old.task).context("missing original task")?;
+        let fresh = self
+            .winner(&old.task)
+            .context("waiting for approved correction")?;
+        ensure!(
+            self.state(task, at) == State::Integration
+                && self.ci_source(task).is_some()
+                && fresh.artifact != old.artifact
+                && fresh.staged.is_empty()
+                && !fresh.changes.is_empty()
+                && !fresh.integrated(),
+            "correction is no longer current"
+        );
+        for candidate in [old, fresh] {
+            let validator = candidate
+                .validator
+                .as_deref()
+                .context("no signed validation")?;
+            ensure!(p.grant(validator, at)?.trusted, "validator grant expired");
+            for id in candidate.reviews.keys() {
+                let reviewer = self.agents.get(id).context("unknown reviewer")?;
+                ensure!(
+                    p.grant(&reviewer.node, at)?.trusted,
+                    "reviewer grant expired"
+                );
+            }
+        }
+        Ok(fresh)
+    }
+
     pub fn publisher_state(&self, policy: &Policy) -> Id {
         digest(&(
             "publication authority/v1",
@@ -806,6 +980,7 @@ impl View {
             .max_by_key(|c| {
                 (
                     !c.staged.is_empty(),
+                    c.confirmed_correction.is_some(),
                     c.reviews
                         .values()
                         .filter(|v| v.approve)
@@ -816,6 +991,10 @@ impl View {
             })
     }
     fn agent_owned(&self, agent: &str, node: &str) -> Result<&Agent> {
+        ensure!(
+            !self.retired_agents.contains_key(agent),
+            "agent permanently retired"
+        );
         let current = self
             .agents
             .get(agent)
@@ -899,7 +1078,7 @@ impl View {
         if let Some(target) = target {
             target.check_recipe(&self.spec)?;
             ensure!(
-                tasks.iter().all(|w| w.criteria.len() < 32),
+                Work::room_for_target(tasks),
                 "reserve one criterion for the objective target"
             );
         }
@@ -1026,6 +1205,18 @@ impl View {
     /// Validates the signer and references before each mutation. Concurrent obsolete
     /// records are retained in the signed log, but cannot change accepted results.
     pub fn apply(&mut self, id: &str, e: &Event, p: &Policy) -> Result<()> {
+        // Local appends and direct extensions sign the entire current frontier.
+        let draft = self.expired_draft(e, self.attempts.values());
+        self.apply_with_draft(id, e, p, draft)
+    }
+
+    pub(crate) fn apply_with_draft(
+        &mut self,
+        id: &str,
+        e: &Event,
+        p: &Policy,
+        draft: Option<Attempt>,
+    ) -> Result<()> {
         let grant = p.grant(&e.author, e.time)?;
         ensure!(
             p.project == e.project && p.epoch == e.epoch && self.epoch == p.epoch,
@@ -1041,6 +1232,7 @@ impl View {
                 matches!(
                     &e.action,
                     Objective { .. }
+                        | RetireAgent { .. }
                         | ChallengeFinding { .. }
                         | ModelTrial {
                             change: crate::TrialAction::Withdraw { .. }
@@ -1074,7 +1266,12 @@ impl View {
                 self.spec = spec.as_ref().clone();
                 self.snapshot = None;
                 self.publication_order.clear();
+                self.publication_failure = None;
                 self.intake = None;
+                if let Some(grant) = &mut self.renewals {
+                    grant.revision = id.into();
+                    grant.terms = None;
+                }
             }
             Snapshot { snapshot } => {
                 ensure!(
@@ -1091,6 +1288,10 @@ impl View {
                 ensure!(agent.node == e.author, "foreign profile");
                 agent.check()?;
                 let key = agent.id();
+                ensure!(
+                    !self.retired_agents.contains_key(&key),
+                    "agent permanently retired"
+                );
                 // A license change must never prevent an owner from withdrawing
                 // every capability, even for a profile from an older release.
                 let withdrawing = agent.capabilities.is_empty()
@@ -1110,6 +1311,19 @@ impl View {
                     );
                 }
                 self.agents.insert(key, agent.clone());
+            }
+            RetireAgent { agent } => {
+                let prior = self.agents.get_mut(agent).context("unknown agent")?;
+                ensure!(
+                    prior.node == e.author,
+                    "only the owning device can retire an agent"
+                );
+                ensure!(
+                    !self.retired_agents.contains_key(agent),
+                    "agent already retired"
+                );
+                prior.capabilities.clear();
+                self.retired_agents.insert(agent.clone(), id.to_owned());
             }
             Objective {
                 id,
@@ -1202,7 +1416,10 @@ impl View {
                     "only the publisher can dismiss incoming work"
                 );
                 ensure!(
-                    *revision == 1 && self.dismissible(objective),
+                    self.objectives
+                        .get(objective)
+                        .is_some_and(|o| o.revision == *revision)
+                        && self.dismissible(objective),
                     "request changed or already at integration. Review the current work"
                 );
                 self.dismissed.insert(objective.clone());
@@ -1226,6 +1443,9 @@ impl View {
                 );
                 self.admit(e, revision)?;
             }
+            MaintenanceWindow { scope, terms } => {
+                self.apply_renewal_window(id, e, p, scope, *terms)?;
+            }
             Opportunity {
                 basis,
                 agent,
@@ -1238,10 +1458,6 @@ impl View {
                         .capabilities
                         .contains("discover"),
                     "agent cannot propose maintenance"
-                );
-                ensure!(
-                    self.discovery_basis().as_ref() == Some(basis),
-                    "maintenance opportunity is obsolete"
                 );
                 ensure!(
                     substantive(title)
@@ -1267,15 +1483,33 @@ impl View {
                             .any(|t| similar_title(&terms, &t.work.title)),
                     "similar work already exists"
                 );
+                let renewal = self.maintenance_origin(basis, reference, evidence, e.time)?;
+                let mut links = vec![basis.clone(), agent.clone()];
+                if let Some(origin) = &renewal {
+                    self.renewals
+                        .as_mut()
+                        .context("missing renewal window")?
+                        .used += 1;
+                    links.extend([origin.grant.clone(), origin.predecessor.clone()]);
+                }
                 let note = Note {
                     title: title.clone(),
                     text: format!("{evidence}\n\nReference · {reference}"),
                     evidence: vec![],
                     alternatives: vec![],
-                    links: vec![basis.clone(), agent.clone()],
+                    links,
                 };
                 self.note_order.push(id.into());
                 self.knowledge.insert(id.into(), note);
+                self.maintenance.insert(
+                    basis.clone(),
+                    MaintenanceSource {
+                        agent: agent.clone(),
+                        note: id.into(),
+                        renewal,
+                        last_delivery: None,
+                    },
+                );
                 self.objectives.insert(
                     basis.clone(),
                     crate::Objective {
@@ -1374,6 +1608,9 @@ impl View {
                             usage: Usage::default(),
                         },
                     );
+                    if let Some(source) = draft {
+                        self.claim_drafts.insert(attempt.clone(), source);
+                    }
                 }
             }
             Start { attempt } => {
@@ -1394,14 +1631,41 @@ impl View {
                 let active = self.own_attempt(attempt, e)?;
                 ensure!(active.started || *suspend, "no running attempt");
                 let (previous, converted) = if let Some(key) = continued_from {
-                    let old = self.attempts.get(key).context("missing earlier attempt")?;
-                    let correction = self.correction(old);
+                    // Use the immutable source as seen at claim time, even
+                    // if its author subsequently worked on a partition.
+                    let pinned = self.claim_drafts.get(attempt).filter(|source| {
+                        source.id == *key
+                            && &source.artifact == artifact
+                            && e.time >= source.until
+                            && e.time < active.until
+                            && active.basis == digest(&self.spec)
+                            && !self.paused
+                    });
+                    let old = pinned
+                        .or_else(|| self.attempts.get(key))
+                        .context("missing earlier attempt")?;
+                    let correction = if old.round == active.round {
+                        self.correction(old)
+                    } else {
+                        let prior = self
+                            .ci_draft(&self.tasks[&active.task], p, e.time)
+                            .context("no current failed publication for this handoff")?;
+                        ensure!(
+                            prior.attempt == old.id
+                                && active.started
+                                && active.until > e.time
+                                && !*suspend
+                                && artifact.as_ref() != Some(&prior.artifact),
+                            "not a fresh draft of the failed publication"
+                        );
+                        Some(prior)
+                    };
                     let moved = old.basis != active.basis
                         && active.basis == digest(&self.spec)
                         && self
                             .previous_inputs(&self.tasks[&active.task], old)
                             .is_some();
-                    let saved_draft = (old.suspended || old.failure.is_some())
+                    let saved_draft = (pinned.is_some() || old.suspended || old.failure.is_some())
                         && old.artifact.is_some()
                         && (&old.artifact == artifact || (moved && artifact.is_some()));
                     // A correction is a new draft of the source edits. Its bytes
@@ -1410,7 +1674,6 @@ impl View {
                     ensure!(
                         key != attempt
                             && old.task == active.task
-                            && old.round == active.round
                             && old.epoch == active.epoch
                             && (old.basis == active.basis || moved)
                             && (saved_draft || (correction.is_some() && artifact.is_some()))
@@ -1575,6 +1838,8 @@ impl View {
                     published: false,
                     reopened: false,
                     invalidated_by: None,
+                    repeated_ci: None,
+                    confirmed_correction: None,
                 };
                 let a = self.attempts.get_mut(attempt).unwrap();
                 a.result = Some(key.clone());
@@ -1782,6 +2047,68 @@ impl View {
                     .staged
                     .insert(stage.repo.clone(), stage.clone());
             }
+            RejectRepeatedCorrection {
+                failure,
+                candidate,
+                compared,
+            } => {
+                let (event, proof) = self
+                    .publication_failure
+                    .as_ref()
+                    .context("no pending CI failure")?;
+                let old = self.failed_stage(p, e.time, proof)?;
+                let retry = self.current(candidate)?;
+                let task = &self.tasks[&retry.task];
+                ensure!(
+                    publisher
+                        && failure == event
+                        && self.ci_source(task).is_some()
+                        && task.question.is_none()
+                        && retry.changes == old.changes
+                        && retry.staged.is_empty()
+                        && compared[0] == old.artifact
+                        && compared[1] == retry.artifact
+                        && matches!(
+                            retry.gate(self.epoch, &self.spec),
+                            Gate::Tests
+                                | Gate::Review
+                                | Gate::Visual
+                                | Gate::Permission
+                                | Gate::Approved
+                        ),
+                    "not an active correction for this publisher's failed stage"
+                );
+                self.candidates.get_mut(candidate).unwrap().repeated_ci = Some(id.into());
+            }
+            ConfirmClosed {
+                candidate,
+                failure,
+                correction,
+                closed,
+            } => {
+                ensure!(
+                    publisher,
+                    "only the current publisher can confirm closed pull requests"
+                );
+                let (event, proof) = self
+                    .publication_failure
+                    .as_ref()
+                    .context("no pending CI failure")?;
+                ensure!(
+                    event == failure
+                        && proof.candidate == *candidate
+                        && self.approved_correction(p, e.time)?.id == *correction
+                        && self.candidates[candidate].staged == *closed,
+                    "wrong failure, correction or publication journal"
+                );
+                self.closed_publications
+                    .insert(candidate.clone(), id.into());
+                self.candidates
+                    .get_mut(correction)
+                    .unwrap()
+                    .confirmed_correction = Some(id.into());
+                self.publication_failure = None;
+            }
             Accept {
                 candidate,
                 receipts,
@@ -1835,6 +2162,7 @@ impl View {
                 c.published = true;
                 c.receipts = receipts.clone();
                 self.tasks.get_mut(&task).unwrap().accepted = Some(candidate.clone());
+                self.maintenance_delivered(&task, e.time);
                 for receipt in receipts {
                     if let Some(repo) = self.spec.repos.iter_mut().find(|r| r.name == receipt.repo)
                     {
@@ -1882,6 +2210,7 @@ impl View {
                 );
                 self.candidates.get_mut(candidate).unwrap().adopted = commits.clone();
                 self.tasks.get_mut(&task).unwrap().accepted = Some(candidate.clone());
+                self.maintenance_delivered(&task, e.time);
                 for receipt in commits {
                     if let Some(repo) = self.spec.repos.iter_mut().find(|r| r.name == receipt.repo)
                     {
@@ -1893,9 +2222,31 @@ impl View {
             Reopen {
                 task,
                 round,
-                accepted,
                 reason,
+                ..
+            }
+            | ReopenAfterCheck {
+                task,
+                round,
+                reason,
+                ..
             } => {
+                let accepted = match &e.action {
+                    Reopen { accepted, .. } => accepted.as_ref(),
+                    ReopenAfterCheck { failure, .. } => {
+                        let old = self.failed_stage(p, e.time, failure)?;
+                        ensure!(
+                            publisher
+                                && old.task == *task
+                                && old.round == *round
+                                && self.winner(task).is_some_and(|w| w.id == old.id)
+                                && self.state(&self.tasks[task], e.time) == State::Integration,
+                            "only the current publisher can attest to failed CI on the winning stage"
+                        );
+                        None
+                    }
+                    _ => unreachable!(),
+                };
                 ensure!(
                     grant.maintain() && !reason.trim().is_empty(),
                     "authorized defect report required"
@@ -1906,7 +2257,7 @@ impl View {
                     "task is closed"
                 );
                 ensure!(
-                    t.round == *round && t.accepted == *accepted && t.question.is_none(),
+                    t.round == *round && t.accepted.as_ref() == accepted && t.question.is_none(),
                     "task has changed. Review its current state"
                 );
                 ensure!(reason.len() <= 8192, "reason is too long");
@@ -1933,7 +2284,7 @@ impl View {
                     .values_mut()
                     .filter(|c| affected.contains(&c.task) && self.tasks[&c.task].round == c.round)
                 {
-                    if accepted.as_ref() == Some(&candidate.id) {
+                    if accepted == Some(&candidate.id) {
                         candidate.reopened = true;
                     } else if !matches!(
                         candidate.gate(self.epoch, &self.spec),
@@ -1947,6 +2298,9 @@ impl View {
                     changed.accepted = None;
                     changed.question = None;
                     changed.round += 1;
+                }
+                if let ReopenAfterCheck { failure, .. } = &e.action {
+                    self.publication_failure = Some((id.into(), failure.clone()));
                 }
                 self.message(id, e, Channel::Task(task.clone()), None, reason);
             }

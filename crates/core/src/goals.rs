@@ -126,7 +126,102 @@ impl Goal {
     }
 }
 
+/// Only needed during a full replay. A concurrent edit can sort before
+/// the replacement claim without being an ancestor of it. Keep each writer's
+/// valid draft versions until the epoch ends so that the vector clock, not
+/// arrival order, selects the same source that the replacement saw.
+#[derive(Default)]
+pub struct DraftHistory {
+    by_attempt: Map<AttemptHistory>,
+}
+
+struct AttemptHistory {
+    writer: Id,
+    // A closed version hides an older open draft at the same frontier.
+    versions: Vec<(u64, Option<Attempt>)>,
+}
+
+impl DraftHistory {
+    pub fn apply(
+        &mut self,
+        view: &mut View,
+        id: &str,
+        e: &Event,
+        policy: &Policy,
+        clock: &Map<u64>,
+    ) -> Result<()> {
+        let visible = self.by_attempt.values().filter_map(|history| {
+            let seq = *clock.get(&history.writer)?;
+            let n = history.versions.partition_point(|(s, _)| *s <= seq);
+            history.versions[..n].last()?.1.as_ref()
+        });
+        let source = view.expired_draft(e, visible);
+        view.apply_with_draft(id, e, policy, source)?;
+        let key = match &e.action {
+            Action::Claim { attempt, .. }
+            | Action::Checkpoint { attempt, .. }
+            | Action::Continue { attempt, .. }
+            | Action::Handoff { attempt, .. }
+            | Action::Failed { attempt, .. }
+            | Action::Submit { attempt, .. } => attempt,
+            _ => return Ok(()),
+        };
+        let a = &view.attempts[key];
+        if a.artifact.is_some() && view.persistent(&view.tasks[&a.task]) {
+            let history = self
+                .by_attempt
+                .entry(key.clone())
+                .or_insert_with(|| AttemptHistory {
+                    writer: e.author.clone(),
+                    versions: Vec::new(),
+                });
+            let open = !a.suspended && a.failure.is_none() && a.result.is_none();
+            history.versions.push((e.seq, open.then(|| a.clone())));
+        }
+        Ok(())
+    }
+}
+
 impl View {
+    /// Only a fresh claim can inherit an expired peer's exact saved bytes.
+    /// Never mutate the original attempt or use receiver time during replay.
+    pub(crate) fn expired_draft<'a>(
+        &self,
+        event: &Event,
+        visible: impl Iterator<Item = &'a Attempt>,
+    ) -> Option<Attempt> {
+        let Action::Claim {
+            task,
+            attempt,
+            basis: Some(basis),
+            ..
+        } = &event.action
+        else {
+            return None;
+        };
+        let t = self.tasks.get(task)?;
+        if self.attempts.contains_key(attempt) || !self.persistent(t) {
+            return None;
+        }
+        visible
+            .filter(|a| {
+                a.task == *task
+                    && a.epoch == event.epoch
+                    && a.round == t.round
+                    && a.basis == basis.spec
+                    && a.started
+                    && a.until <= event.time
+                    && a.updated < a.until
+                    && !a.suspended
+                    && a.failure.is_none()
+                    && a.result.is_none()
+                    && a.artifact.is_some()
+                    && a.artifact != a.restored_draft
+            })
+            .max_by_key(|a| (a.until, a.score, std::cmp::Reverse(&a.id)))
+            .cloned()
+    }
+
     pub fn goal(&self, task: &Task) -> Option<&Goal> {
         if self.objectives.get(&task.objective)?.revision != task.revision {
             return None;
@@ -233,9 +328,31 @@ impl View {
         if self.goals.is_empty() {
             return;
         }
+        // Once this claim has saved its own work (or stopped), its
+        // predecessor no longer needs a separate retention reference.
+        match action {
+            Action::Checkpoint {
+                attempt,
+                artifact: Some(_),
+                ..
+            }
+            | Action::Checkpoint {
+                attempt,
+                suspend: true,
+                ..
+            }
+            | Action::Continue { attempt, .. }
+            | Action::Handoff { attempt, .. }
+            | Action::Submit { attempt, .. }
+            | Action::Failed { attempt, .. } => {
+                self.claim_drafts.remove(attempt);
+            }
+            _ => {}
+        }
         let id = match action {
             Action::Validate { candidate, .. }
             | Action::Review { candidate, .. }
+            | Action::RejectRepeatedCorrection { candidate, .. }
             | Action::VisualAssessment { candidate, .. } => &self.candidates[candidate].attempt,
             Action::Checkpoint {
                 attempt,

@@ -48,6 +48,14 @@ pub struct Issue {
     pub collaborator: bool,
 }
 
+/// Local intake can explain a rejection without retaining the rejected text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueTextProblem {
+    TooLong,
+    Invalid,
+    Reserved,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Suggestion {
@@ -116,20 +124,30 @@ impl Issue {
     }
 
     pub fn description(&self, title: &str, body: &str) -> Result<String> {
-        ensure!(
-            title.len() <= 512
-                && !title.contains('\n')
-                && plain(title)
-                && body.len() <= 8192
-                && plain(body)
-                && !title.trim().is_empty()
-                && (substantive(title) || substantive(body)),
-            "issue needs a clear title and a bounded, plain-text report"
-        );
-        ensure!(
-            minimum_risk(title) != Risk::Reserved && minimum_risk(body) != Risk::Reserved,
-            "reserved requests require a direct instruction"
-        );
+        self.checked_description(title, body)
+            .map_err(|reason| match reason {
+                IssueTextProblem::Reserved => {
+                    anyhow::anyhow!("reserved requests require a direct instruction")
+                }
+                _ => anyhow::anyhow!("issue needs a clear title and a bounded, plain-text report"),
+            })
+    }
+
+    pub fn checked_description(&self, title: &str, body: &str) -> Result<String, IssueTextProblem> {
+        if title.len() > 512 || body.len() > 8192 {
+            return Err(IssueTextProblem::TooLong);
+        }
+        if title.contains('\n')
+            || !plain(title)
+            || !plain(body)
+            || title.trim().is_empty()
+            || !(substantive(title) || substantive(body))
+        {
+            return Err(IssueTextProblem::Invalid);
+        }
+        if minimum_risk(title) == Risk::Reserved || minimum_risk(body) == Risk::Reserved {
+            return Err(IssueTextProblem::Reserved);
+        }
         Ok(if body.trim().is_empty() {
             title.trim().to_owned()
         } else {
@@ -226,19 +244,16 @@ impl View {
         !o.planned && !self.dismissed.contains(&o.id)
     }
 
-    /// A publisher can retire an imported request without erasing it. Do
-    /// not race a publication or cancel any accepted part of a larger plan.
+    /// A revision keeps its origin and occupies the same intake slot.
+    /// Dismiss only the current request, preserving earlier deliveries.
     pub fn dismissible(&self, id: &str) -> bool {
         let Some(o) = self.objectives.get(id) else {
             return false;
         };
-        if o.revision != 1 || !self.origins.contains_key(id) || self.dismissed.contains(id) {
+        if !self.origins.contains_key(id) || self.dismissed.contains(id) {
             return false;
         }
-        if !o.planned {
-            return true;
-        }
-        let mut pending = false;
+        let mut pending = !o.planned;
         for t in self
             .tasks
             .values()
@@ -251,10 +266,19 @@ impl View {
         }
         pending
             && !self.candidates.values().any(|c| {
-                self.tasks.get(&c.task).is_some_and(|t| t.objective == id)
-                    && (!c.staged.is_empty()
+                self.tasks.get(&c.task).is_some_and(|t| {
+                    if t.objective != id {
+                        return false;
+                    }
+                    // An unfinished publication still needs reconciliation
+                    // even when a newer request superseded the old plan.
+                    if t.revision != o.revision {
+                        return !c.staged.is_empty() && !c.integrated();
+                    }
+                    !c.staged.is_empty()
                         || c.integrated()
-                        || (self.spec.publish && c.gate(self.epoch, &self.spec) == Gate::Approved))
+                        || (self.spec.publish && c.gate(self.epoch, &self.spec) == Gate::Approved)
+                })
             })
     }
 

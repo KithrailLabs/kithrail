@@ -7,8 +7,12 @@ use rusqlite::{
     backup::{Backup, StepResult},
 };
 
-pub(super) const OLD_UPGRADE_KEY: &str = "upgrade-backup/v4";
-pub(super) const UPGRADE_KEY: &str = "upgrade-backup/v5";
+pub(super) const OLD_UPGRADE_KEYS: [&str; 3] = [
+    "upgrade-backup/v4",
+    "upgrade-backup/v5",
+    "upgrade-backup/v6",
+];
+pub(super) const UPGRADE_KEY: &str = "upgrade-backup/v7";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpgradeBackup {
@@ -157,6 +161,9 @@ impl Store {
 }
 
 #[cfg(test)]
+mod migration;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(unix)]
@@ -286,7 +293,11 @@ mod tests {
             fs::read_dir(dir.path())
                 .unwrap()
                 .flatten()
-                .filter(|f| f.file_name().to_string_lossy().starts_with("before-v5-"))
+                .filter(|f| {
+                    f.file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("before-v{SCHEMA}-"))
+                })
                 .count()
         };
         assert!(Store::open(&path, Identity::generate()).is_err());

@@ -32,6 +32,7 @@ fn packet_headroom(available_bytes: u64, reserve_mib: u64) -> u64 {
 impl Store {
     pub fn preserve(&self) -> ArtifactLease {
         self.writing.fetch_add(1, Ordering::AcqRel);
+        self.leases_started.fetch_add(1, Ordering::AcqRel);
         ArtifactLease(self.writing.clone())
     }
     pub fn set_cache_limit(&self, bytes: u64) {
@@ -240,7 +241,7 @@ impl Store {
         for note in v.knowledge.values() {
             ids.extend(note.evidence.iter().filter(|k| valid_hash(k)).cloned());
         }
-        for a in v.attempts.values() {
+        for a in v.attempts.values().chain(v.claim_drafts.values()) {
             if let Some(k) = &a.artifact {
                 ids.insert(k.clone());
             }
@@ -257,13 +258,31 @@ impl Store {
         ids
     }
     pub fn collect_unreferenced(&self, project: &str, keep: &BTreeSet<Id>) -> Result<usize> {
-        let mut db = self.db()?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.collect_with_private_refs(project, || Ok(keep.clone()))
+    }
+    /// Resolve device-private references outside the database lock. A lease
+    /// may start, save more references and end before the transaction begins.
+    /// In that case leave collection for the next pass. These objects never
+    /// become signed references or enter the advertised project inventory.
+    pub fn collect_with_private_refs(
+        &self,
+        project: &str,
+        private: impl FnOnce() -> Result<BTreeSet<Id>>,
+    ) -> Result<usize> {
+        let started = self.leases_started.load(Ordering::Acquire);
         if self.writing.load(Ordering::Acquire) != 0 {
             return Ok(0);
         }
+        let keep = private()?;
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if self.writing.load(Ordering::Acquire) != 0
+            || self.leases_started.load(Ordering::Acquire) != started
+        {
+            return Ok(0);
+        }
         let mut live = Self::live(&read_view(&tx, project)?);
-        live.extend(keep.iter().cloned());
+        live.extend(keep);
         let dead = {
             let mut q = tx.prepare("SELECT id FROM available_objects WHERE project=?1")?;
             q.query_map([project], |row| row.get::<_, Id>(0))?

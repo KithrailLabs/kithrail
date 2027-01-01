@@ -220,6 +220,7 @@ pub(super) fn rebuild(db: &Connection, ch: &Charter) -> Result<()> {
                 }
             }
         }
+        let mut drafts = DraftHistory::default();
         let mut clocks: BTreeMap<Id, (u64, Map<u64>)> = BTreeMap::new();
         let mut used = BTreeSet::new();
         for hash in order {
@@ -257,7 +258,7 @@ pub(super) fn rebuild(db: &Connection, ch: &Charter) -> Result<()> {
                 heads.remove(k);
             }
             heads.insert(hash.clone());
-            match v.apply(&hash, e, p) {
+            match drafts.apply(&mut v, &hash, e, p, &clocks[&hash].1) {
                 Ok(()) => index(db, project, &hash, &e.action)?,
                 Err(err) => {
                     v.conflicts.insert(hash, err.to_string());

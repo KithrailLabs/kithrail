@@ -96,6 +96,8 @@ pub struct Policy {
 }
 
 impl Policy {
+    pub const MAX_GRANTS: usize = 256;
+
     /// In operator mode the validator and every reviewer must be able to
     /// distinguish their operator from all authors, including helpers.
     /// A conflict excludes voting, but does not erase authorship.
@@ -128,7 +130,9 @@ impl Policy {
             "unsupported policy"
         );
         ensure!(
-            self.grants.len() <= 256 && self.history.len() <= 4096 && valid_hash(&self.key_digest),
+            self.grants.len() <= Self::MAX_GRANTS
+                && self.history.len() <= 4096
+                && valid_hash(&self.key_digest),
             "invalid policy bounds"
         );
         for (id, g) in &self.grants {
@@ -341,6 +345,13 @@ pub struct ProjectSpec {
 }
 
 impl ProjectSpec {
+    /// A repository change needs at least one author-editable source. Projects
+    /// without repositories accept documents instead. Individual edits still
+    /// require full path authorization, even in a mixed checkout.
+    pub fn read_only_checkout(&self) -> bool {
+        !self.repos.is_empty() && self.repos.iter().all(|r| r.writable.is_empty())
+    }
+
     pub fn observe(name: &str, vision: &str) -> Self {
         Self {
             version: 1,
@@ -600,6 +611,17 @@ pub struct Work {
 }
 
 impl Work {
+    pub const MAX_TITLE_BYTES: usize = 4096;
+    pub const MAX_CRITERIA: usize = 32;
+    pub const MAX_CRITERION_BYTES: usize = 2048;
+
+    /// Projection adds the objective's numeric target to every task.
+    pub fn room_for_target(tasks: &[Self]) -> bool {
+        tasks
+            .iter()
+            .all(|work| work.criteria.len() < Self::MAX_CRITERIA)
+    }
+
     /// A task domain is proposed by a peer. It may select a specialist, but
     /// cannot turn an unrelated permission into an implementation grant.
     pub fn can_implement(&self, capabilities: &BTreeSet<String>) -> bool {
@@ -623,15 +645,15 @@ impl Work {
             valid_name(&self.key)
                 && valid_name(&self.domain)
                 && !self.title.trim().is_empty()
-                && self.title.len() <= 4096,
+                && self.title.len() <= Self::MAX_TITLE_BYTES,
             "invalid task identity"
         );
         ensure!(
-            (1..=32).contains(&self.criteria.len())
+            (1..=Self::MAX_CRITERIA).contains(&self.criteria.len())
                 && self
                     .criteria
                     .iter()
-                    .all(|s| !s.trim().is_empty() && s.len() <= 2048),
+                    .all(|s| !s.trim().is_empty() && s.len() <= Self::MAX_CRITERION_BYTES),
             "missing or invalid acceptance criteria"
         );
         ensure!(
@@ -654,10 +676,12 @@ impl Work {
     }
 }
 
+pub const MAX_PLAN_TASKS: usize = 128;
+
 pub fn check_plan(tasks: &[Work]) -> Result<()> {
     ensure!(
-        (1..=128).contains(&tasks.len()),
-        "plan needs 1 to 128 tasks"
+        (1..=MAX_PLAN_TASKS).contains(&tasks.len()),
+        "plan needs 1 to {MAX_PLAN_TASKS} tasks"
     );
     let mut titles = BTreeSet::new();
     let mut pending = BTreeMap::new();
@@ -738,13 +762,31 @@ impl Avatar {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentPersonality {
+    Curious,
+    Pragmatic,
+    Reflective,
+    Methodical,
+    Inventive,
+    Collaborative,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Profile {
     pub name: String,
     pub presentation: String,
     pub avatar: Avatar,
+    /// Chosen from a bounded catalog. Personality confers no capability or
+    /// scheduling weight. Earlier signatures omit this field entirely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personality: Option<AgentPersonality>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Agent {
+    /// Opaque per-incarnation nonce. Keep the original v1 identity and
+    /// signed event bytes for profiles created before lifecycle management.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<Id>,
     /// No local aliases, paths or license files in the replicated profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight_license: Option<crate::ModelLicense>,
@@ -763,7 +805,18 @@ impl Agent {
             && self.capabilities.contains("visual")
     }
     pub fn id(&self) -> Id {
-        Self::identity(&self.node, &self.provider, &self.model)
+        Self::identity_at(
+            &self.node,
+            &self.provider,
+            &self.model,
+            self.generation.as_deref(),
+        )
+    }
+    pub fn identity_at(node: &str, provider: &str, model: &str, generation: Option<&str>) -> Id {
+        match generation {
+            Some(scope) => digest(&("agent/v2", node, provider, model, scope)),
+            None => Self::identity(node, provider, model),
+        }
     }
     pub fn identity(node: &str, provider: &str, model: &str) -> Id {
         digest(&("agent/v1", node, provider, model))
@@ -771,6 +824,10 @@ impl Agent {
     pub fn check(&self) -> Result<()> {
         ensure!(
             valid_name(&self.provider)
+                && self
+                    .generation
+                    .as_deref()
+                    .is_none_or(|nonce| valid_hash(nonce) && nonce != "0".repeat(64))
                 && (self.provider == "local" || self.weight_license.is_none())
                 && valid_hash(&self.node)
                 && !self.model.is_empty()
@@ -837,6 +894,20 @@ pub struct Stage {
     pub pr: u64,
     pub merge: Option<Id>,
 }
+
+/// A publisher attests to a required run under one particular installation
+/// grant. Only the digest of the local enrollment is shared with peers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FailedPublication {
+    pub candidate: Id,
+    pub repo: Id,
+    pub app_id: u64,
+    pub run_id: u64,
+    pub enrollment: Id,
+    pub journal: Id,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Receipt {
     pub repo: Id,
@@ -889,6 +960,10 @@ pub enum Action {
     Profile {
         agent: Agent,
     },
+    /// The owning device can end future assignments without deleting history.
+    RetireAgent {
+        agent: Id,
+    },
     Objective {
         id: Id,
         title: String,
@@ -921,6 +996,12 @@ pub enum Action {
         grant: Id,
         candidate: Id,
         reviewer: Id,
+    },
+    /// Optional extra suggestions after adopting the original maintenance
+    /// objective. The owner must approve every new finite window.
+    MaintenanceWindow {
+        scope: Id,
+        terms: Option<crate::RenewalTerms>,
     },
     Opportunity {
         basis: Id,
@@ -1015,6 +1096,28 @@ pub enum Action {
     Publication {
         candidate: Id,
         stage: Stage,
+    },
+    /// Opens exactly one new round and preserves the old publication hold.
+    ReopenAfterCheck {
+        task: Id,
+        round: u32,
+        reason: String,
+        failure: FailedPublication,
+    },
+    /// The publisher compared the effective files of both encrypted changes.
+    /// This rejects one retry without clearing the failed PR's journal.
+    RejectRepeatedCorrection {
+        failure: Id,
+        candidate: Id,
+        compared: [Id; 2],
+    },
+    /// Attestation that each recorded pull was observed closed without a
+    /// merge. This is neither a delivery receipt nor authority to merge.
+    ConfirmClosed {
+        candidate: Id,
+        failure: Id,
+        correction: Id,
+        closed: Map<Stage>,
     },
     Accept {
         candidate: Id,

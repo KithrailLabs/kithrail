@@ -13,6 +13,8 @@ mod goals;
 pub use goals::*;
 mod intake;
 pub use intake::*;
+mod renewals;
+pub use renewals::*;
 mod licenses;
 mod projection;
 pub use domain::*;

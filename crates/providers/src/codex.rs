@@ -1,5 +1,22 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexWindow {
+    pub used: u64,
+    pub resets_at: Option<u64>,
+    pub minutes: Option<u64>,
+}
+
+impl CodexWindow {
+    fn read(value: &Value) -> Option<Self> {
+        Some(Self {
+            used: value["usedPercent"].as_u64()?,
+            resets_at: value["resetsAt"].as_u64(),
+            minutes: value["windowDurationMins"].as_u64(),
+        })
+    }
+}
+
 /// Only operational counters are allowed to leave the adapter. Account ids,
 /// emails, plan balances and auth material are discarded.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -18,8 +35,27 @@ pub struct CodexStatus {
     pub primary_minutes: Option<u64>,
     #[serde(default)]
     pub secondary_minutes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional: Vec<CodexWindow>,
 }
 impl CodexStatus {
+    /// Include every reported bucket without retaining the issuer's labels
+    /// or balances. Older snapshots have just the two account windows.
+    pub fn windows(&self) -> impl Iterator<Item = CodexWindow> + '_ {
+        self.primary
+            .map(|used| CodexWindow {
+                used,
+                resets_at: self.resets_at,
+                minutes: self.primary_minutes,
+            })
+            .into_iter()
+            .chain(self.secondary.map(|used| CodexWindow {
+                used,
+                resets_at: self.secondary_resets_at,
+                minutes: self.secondary_minutes,
+            }))
+            .chain(self.additional.iter().copied())
+    }
     pub fn allows(&self, policy: WindowPolicy, at: u64) -> bool {
         if !self.authenticated
             || !self.included
@@ -29,49 +65,52 @@ impl CodexStatus {
         {
             return false;
         }
-        let permits = |used: u64, reset: Option<u64>, minutes: Option<u64>| {
-            let emergency = u64::from(policy.emergency);
-            let initial = u64::from(policy.reserve);
-            let fraction = if policy.urgent {
-                emergency
-            } else if let (Some(reset), Some(mins)) = (reset, minutes)
-                && reset > at
-                && (1..=525600).contains(&mins)
-            {
-                let quarter = mins * 15;
-                emergency + ((initial - emergency) * (reset - at).min(quarter)).div_ceil(quarter)
-            } else {
-                initial
-            };
-            used < 100 - fraction
-        };
-        self.primary
-            .is_some_and(|p| permits(p, self.resets_at, self.primary_minutes))
+        self.primary.is_some()
             && self
-                .secondary
-                .is_none_or(|s| permits(s, self.secondary_resets_at, self.secondary_minutes))
+                .windows()
+                .all(|w| policy.permits(w.used, w.resets_at, w.minutes, at))
     }
     fn read(account: &Value, limits: &Value) -> Self {
         let m = &limits["rateLimits"];
         let authenticated = account["account"]["type"] == "chatgpt";
         let primary = m["primary"]["usedPercent"].as_u64();
         let secondary = m["secondary"]["usedPercent"].as_u64();
-        let credits = &m["credits"];
         // Reading limits is the only supported account action during work.
         // Neither an elapsed timer nor a reset credit confirms ordinary use.
-        let included = authenticated
+        let mut included = authenticated
             && limits["ordinaryUsageAllowed"] == true
-            && (m["spendControlReached"].is_null() || m["spendControlReached"] == false)
-            && m["rateLimitReachedType"].is_null()
-            && (credits.is_null()
-                || (credits["hasCredits"] == false && credits["unlimited"] == false))
-            && primary.is_some_and(|v| v < 100)
-            && (m["secondary"].is_null() || secondary.is_some_and(|v| v < 100));
+            && (m["limitId"].is_null() || m["limitId"] == "codex")
+            && permit_meter(account, m);
+        let mut credit_fallback = credit_route(m);
+        let mut additional = vec![];
+        // The single summary can omit a model-specific denial. Without a
+        // definitive per-request mapping the most restrictive meter wins.
+        match &limits["rateLimitsByLimitId"] {
+            Value::Null => {}
+            Value::Object(items) if !items.is_empty() && items.len() <= 64 => {
+                for (id, meter) in items {
+                    included &= !id.is_empty()
+                        && (meter["limitId"].is_null() || meter["limitId"] == *id)
+                        && permit_meter(account, meter);
+                    credit_fallback |= credit_route(meter);
+                    for field in ["primary", "secondary"] {
+                        if let Some(w) = CodexWindow::read(&meter[field])
+                            && Some(w) != CodexWindow::read(&m["primary"])
+                            && Some(w) != CodexWindow::read(&m["secondary"])
+                            && !additional.contains(&w)
+                        {
+                            additional.push(w);
+                        }
+                    }
+                }
+            }
+            _ => included = false,
+        }
         Self {
             authenticated,
             included,
-            credit_fallback: authenticated
-                && (credits["hasCredits"] == true || credits["unlimited"] == true),
+            credit_fallback: authenticated && credit_fallback,
+            additional,
             primary,
             secondary,
             resets_at: m["primary"]["resetsAt"].as_u64(),
@@ -82,10 +121,86 @@ impl CodexStatus {
     }
 }
 
+fn zero_amount(value: &Value) -> bool {
+    let Some(s) = value.as_str() else {
+        return false;
+    };
+    let (whole, fraction) = s.split_once('.').unwrap_or((s, "0"));
+    s.len() <= 128
+        && !whole.is_empty()
+        && !fraction.is_empty()
+        && whole.bytes().chain(fraction.bytes()).all(|b| b == b'0')
+}
+
+fn credit_route(meter: &Value) -> bool {
+    let c = &meter["credits"];
+    c["hasCredits"] == true
+        || c["unlimited"] == true
+        || (!c["balance"].is_null() && !zero_amount(&c["balance"]))
+        || (!meter["individualLimit"].is_null() && !zero_amount(&meter["individualLimit"]["limit"]))
+}
+
+fn permit_meter(account: &Value, meter: &Value) -> bool {
+    let credits = &meter["credits"];
+    let plan = &meter["planType"];
+    let window = |w: &Value| {
+        w["usedPercent"].as_u64().is_some_and(|v| v < 100)
+            && (w["resetsAt"].is_null() || w["resetsAt"].is_u64())
+            && (w["windowDurationMins"].is_null()
+                || w["windowDurationMins"]
+                    .as_u64()
+                    .is_some_and(|d| (1..=525600).contains(&d)))
+    };
+    (plan.is_null() || plan.is_string() && account["account"]["planType"] == *plan)
+        && (meter["spendControlReached"].is_null() || meter["spendControlReached"] == false)
+        && meter["rateLimitReachedType"].is_null()
+        && !credit_route(meter)
+        && (credits.is_null() || credits["hasCredits"] == false && credits["unlimited"] == false)
+        && window(&meter["primary"])
+        && (meter["secondary"].is_null() || window(&meter["secondary"]))
+}
+
+fn subscriber(account: &Value, limits: &Value) -> Result<String> {
+    fn label(value: &Value) -> Result<Option<&str>> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        value
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.trim() == *s
+                    && s.len() <= 512
+                    && !s.chars().any(char::is_control)
+            })
+            .map(Some)
+            .context("Codex returned an invalid account identifier")
+    }
+    let user = label(&account["userId"])?;
+    let workspace = label(&limits["accountId"])?;
+    let email = label(&account["account"]["email"])?.map(str::to_ascii_lowercase);
+    ensure!(
+        user.is_some() || email.is_some(),
+        "Codex did not identify the signed-in user"
+    );
+    if user.is_none() && workspace.is_none() {
+        return email.context("Codex did not identify the signed-in user");
+    }
+    // User and workspace are distinct identifiers. The dedicated device
+    // guard commits to this tuple privately and stores no plaintext input.
+    Ok(kithrail_core::digest(&(
+        "codex-user/v1",
+        user,
+        workspace,
+        if user.is_none() { email } else { None },
+    )))
+}
+
 struct Server {
     proc: Child,
     reader: BufReader<tokio::process::ChildStdout>,
     _dir: tempfile::TempDir,
+    expected_provider: &'static str,
     #[cfg(test)]
     interrupt_ack: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -99,7 +214,11 @@ impl Server {
         )
         .await
     }
-    async fn start(exe: &Path, home: &Path, #[cfg(test)] fixture: Option<u16>) -> Result<Self> {
+    async fn start(
+        exe: &Path,
+        home: &Path,
+        #[cfg(test)] fixture: Option<&tokio::net::TcpListener>,
+    ) -> Result<Self> {
         ensure!(
             exe.is_absolute()
                 && exe.is_file()
@@ -154,9 +273,10 @@ impl Server {
         // disposable HOME makes OAuth succeed but prevents storing the result.
         // Let macOS resolve its login Keychain. Keep CODEX_HOME, the working
         // directory and config/cache paths private on every invocation.
-        #[cfg(target_os = "macos")]
-        cmd.env_remove("HOME")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        #[cfg(all(target_os = "macos", not(test)))]
+        cmd.env_remove("HOME");
+        #[cfg(unix)]
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
         for flag in [
             "apps",
@@ -186,7 +306,12 @@ impl Server {
             cmd.args(["--disable", flag]);
         }
         for config in [
+            #[cfg(not(test))]
             r#"cli_auth_credentials_store="keyring""#,
+            // Tests must not consult the login keychain, even when running
+            // the installed App Server against a private loopback endpoint.
+            #[cfg(test)]
+            r#"cli_auth_credentials_store="file""#,
             r#"approval_policy="never""#,
             r#"sandbox_mode="read-only""#,
             r#"web_search="disabled""#,
@@ -196,16 +321,21 @@ impl Server {
         ] {
             cmd.args(["-c", config]);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(test)))]
         for name in ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"] {
             if let Some(value) = std::env::var_os(name) {
                 cmd.env(name, value);
             }
         }
         #[cfg(test)]
-        if let Some(port) = fixture {
+        if let Some(listener) = fixture {
+            let address = listener.local_addr()?;
+            ensure!(
+                address.ip().is_loopback() && address.port() != 0,
+                "expected a bound loopback fixture"
+            );
             cmd.args(["-c","model_provider=\"kithrail_fixture\"","-c",
-                &format!(r#"model_providers.kithrail_fixture={{name="Local offline fixture",base_url="http://127.0.0.1:{port}/v1",wire_api="responses",request_max_retries=0,stream_max_retries=0,requires_openai_auth=false}}"#)]);
+                &format!(r#"model_providers.kithrail_fixture={{name="Local offline fixture",base_url="http://{address}/v1",wire_api="responses",request_max_retries=0,stream_max_retries=0,requires_openai_auth=false}}"#)]);
         }
         let mut proc = cmd.spawn().context("Codex app server unavailable")?;
         let reader = BufReader::new(proc.stdout.take().unwrap());
@@ -213,6 +343,14 @@ impl Server {
             proc,
             reader,
             _dir: dir,
+            #[cfg(not(test))]
+            expected_provider: "openai",
+            #[cfg(test)]
+            expected_provider: if fixture.is_some() {
+                "kithrail_fixture"
+            } else {
+                "openai"
+            },
             #[cfg(test)]
             interrupt_ack: None,
         };
@@ -252,14 +390,26 @@ impl Server {
         let info = self.call(3, "account/rateLimits/read", Value::Null).await?;
         Ok((account, info))
     }
-    async fn status(&mut self) -> Result<CodexStatus> {
+    async fn status(&mut self, login: Option<&LoginCheck>) -> Result<CodexStatus> {
         let (account, limits) = self.reading().await?;
+        if account["account"]["type"] == "chatgpt"
+            && let Some(check) = login
+        {
+            check(Some(&subscriber(&account, &limits)?))?;
+        }
         Ok(CodexStatus::read(&account, &limits))
     }
 }
 pub async fn codex_status(exe: &Path, home: &Path) -> Result<CodexStatus> {
+    codex_status_checked(exe, home, None).await
+}
+pub async fn codex_status_checked(
+    exe: &Path,
+    home: &Path,
+    login: Option<&LoginCheck>,
+) -> Result<CodexStatus> {
     timeout(Duration::from_secs(30), async {
-        Server::spawn(exe, home).await?.status().await
+        Server::spawn(exe, home).await?.status(login).await
     })
     .await?
 }
@@ -288,9 +438,13 @@ fn advertised(page: &Value) -> Vec<AvailableModel> {
         })
         .collect()
 }
-pub(super) async fn catalog(exe: &Path, home: &Path) -> Result<(Vec<AvailableModel>, CodexStatus)> {
+pub(super) async fn catalog(
+    exe: &Path,
+    home: &Path,
+    login: Option<&LoginCheck>,
+) -> Result<(Vec<AvailableModel>, CodexStatus)> {
     let mut server = Server::spawn(exe, home).await?;
-    let status = server.status().await?;
+    let status = server.status(login).await?;
     let mut models = vec![];
     if status.authenticated {
         let mut cursor = Value::Null;
@@ -435,7 +589,7 @@ pub(super) async fn generate(
     policy: WindowPolicy,
 ) -> Result<Completion> {
     let mut server = Server::spawn(exe, home).await?;
-    let status = server.status().await?;
+    let status = server.status(dispatch.login).await?;
     (dispatch.stream)(Update::Limits {
         status: status.clone(),
     });
@@ -446,11 +600,9 @@ pub(super) async fn generate(
     turn(server, model, p, images, Turn::Assigned(dispatch)).await
 }
 
-// A user can ask for exactly one short introduction during a paused setup.
-// This is independent of a standing grant. The personal plan uses ordinary
-// usage first. Require a fresh positive permission and ample space in every
-// applicable window even for directed requests. Never use a balance as
-// authorization, increase the spending limit or infer a reset.
+// A user can ask for one short introduction during a paused setup.
+// Require ordinary usage with no credit fallback and ample headroom.
+// No balance authorizes spending or establishes a quota reset.
 fn ordinary_profile(account: &Value, info: &Value, at: u64) -> bool {
     let m = &info["rateLimits"];
     let plan = &account["account"]["planType"];
@@ -470,8 +622,7 @@ fn ordinary_profile(account: &Value, info: &Value, at: u64) -> bool {
         && m["limitId"] == "codex"
         && m["rateLimitReachedType"].is_null()
         && m["spendControlReached"] == false
-        && (m["credits"].is_null()
-            || (m["credits"]["unlimited"] == false && m["credits"]["hasCredits"].is_boolean()))
+        && permit_meter(account, m)
         && window(&m["primary"])
         && (m["secondary"].is_null() || window(&m["secondary"]))
         && info["rateLimitsByLimitId"]
@@ -574,6 +725,37 @@ impl Drop for ActiveTurn {
         }
     }
 }
+/// Check the server's effective settings before admitting the task input.
+/// Never open a caller-supplied or server-reported path to compare the cwd.
+fn check_session(session: &Value, model: &str, provider: &str, work: &Path) -> Result<()> {
+    let thread = &session["thread"];
+    let resolved = work.canonicalize()?;
+    let same_path = |v: &Value| {
+        v.as_str()
+            .map(Path::new)
+            .is_some_and(|p| p == work || p == resolved)
+    };
+    ensure!(
+        session["approvalPolicy"] == "never"
+            && session["sandbox"]["type"] == "readOnly"
+            && session["sandbox"]["networkAccess"] == false
+            && session["model"] == model
+            && session["modelProvider"] == provider
+            && session["serviceTier"].is_null()
+            && same_path(&session["cwd"])
+            && thread["modelProvider"] == provider
+            && thread["ephemeral"] == true
+            && thread["path"].is_null()
+            && thread["turns"].as_array().is_some_and(Vec::is_empty)
+            && same_path(&thread["cwd"])
+            && thread["id"]
+                .as_str()
+                .is_some_and(|v| !v.trim().is_empty() && v.len() <= 256),
+        "Codex did not confirm a fresh, read-only private thread with the requested provider"
+    );
+    Ok(())
+}
+
 async fn turn(
     mut server: Server,
     model: &str,
@@ -600,13 +782,12 @@ async fn turn(
         p.system
     ));
     let session = server.call(4, "thread/start", settings).await?;
-    ensure!(
-        session["approvalPolicy"] == "never"
-            && session["sandbox"]["type"] == "readOnly"
-            && session["sandbox"]["networkAccess"] == false
-            && session["model"] == model,
-        "Codex execution restrictions did not take effect"
-    );
+    check_session(
+        &session,
+        model,
+        server.expected_provider,
+        server._dir.path(),
+    )?;
     let thread = session["thread"]["id"]
         .as_str()
         .context("invalid Codex thread")?;
@@ -625,7 +806,6 @@ async fn turn(
                 .await?
         }
         Turn::Introduction(s) => {
-            ensure!(session["serviceTier"].is_null(), "standard speed required");
             let (account, info) = server.reading().await?;
             ensure!(
                 ordinary_profile(&account, &info, now()),
@@ -725,11 +905,49 @@ mod local_test;
 mod tests {
     use super::*;
     #[test]
+    fn only_a_fresh_disposable_thread_can_receive_task_input() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let valid = json!({
+            "thread":{"id":"test","ephemeral":true,"modelProvider":"openai","cwd":dir.path(),"turns":[]},
+            "cwd":dir.path(),"modelProvider":"openai","approvalPolicy":"never",
+            "model":"test","sandbox":{"type":"readOnly","networkAccess":false}
+        });
+        let accepts = |v: &Value| check_session(v, "test", "openai", dir.path()).is_ok();
+        assert!(accepts(&valid));
+        for (field, value) in [
+            ("/thread/ephemeral", json!(false)),
+            ("/thread/id", json!("")),
+            ("/thread/cwd", json!("/wrong")),
+            ("/thread/modelProvider", json!("different")),
+            ("/modelProvider", json!("other")),
+            ("/cwd", json!("/wrong")),
+            ("/thread/turns", json!([{}])),
+            ("/approvalPolicy", json!("on-request")),
+            ("/model", json!("different")),
+            ("/sandbox/networkAccess", json!(true)),
+            ("/sandbox/type", json!("workspaceWrite")),
+        ] {
+            let mut altered = valid.clone();
+            *altered.pointer_mut(field).unwrap() = value;
+            assert!(!accepts(&altered), "{field}");
+            *altered.pointer_mut(field).unwrap() = Value::Null;
+            assert!(!accepts(&altered), "{field} missing");
+        }
+        let mut persisted = valid.clone();
+        persisted["thread"]["path"] = json!("thread.jsonl");
+        assert!(!accepts(&persisted));
+        let mut paid = valid;
+        paid["serviceTier"] = json!("priority");
+        assert!(!accepts(&paid));
+        Ok(())
+    }
+
+    #[test]
     fn introductions_require_current_standard_capacity_in_every_window() {
         let owner = json!({"account":{"type":"chatgpt","planType":"pro"}});
         let window = json!({"usedPercent":2,"resetsAt":1800,"windowDurationMins":300});
         let meter = json!({"planType":"pro","limitId":"codex","rateLimitReachedType":null,
-            "spendControlReached":false,"credits":{"unlimited":false,"hasCredits":true},
+            "spendControlReached":false,"credits":{"unlimited":false,"hasCredits":false},
             "primary":window,"secondary":window});
         let limits = |m: &Value| {
             json!({"rateLimits":m,"rateLimitsByLimitId":{"codex":m},
@@ -737,9 +955,12 @@ mod tests {
         };
         let current = limits(&meter);
         assert!(ordinary_profile(&owner, &current, 100));
-        // A foreground introduction must never turn into a standing permission.
-        let status = CodexStatus::read(&owner, &current);
+        // Neither path may proceed when paid fallback is available.
+        let mut paid = meter.clone();
+        paid["credits"]["hasCredits"] = json!(true);
+        let status = CodexStatus::read(&owner, &limits(&paid));
         assert!(!status.included && status.credit_fallback);
+        assert!(!ordinary_profile(&owner, &limits(&paid), 100));
         assert!(!ordinary_profile(&owner, &current, 1500));
         for account in [
             json!({"account":{"type":"apiKey","planType":"pro"}}),
@@ -778,6 +999,71 @@ mod tests {
         let mut other = current.clone();
         other["rateLimitsByLimitId"]["extra"] = meter;
         assert!(!ordinary_profile(&owner, &other, 100));
+    }
+
+    #[test]
+    fn all_account_windows_and_payment_sources_are_restricted() {
+        let account = json!({"account":{"type":"chatgpt","planType":"pro"}});
+        let base = json!({"limitId":"codex","primary":{"usedPercent":10},"planType":"pro"});
+        let extra = json!({"limitId":"other","primary":{"usedPercent":87,"resetsAt":1200},
+            "secondary":{"usedPercent":17},"credits":{"hasCredits":false,"unlimited":false,"balance":"0.00"}});
+        let status = |meter: &Value| {
+            CodexStatus::read(
+                &account,
+                &json!({
+                    "ordinaryUsageAllowed":true,"rateLimits":base,
+                    "rateLimitsByLimitId":{"codex":base,"other":meter}
+                }),
+            )
+        };
+        let s = status(&extra);
+        let normal = WindowPolicy::default();
+        let urgent = WindowPolicy {
+            urgent: true,
+            ..normal
+        };
+        assert_eq!(s.windows().count(), 3);
+        assert!(s.included && s.allows(urgent, 100) && !s.allows(normal, 100));
+        assert!(!s.allows(urgent, 1200));
+        assert!(!serde_json::to_string(&s).unwrap().contains("other"));
+        for (k, v) in [
+            ("limitId", json!("wrong")),
+            ("planType", json!("plus")),
+            ("primary", json!({"usedPercent":100})),
+            ("secondary", json!({"usedPercent":101})),
+            ("secondary", json!({"usedPercent":3,"resetsAt":"later"})),
+            ("spendControlReached", json!(true)),
+            ("rateLimitReachedType", json!("plan")),
+            ("individualLimit", json!({"limit":"unlimited"})),
+            ("individualLimit", json!({"limit":"0.01"})),
+            (
+                "credits",
+                json!({"unlimited":false,"hasCredits":false,"balance":"2"}),
+            ),
+            ("credits", json!({"unlimited":false,"hasCredits":true})),
+        ] {
+            let mut changed = extra.clone();
+            changed[k] = v;
+            assert!(!status(&changed).included, "{k}");
+        }
+    }
+
+    #[test]
+    fn codex_account_and_workspace_are_scoped_without_display_labels() -> Result<()> {
+        let mut user = json!({"userId":"fixture-A","account":{"email":"test@fixture.invalid"}});
+        let limits = json!({"accountId":"workspace-A"});
+        let id = subscriber(&user, &limits)?;
+        assert_ne!(id, subscriber(&user, &json!({"accountId":"workspace-B"}))?);
+        assert!(!id.contains("fixture") && !id.contains("workspace"));
+        user["account"]["email"] = Value::Null;
+        assert_eq!(id, subscriber(&user, &limits)?);
+        user["userId"] = json!("fixture-a");
+        assert_ne!(id, subscriber(&user, &limits)?);
+        for bad in [json!(""), json!("\n"), json!(12), Value::Null] {
+            user["userId"] = bad;
+            assert!(subscriber(&user, &limits).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -905,19 +1191,19 @@ test "$CODEX_HOME" != "$TMPDIR"
 test "$XDG_CONFIG_HOME" = "$TMPDIR"
 test "$XDG_CACHE_HOME" = "$TMPDIR"
 test . -ef "$TMPDIR"
-if test "$(uname -s)" = Darwin; then
-  test -z "${HOME+x}"
-  test "$GIT_CONFIG_GLOBAL" = /dev/null
-  test "$GIT_CONFIG_NOSYSTEM" = 1
-else
-  test "$HOME" = "$TMPDIR"
-fi
+test "$GIT_CONFIG_GLOBAL" = /dev/null
+test "$GIT_CONFIG_NOSYSTEM" = 1
+test "$HOME" = "$TMPDIR"
+case "$*" in
+  *'cli_auth_credentials_store="file"'*) ;;
+  *) exit 1 ;;
+esac
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$CODEX_HOME/received"
   case "$line" in
     *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;
     *'"method":"initialized"'*) ;;
-    *'"method":"account/read"'*) echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}' ;;
+    *'"method":"account/read"'*) echo '{"id":2,"result":{"account":{"type":"chatgpt","email":"different@fixture.invalid"}}}' ;;
     *'"method":"account/rateLimits/read"'*)
       echo '{"id":3,"result":{"ordinaryUsageAllowed":false,"rateLimitResetCredits":{"credits":[{"id":"unused"}]},"rateLimits":{"primary":{"usedPercent":100,"resetsAt":1},"secondary":{"usedPercent":15}}}}' ;;
     *) exit 1 ;;
@@ -968,6 +1254,26 @@ done
                 "account/rateLimits/read"
             ]
         );
+        let switched: LoginCheck = Arc::new(|label| {
+            assert_eq!(label, Some("different@fixture.invalid"));
+            bail!("different login")
+        });
+        let blocked = generate(
+            &exe,
+            home.path(),
+            "test-model",
+            &prompt,
+            &[],
+            Dispatch::fixture(&discard(), false).verify_login(Some(&switched)),
+            WindowPolicy::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(blocked.to_string(), "different login");
+        let recorded = std::fs::read_to_string(home.path().join("received"))?;
+        assert!(!recorded.contains("private example") && !recorded.contains("thread/start"));
+        let public = codex_status(&exe, home.path()).await?;
+        assert!(!json!(public).to_string().contains("fixture.invalid"));
         Ok(())
     }
     #[tokio::test]
@@ -977,7 +1283,7 @@ done
         let exe = std::env::var("KITHRAIL_CODEX")?;
         let status = codex_status(Path::new(&exe), dir.path()).await?;
         assert!(!status.authenticated && !status.included);
-        let (models, limits) = catalog(Path::new(&exe), dir.path()).await?;
+        let (models, limits) = catalog(Path::new(&exe), dir.path(), None).await?;
         assert!(models.is_empty() && !limits.included);
         std::fs::create_dir_all(dir.path().join("skills/user"))?;
         assert!(Server::spawn(Path::new(&exe), dir.path()).await.is_err());

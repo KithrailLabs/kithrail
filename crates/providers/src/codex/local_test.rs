@@ -4,6 +4,16 @@
 use super::*;
 use tokio::net::TcpListener;
 
+// The installed client chooses its own outbound port. Prefer IPv6 loopback
+// so a busy IPv4 port pool cannot strand an otherwise isolated test.
+async fn fixture_listener() -> std::io::Result<TcpListener> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    match TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await {
+        Ok(listener) => Ok(listener),
+        Err(_) => TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await,
+    }
+}
+
 const ANSWER: &str = r#"{"destination":"downtown"}"#;
 
 async fn respond(listener: TcpListener) -> Result<()> {
@@ -116,9 +126,8 @@ async fn respond(listener: TcpListener) -> Result<()> {
 async fn installed_server_sends_a_structured_turn_to_loopback() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let exe = std::env::var_os("KITHRAIL_CODEX").context("KITHRAIL_CODEX")?;
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let port = listener.local_addr()?.port();
-    let server = Server::start(Path::new(&exe), dir.path(), Some(port)).await?;
+    let listener = fixture_listener().await?;
+    let server = Server::start(Path::new(&exe), dir.path(), Some(&listener)).await?;
     let prompt = Prompt {
         system: "Return the requested structured destination.".into(),
         prompt: "The express delivery is for downtown.".into(),
@@ -159,13 +168,8 @@ async fn installed_server_sends_a_structured_turn_to_loopback() -> Result<()> {
 async fn installed_server_acknowledges_interrupted_work() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let exe = std::env::var_os("KITHRAIL_CODEX").context("KITHRAIL_CODEX")?;
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let mut server = Server::start(
-        Path::new(&exe),
-        dir.path(),
-        Some(listener.local_addr()?.port()),
-    )
-    .await?;
+    let listener = fixture_listener().await?;
+    let mut server = Server::start(Path::new(&exe), dir.path(), Some(&listener)).await?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     server.interrupt_ack = Some(tx);
     let prompt = Prompt {

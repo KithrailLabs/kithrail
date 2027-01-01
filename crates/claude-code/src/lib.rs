@@ -21,12 +21,14 @@ use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 #[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 
+mod limits;
+pub use limits::{LimitScope, LimitState, RateSignal};
 #[cfg(unix)]
 mod personal;
 #[cfg(all(test, unix))]
 mod tests;
 #[cfg(unix)]
-pub use personal::{Personal, Reply};
+pub use personal::{Personal, RateObserver, Reply};
 
 #[cfg(unix)]
 /// Never let a new login inherit a previous subscriber's grant. Run this
@@ -246,6 +248,9 @@ fn decode(data: &[u8], code: Option<i32>, profile: &Path) -> Result<Status> {
 }
 
 #[cfg(unix)]
+pub type LoginCheck<'a> = &'a (dyn Fn(Option<&str>) -> Result<()> + Send + Sync);
+
+#[cfg(unix)]
 struct Session {
     cli: PathBuf,
     profile: PathBuf,
@@ -389,6 +394,10 @@ impl Session {
     }
 
     async fn status(&self) -> Result<Status> {
+        self.status_checked(None).await
+    }
+
+    async fn status_checked(&self, check: Option<LoginCheck<'_>>) -> Result<Status> {
         const MAX: u64 = 32 * 1024;
         let mut proc = self
             .command()
@@ -413,6 +422,20 @@ impl Session {
             && self.profile.join(".credentials.json").try_exists()?
         {
             return Ok(Status::StorageWarning);
+        }
+        if matches!(result, Status::Connected { .. })
+            && let Some(verify) = check
+        {
+            // Borrow an optional public login label only long enough to
+            // compare it on this device. It is never a credential or an ID.
+            #[derive(Deserialize)]
+            struct Label<'a> {
+                #[serde(borrow)]
+                email: Option<std::borrow::Cow<'a, str>>,
+            }
+            let label: Label<'_> = serde_json::from_slice(&data)
+                .map_err(|_| anyhow::anyhow!("Claude Code returned an invalid account label"))?;
+            verify(label.email.as_deref())?;
         }
         Ok(result)
     }

@@ -4,6 +4,8 @@
 set -eu
 [ -f /.test-peer ] && [ -f /.kithrail-guest ] && [ "$(ls -1 /sys/class/net)" = lo ] || exit 1
 [ "$CODEX_HOME" = /tmp/node/codex-login ] || exit 1
+workdir=$(pwd)
+case "$workdir" in *[!a-zA-Z0-9_./-]*) exit 1 ;; esac
 cd "$CODEX_HOME"
 [ ! -f violation ] || exit 1
 fail() { touch violation; exit 1; }
@@ -12,22 +14,26 @@ while IFS= read -r request; do
     case "$request" in
         *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;
         *'"method":"initialized"'*) ;;
-        *'"method":"account/read"'*) echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}' ;;
+        *'"method":"account/read"'*) echo '{"id":2,"result":{"account":{"type":"chatgpt"},"userId":"offline-test-user"}}' ;;
         *'"method":"account/rateLimits/read"'*)
             now=$(date +%s)
+            used=0
             reset=0
+            ordinary_reset=$((now+18000))
             if [ -f reset ]; then read -r reset < reset; fi
             if [ "$now" -lt "$reset" ]; then
                 touch denied
                 allowed=false
-                used=100
+                meter=100
             else
                 allowed=true
-                used=0
+                meter=21
                 if [ -f second ]; then used=27; fi
-                reset=$((now+18000))
+                reset=$((now+3600))
             fi
-            printf '{"id":3,"result":{"ordinaryUsageAllowed":%s,"rateLimitResetCredits":{"credits":[{"id":"unspent"}]},"rateLimits":{"primary":{"usedPercent":%s,"windowDurationMins":300,"resetsAt":%s},"secondary":{"usedPercent":35,"windowDurationMins":10080}}}}\n' "$allowed" "$used" "$reset"
+            # A model-specific window can be exhausted while the summary
+            # still allows ordinary use. No credit redemption is accepted.
+            printf '{"id":3,"result":{"accountId":"offline-test-workspace","ordinaryUsageAllowed":true,"rateLimitResetCredits":{"credits":[{"id":"unspent"}]},"rateLimits":{"primary":{"usedPercent":%s,"windowDurationMins":300,"resetsAt":%s},"secondary":{"usedPercent":35,"windowDurationMins":10080}},"rateLimitsByLimitId":{"test-model":{"limitId":"test-model","primary":{"usedPercent":%s,"windowDurationMins":60,"resetsAt":%s}}}}}\n' "$used" "$ordinary_reset" "$meter" "$reset"
             ;;
         *'"method":"model/list"'*)
             case "$request" in
@@ -44,7 +50,7 @@ while IFS= read -r request; do
                 *'"model":"three"'*) model=three ;;
                 *) fail ;;
             esac
-            printf '{"id":4,"result":{"thread":{"id":"test"},"model":"%s","approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false}}}\n' "$model"
+            printf '{"id":4,"result":{"thread":{"id":"test","ephemeral":true,"turns":[],"modelProvider":"openai","cwd":"%s"},"cwd":"%s","modelProvider":"openai","model":"%s","approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false}}}\n' "$workdir" "$workdir" "$model"
             ;;
         *'"method":"turn/start"'*)
             [ -n "$model" ] && [ ! -f "intro-$model" ] || fail

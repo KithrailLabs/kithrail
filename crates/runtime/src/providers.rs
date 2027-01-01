@@ -6,6 +6,11 @@ use kithrail_providers::{Binding, CLAUDE_PERSONAL, Catalog, Endpoint, Payment};
 use kithrail_store::Allowance;
 
 mod catalog;
+mod cursor_access;
+mod renewal;
+pub use cursor_access::CursorAccess;
+use renewal::Renewal;
+pub(super) mod login;
 pub(crate) mod usage;
 use std::collections::BTreeSet;
 #[cfg(unix)]
@@ -37,6 +42,17 @@ pub struct ProviderSetup {
     pub included_hours: Option<u16>,
     #[serde(default)]
     pub approved_payment: Option<Id>,
+    /// Explicit acknowledgement of the existing assignments that would
+    /// regain account access. Kept separate from selecting a new model.
+    #[serde(default)]
+    pub approved_renewal: Option<Id>,
+    /// The automatic permissions displayed before confirming. An environment
+    /// or trust change must not silently widen a planning-only assignment.
+    #[serde(default)]
+    pub approved_access: Option<BTreeSet<String>>,
+    /// Idle proposals are optional even for a fully authorized subscription.
+    #[serde(default)]
+    pub discover: bool,
     #[serde(default)]
     pub overages_disabled: bool,
     pub approved_spec: Id,
@@ -97,6 +113,40 @@ impl ProviderSetup {
 pub(crate) struct Authorization {
     provider: String,
     pub payment: Payment,
+}
+
+/// One clock sample for both priorities. This is the remaining device budget.
+/// Dispatch still checks provider quotas, pending work and statement limits.
+#[derive(Default)]
+pub(super) struct LocalBudget {
+    pub authorized: bool,
+    pub expires: Option<u64>,
+    pub routine: kithrail_store::Exposure,
+    pub directed: kithrail_store::Exposure,
+}
+
+impl LocalBudget {
+    pub(super) fn read(
+        allowance: &Allowance,
+        account: &str,
+        provider: &str,
+        payment: &Payment,
+        at: u64,
+    ) -> Self {
+        if payment.account() != Some(account) || payment.validate(provider, at).is_err() {
+            return Self::default();
+        }
+        let expires = match payment {
+            Payment::Included { expires, .. } | Payment::HardCap { expires, .. } => *expires,
+            Payment::Free => return Self::default(),
+        };
+        Self {
+            authorized: true,
+            expires: Some(expires),
+            routine: allowance.available(at, false),
+            directed: allowance.available(at, true),
+        }
+    }
 }
 
 /// Inventory and account setup must agree on which installations count.
@@ -164,11 +214,15 @@ impl Source {
         format!("account-authorization/{}", self.account)
     }
 }
-struct LoginGuard<'a>(&'a Mutex<Option<CancellationToken>>);
+pub(super) struct PendingLogin {
+    pub(super) account: Id,
+    token: CancellationToken,
+}
+struct LoginGuard<'a>(&'a Mutex<Option<PendingLogin>>);
 impl Drop for LoginGuard<'_> {
     fn drop(&mut self) {
-        if let Some(token) = self.0.lock().take() {
-            token.cancel();
+        if let Some(pending) = self.0.lock().take() {
+            pending.token.cancel();
         }
     }
 }
@@ -211,7 +265,7 @@ impl Runtime {
         let cancel = self.stop.child_token();
         {
             let mut active = self.sign_in.lock();
-            ensure!(active.is_none(), "a Codex sign-in is already pending");
+            ensure!(active.is_none(), "a provider sign-in is already pending");
             let mut state = self.state.lock();
             ensure!(
                 !state
@@ -230,13 +284,14 @@ impl Runtime {
             );
             state.configuration.cancel();
             state.configuration = CancellationToken::new();
-            *active = Some(cancel.clone());
+            *active = Some(PendingLogin {
+                account: "codex-included".into(),
+                token: cancel.clone(),
+            });
         }
         let _guard = LoginGuard(&self.sign_in);
         // A new login needs its own consent. Settled usage and unresolved holds stay put.
-        self.db
-            .remove_local("account-authorization/codex-included")?;
-        self.db.remove_local("limits/account/codex-included")?;
+        self.withdraw_account("codex-included")?;
         if logout {
             kithrail_providers::codex_logout(&executable, &home).await
         } else {
@@ -245,7 +300,7 @@ impl Runtime {
     }
     pub(crate) fn cancel_login(&self) {
         if let Some(active) = self.sign_in.lock().as_ref() {
-            active.cancel();
+            active.token.cancel();
         }
     }
     fn previous(&self, s: &Source) -> Result<Option<Payment>> {
@@ -280,15 +335,15 @@ impl Runtime {
         unused_only: bool,
     ) -> Result<()> {
         s.check()?;
+        self.check_sign_in(&s)?;
         ensure!(
             payment.account() == Some(&s.account),
             "mismatched provider account"
         );
-        payment.validate(&s.provider, now())?;
+        let at = now();
+        payment.validate(&s.provider, at)?;
         ensure!(
-            allowance.capacity > 0
-                && allowance.start <= now()
-                && allowance.reset.is_none_or(|r| r > now()),
+            allowance.capacity > 0 && allowance.in_window(at),
             "provide an active allowance"
         );
         match payment {
@@ -327,6 +382,9 @@ impl Runtime {
                 "this account already has a history. Use the owner CLI to review the existing allowance"
             );
         }
+        if matches!(payment, Payment::HardCap { .. }) {
+            renewal::check_metered_transition(&config, &s.account)?;
+        }
         for binding in config
             .bindings
             .values_mut()
@@ -345,31 +403,79 @@ impl Runtime {
         self.apply_account(config, Some(&rev), Some((authorization, allowance)))
     }
 
+    async fn checked_catalog(
+        &self,
+        endpoint: &Endpoint,
+        source: &Source,
+        guard: &kithrail_providers::LoginCheck,
+        rev: &CancellationToken,
+    ) -> Result<(Catalog, Vec<kithrail_providers::RateSignal>)> {
+        let signals = Arc::new(Mutex::new(Vec::new()));
+        let capture = signals.clone();
+        let started = now();
+        let result = tokio::select! {
+            _=rev.cancelled()=>bail!("provider settings changed during discovery"),
+            result=endpoint.discover_observed(&source.account,Some(guard),Some(Arc::new(move|event|{
+                if let Update::ClaudeWindow{signal}=event {
+                    capture.lock().push(signal);
+                }
+            })))=>result,
+        };
+        let mut observations = std::mem::take(&mut *signals.lock());
+        if !observations.is_empty() {
+            ensure!(
+                source.account == CLAUDE_PERSONAL
+                    && matches!(endpoint, Endpoint::ClaudeCode { .. }),
+                "invalid catalog response"
+            );
+            let _state = self.state.lock();
+            ensure!(!rev.is_cancelled(), "refresh the provider list");
+            if self
+                .db
+                .local::<Id>(&format!("provider-login/{CLAUDE_PERSONAL}"))?
+                .is_some()
+            {
+                self.observe_claude_catalog(&observations, started, result.is_ok())?;
+                observations.clear();
+            }
+        }
+        Ok((result?, observations))
+    }
+
     pub(crate) async fn provider_models(&self, s: &Source) -> Result<Value> {
         let endpoint = self.endpoint(s).await?;
-        let rev = self.state.lock().configuration.child_token();
-        ensure!(
-            s.provider != "codex" || self.sign_in.lock().is_none(),
-            "finish changing your Codex account first"
-        );
-        let terms = self.previous(s)?;
-        let catalog = tokio::select! {
-            _=rev.cancelled()=>bail!("provider settings changed during discovery"),
-            result=endpoint.discover(&s.account)=>result?,
+        let subscriber = Arc::new(Mutex::new(None));
+        let inspection = if s.provider == "cursor" {
+            login::Use::Setup(subscriber.clone())
+        } else {
+            login::Use::Inspect
         };
+        let guard = login::guard(&self.db, &s.provider, &s.account, inspection);
+        let rev = self.state.lock().configuration.child_token();
+        self.check_sign_in(s)?;
+        let terms = self.previous(s)?;
+        let (mut catalog, _) = self.checked_catalog(&endpoint, s, &guard, &rev).await?;
         // A slow response must not restore a session's private readings after
         // the owner changed logins, updated settings or withdrew the grant.
         let state = self.state.lock();
         ensure!(!rev.is_cancelled(), "refresh the provider list");
         let allowance = self.db.allowance(&s.account)?;
+        if let Some(meta) = &mut catalog.cursor {
+            meta.binding = subscriber.lock().clone();
+        }
         let offer = catalog::Offer::new(&state.settings, s, &catalog, terms.as_ref())?;
+        let renewal = Renewal::preview(&state.settings, &s.account);
         let introductions = offer.introductions(&self.db, s)?;
         if let Some(status) = &catalog.limits {
             self.observe_limits(&s.account, status)?;
         }
+        let budget = terms.as_ref().map_or_else(LocalBudget::default, |payment| {
+            LocalBudget::read(&allowance, &s.account, &s.provider, payment, now())
+        });
         Ok(
-            json!({"catalog":catalog,"offer":offer,"introductions":introductions,"authorized":terms.as_ref().is_some_and(|p|p.validate(&s.provider,now()).is_ok()),
-            "payment":terms,"payment_revision":digest(&terms),"allowance":allowance,"routine_calls":allowance.available(now(),false).units}),
+            json!({"catalog":catalog,"offer":offer,"introductions":introductions.pending,
+            "requires_enrollment":introductions.reenroll,"authorized":budget.authorized,
+            "payment":terms,"payment_revision":digest(&terms),"renewal":renewal,"allowance":allowance,"routine_calls":budget.routine.units}),
         )
     }
     pub(crate) async fn setup_provider(&self, project: &str, opts: ProviderSetup) -> Result<()> {
@@ -393,26 +499,35 @@ impl Runtime {
             let state = self.state.lock();
             (state.settings.clone(), state.configuration.child_token())
         };
-        ensure!(
-            source.provider != "codex" || self.sign_in.lock().is_none(),
-            "finish changing your Codex account first"
+        self.check_sign_in(source)?;
+        let subscriber = Arc::new(Mutex::new(None));
+        let guard = login::guard(
+            &self.db,
+            &source.provider,
+            &source.account,
+            login::Use::Setup(subscriber.clone()),
         );
-        let catalog = tokio::select! {
-            _=rev.cancelled()=>bail!("setup interrupted"),
-            result=endpoint.discover(&source.account)=>result?,
-        };
+        let (mut catalog, observations) = self
+            .checked_catalog(&endpoint, source, &guard, &rev)
+            .await?;
         let known = self.previous(source)?;
         let (payment, renewing) =
             opts.payment(known, &self.db.allowance(&source.account)?, now())?;
+        if let Some(meta) = &mut catalog.cursor {
+            meta.binding = subscriber.lock().clone();
+            cursor_access::allow(meta, &payment)?;
+            ensure!(
+                !matches!(payment, Payment::Included { .. }) || opts.approved_catalog.is_some(),
+                "review the current Cursor owner and catalog before authorizing included calls"
+            );
+        }
         if renewing {
-            // One window covers all models on this account and device.
-            for binding in config
-                .bindings
-                .values_mut()
-                .filter(|b| b.payment.account() == Some(&source.account))
-            {
-                binding.payment = payment.clone();
-            }
+            opts.renew_included(&mut config, &payment)?;
+        } else {
+            ensure!(
+                opts.approved_renewal.is_none(),
+                "review the active allowance again"
+            );
         }
         if let Some(status) = &catalog.limits {
             let _state = self.state.lock();
@@ -466,6 +581,19 @@ impl Runtime {
         } else {
             None
         };
+        if let Some(tag) = subscriber.lock().as_ref() {
+            let _state = self.state.lock();
+            ensure!(!rev.is_cancelled(), "provider changed during setup");
+            self.db.check_subscriber(
+                &source.account,
+                &source.provider,
+                tag,
+                kithrail_store::SubscriberCheck::Enroll,
+            )?;
+            // This first successful setup just bound the login. Prior
+            // previews for an unenrolled account never leave readings.
+            self.observe_claude_catalog(&observations, 0, true)?;
+        }
         self.apply_account(config, Some(&rev), update)
     }
     fn grant_provider(
@@ -525,6 +653,12 @@ impl Runtime {
             ensure!(!opts.screenshots, "choose one authorization format");
             opts.skills.clone()
         };
+        ensure!(
+            opts.approved_access
+                .as_ref()
+                .is_none_or(|seen| { opts.skills.is_empty() && *seen == access }),
+            "guest compatibility or review access changed. Review the model assignment again"
+        );
         if opts.screenshots {
             access.insert("visual".into());
         }
@@ -535,6 +669,20 @@ impl Runtime {
             )),
             "unsupported model permission"
         );
+        if opts.discover {
+            ensure!(
+                opts.skills.is_empty()
+                    && matches!(
+                        payment,
+                        Payment::Included {
+                            overages_disabled: true,
+                            ..
+                        }
+                    ),
+                "idle proposals need a separate included usage grant with automatic matching"
+            );
+            access.insert("discover".into());
+        }
         ensure!(
             !access.contains("review") || trusted,
             "independent review requires a trusted peer"
@@ -557,6 +705,7 @@ impl Runtime {
             .bindings
             .entry(key.clone())
             .or_insert_with(|| Binding {
+                generation: None,
                 id: key.clone(),
                 model: model.id.clone(),
                 family: family(&source.provider, &model.id),
@@ -590,12 +739,14 @@ impl Runtime {
         }
         record.skills.extend(access.iter().cloned());
         record.projects.insert(p.clone());
-        config
-            .projects
-            .get_mut(p)
-            .unwrap()
-            .grants
-            .insert(key, access);
+        let assignment = config.projects.get_mut(p).unwrap();
+        let had_discovery = assignment.discovery_granted();
+        assignment.grants.insert(key, access);
+        if opts.discover {
+            assignment.discover = true;
+        } else if had_discovery && !assignment.discovery_granted() {
+            assignment.discover = false;
+        }
         Ok(())
     }
 }
@@ -613,13 +764,19 @@ impl Runtime {
         let active: Vec<_> = allowance
             .outstanding
             .keys()
-            .filter(|id| state.inflight.contains(*id))
+            .filter(|id| state.inflight.contains_key(*id))
             .collect();
         let models:Vec<_>=state.settings.bindings.values().filter(|b|b.payment.account()==Some(account))
             .map(|b|json!({"id":b.id,"provider":b.endpoint.kind(),"model":b.model,"payment":b.payment})).collect();
+        let budget = authorization
+            .as_ref()
+            .map_or_else(LocalBudget::default, |grant| {
+                LocalBudget::read(&allowance, account, &grant.provider, &grant.payment, now())
+            });
         Ok(
             json!({"account":account,"authorization":authorization,"models":models,
-            "remaining":allowance.available(now(),false),"urgent":allowance.available(now(),true),
+            "renewal":Renewal::preview(&state.settings,account),
+            "remaining":budget.routine,"urgent":budget.directed,
             "allowance":allowance,"in_flight":active,"usage":summary,"model_usage":usage.models}),
         )
     }
@@ -631,7 +788,7 @@ impl Runtime {
     ) -> Result<()> {
         let state = self.state.lock();
         ensure!(
-            !state.inflight.contains(reservation),
+            !state.inflight.contains_key(reservation),
             "cannot settle an active invocation"
         );
         self.db.settle(account, reservation, actual)?;
@@ -657,9 +814,16 @@ impl Runtime {
             false
         });
         for assignment in config.projects.values_mut() {
+            let had_discovery = assignment.discovery_granted();
             assignment.grants.retain(|id, _| !removed.contains(id));
+            if had_discovery && !assignment.discovery_granted() {
+                assignment.discover = false;
+            }
         }
-        self.db.withdraw_account(account, &config)?;
+        let mut registry = incarnation::Registry::load(&self.db)?;
+        registry.revoke_account(self.db.identity(), account);
+        self.db
+            .withdraw_account_and_registry(account, &config, Some(&json!(registry)))?;
         state.configuration.cancel();
         state.configuration = CancellationToken::new();
         for job in state.jobs.values() {
@@ -673,7 +837,11 @@ impl Runtime {
         }
         state.settings = config;
         drop(state);
+        self.publish_retirements(&registry);
         for (project, id) in affected {
+            if registry.retired(&id) {
+                continue;
+            }
             if let Ok(view) = self.db.view(&project)
                 && let Some(mut agent) = view.agents.get(&id).cloned()
             {
@@ -691,9 +859,57 @@ mod tests {
     use super::*;
     use kithrail_identity::Identity;
     use kithrail_providers::{AvailableModel, CodexStatus};
+
+    #[test]
+    fn local_budget_requires_both_a_current_grant_and_a_device_window() {
+        let ledger = Allowance {
+            capacity: 100,
+            start: 100,
+            reset: Some(300),
+            cap_micros: 500,
+            ..Allowance::default()
+        };
+        let grant = Payment::HardCap {
+            account: "hosted".into(),
+            expires: 200,
+            non_reloading: true,
+            ceiling_micros: 500,
+            calls_per_statement: 1,
+        };
+        let current = |at| LocalBudget::read(&ledger, "hosted", "claude", &grant, at);
+        let closed = |budget: LocalBudget| {
+            assert_eq!(budget.routine, kithrail_store::Exposure::default());
+            assert_eq!(budget.directed, kithrail_store::Exposure::default());
+        };
+        closed(current(99));
+        let open = current(100);
+        assert!(open.authorized);
+        assert_eq!(open.expires, Some(200));
+        assert_eq!((open.routine.units, open.directed.units), (80, 95));
+        assert_eq!(current(199).directed.micros, 500);
+        assert!(!current(200).authorized);
+        closed(current(200));
+        closed(LocalBudget::read(&ledger, "other", "claude", &grant, 150));
+        closed(LocalBudget::read(&ledger, "hosted", "codex", &grant, 150));
+        let included = Payment::Included {
+            account: "separate".into(),
+            expires: 400,
+            overages_disabled: true,
+        };
+        let other = Allowance {
+            cap_micros: 0,
+            ..ledger
+        };
+        let read = |at| LocalBudget::read(&other, "separate", "codex", &included, at);
+        assert_eq!(read(200).routine.units, 80);
+        assert!(read(300).authorized);
+        closed(read(300));
+    }
+
     fn capabilities() -> Catalog {
         Catalog {
             provider: "codex".into(),
+            cursor: None,
             models: vec![AvailableModel {
                 id: "model-v1".into(),
                 images: false,
@@ -826,6 +1042,7 @@ mod tests {
         let (payment, fresh) = form.payment(None, &Allowance::default(), now())?;
         assert!(fresh && matches!(payment, Payment::Included { .. }));
         let mut binding = Binding {
+            generation: None,
             id: "worker".into(),
             endpoint,
             payment,
@@ -889,6 +1106,9 @@ mod tests {
                 included_limit: 0,
                 included_hours: None,
                 approved_payment: None,
+                approved_renewal: None,
+                approved_access: None,
+                discover: false,
                 overages_disabled: false,
                 approved_spec: digest(&view.spec),
             };
@@ -942,6 +1162,9 @@ mod tests {
             included_limit: 0,
             included_hours: None,
             approved_payment: None,
+            approved_renewal: None,
+            approved_access: None,
+            discover: false,
             overages_disabled: false,
             approved_spec: digest(&v.spec),
         };
@@ -1012,6 +1235,9 @@ mod tests {
             included_limit: 0,
             included_hours: None,
             approved_payment: None,
+            approved_renewal: None,
+            approved_access: None,
+            discover: false,
             overages_disabled: false,
             approved_spec: digest(&db.view(&project)?.spec),
         };

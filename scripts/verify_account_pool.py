@@ -27,7 +27,8 @@ def reply():
     avatar = dict(version=1, face="angular", eyes="focused", hair="bob", expression="smile",
                   skin="honey", hair_color="teal", eye_color="lime", accent="blue",
                   outfit="jacket", accessory="headset")
-    profile = dict(first_name=word(), last_name=word(), presentation="neutral", avatar=avatar)
+    profile = dict(first_name=word(), last_name=word(), presentation="neutral",
+                   personality="curious", avatar=avatar)
 
     def event(method, **values):
         return dict(method=method, params=dict(threadId="test", turnId="intro", **values))
@@ -107,6 +108,7 @@ def enroll(node, first, cap=2):
 
 def verify_profiles(agents):
     for agent in agents.values():
+        check(agent["profile"]["personality"] == "curious", "Lost the worker's chosen personality")
         parts = agent["profile"]["name"].split(" ")
         check(len(parts) == 2 and all(part.isalpha() and len(part) == 7 for part in parts),
               "The agent did not retain its generated first and last name")
@@ -121,21 +123,30 @@ def wait_for(node, project, count, *, denial=False):
         check(not view["tasks"] and len(view["objectives"]) == int(data["example"])
               and not any(o["planned"] for o in view["objectives"].values()), "Unexpected task")
         check(ACCOUNT not in json.dumps(view), "Account alias in project data")
+        check("offline-test-workspace" not in json.dumps(data) and "offline-test-user" not in json.dumps(data),
+              "Provider account identifiers leaked outside the adapter")
         usage = data["account_usage"][ACCOUNT]
         reading = usage["subscription"]["status"]
         check(reading["secondary"] == 35, "Secondary window missing")
+        check(len(reading["additional"]) == 1 and reading["additional"][0]["minutes"] == 60,
+              "Model-specific allowance missing")
+        meter = reading["additional"][0]
         agents = view["agents"]
         check(len(agents) <= count, "More agents than expected")
         # Calls belong to the account. A new project's signed profiles can
         # still be arriving after all the introductions have settled.
         verify_profiles(agents)
-        progress = (len(agents), reading["primary"], usage["tokens"]["calls"], data["blocked"])
+        progress = (len(agents), reading["primary"], meter["used"], usage["tokens"]["calls"], data["blocked"])
         if progress != previous:
-            print("Agents, primary usage, calls, blocked", progress, flush=True)
+            print("Agents, primary usage, model usage, calls, blocked", progress, flush=True)
             previous = progress
         if len(agents) == count and not data["jobs"] and (not denial or not reading["included"]):
             if denial:
-                check(reading["primary"] == 100 and not usage["directed"], "Denied account still eligible")
+                check(reading["primary"] == 0 and meter["used"] == 100
+                      and meter["resets_at"] < reading["resets_at"] and not usage["directed"],
+                      "A model-specific denial did not stop the account")
+            else:
+                check(meter["used"] == 21 and reading["included"], "Scheduled reset was not rechecked")
             return agents
         time.sleep(.5)
     raise RuntimeError(f"Timed out after {previous}")
@@ -221,7 +232,10 @@ def exercise(node):
     # The fixture permanently refuses every subsequent protocol call after
     # an unknown command (including a reset redemption) or duplicate turn.
     final = node.rpc("provider_models", source=SOURCE)
-    check(not final["authorized"] and not final["introductions"], "Invalid final catalog")
+    check(not final["authorized"] and final["introductions"] == MODELS
+          and final["requires_enrollment"] == MODELS, "Withdrawn identities can be reused")
+    retired = node.rpc("status", project=project)["view"]["retired_agents"]
+    check(set(agents).issubset(retired), "Account withdrawal did not retire the prior workers")
     check(not totals(node, 3)["authorization"], "Read operation restored a grant")
     print(json.dumps(dict(models=3, projects=2, calls=3, tokens=78,
                           automatic_reset_redemptions=0, external_accounts=0, result="passed")))

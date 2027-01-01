@@ -8,6 +8,7 @@ const ACCOUNT: &str = "codex-included";
 fn catalog() -> Catalog {
     Catalog {
         provider: "codex".into(),
+        cursor: None,
         models: (1..=3)
             .map(|i| AvailableModel {
                 id: format!("fixture-v{i}"),
@@ -59,6 +60,9 @@ fn selection(config: &Settings, v: &View, list: &Catalog) -> Result<ProviderSetu
         included_limit: 0,
         included_hours: None,
         approved_payment: None,
+        approved_renewal: None,
+        approved_access: None,
+        discover: false,
         overages_disabled: false,
     })
 }
@@ -75,6 +79,215 @@ fn grant(
         home: "/sample".into(),
     };
     Runtime::grant_selection(config, v, false, endpoint, list, payment.clone(), opts)
+}
+
+#[test]
+fn expired_account_needs_current_consent_for_each_project_before_any_model_can_resume() -> Result<()>
+{
+    let first = view();
+    let mut other = view();
+    other.project = "other".into();
+    other.spec.name = "Second project".into();
+    let list = catalog();
+    let mut config = Settings::default();
+    let payment = terms();
+    let mut request = selection(&config, &first, &list)?;
+    assert!(renewal::Renewal::preview(&config, ACCOUNT).is_none());
+    for v in [&first, &other] {
+        config
+            .projects
+            .insert(v.project.clone(), Assignment::new(v.spec.clone()));
+        request.approved_spec = digest(&v.spec);
+        grant(&mut config, v, &list, &payment, &request)?;
+    }
+    let expired = Payment::Included {
+        account: ACCOUNT.into(),
+        expires: 1,
+        overages_disabled: true,
+    };
+    for b in config.bindings.values_mut() {
+        b.payment = expired.clone();
+    }
+    request.approved_catalog = None;
+    request.approved_spec = digest(&first.spec);
+    request.model = "fixture-v1".into();
+    request.included_limit = 8;
+    request.included_hours = Some(1);
+    request.overages_disabled = true;
+    request.approved_payment = Some(digest(&Some(&expired)));
+    let (next, renew) = request.payment(Some(expired), &Allowance::default(), now())?;
+    assert!(renew);
+    let preview = |settings: &Settings| renewal::Renewal::preview(settings, ACCOUNT).unwrap();
+    let snapshot = preview(&config);
+    let public = serde_json::to_value(&snapshot)?;
+    let assignments = public["assignments"].as_array().unwrap();
+    assert_eq!(assignments.len(), 6);
+    assert_eq!(
+        assignments
+            .iter()
+            .filter(|a| a["project"] == other.project)
+            .count(),
+        3
+    );
+    assert!(
+        assignments
+            .iter()
+            .all(|a| a["permissions"] == json!(["plan"]))
+    );
+    assert!(!public.to_string().contains("/fixture") && !public.to_string().contains("/sample"));
+    let original = digest(&config);
+    // A legacy form can approve the account, project and model but lacks
+    // the separate consent to restart its existing assignments.
+    assert!(request.renew_included(&mut config, &next).is_err());
+    assert_eq!(digest(&config), original);
+    request.approved_renewal = Some(snapshot.revision);
+    let key = config.bindings.keys().next().unwrap().clone();
+    for change in 0..5 {
+        let mut altered = config.clone();
+        let b = altered.bindings.get_mut(&key).unwrap();
+        let a = altered.projects.get_mut(&other.project).unwrap();
+        match change {
+            0 => b.disabled = true,
+            1 => {
+                b.projects.remove(&other.project);
+            }
+            2 => {
+                a.grants.insert(key.clone(), BTreeSet::new());
+            }
+            3 => a.spec.name.push('!'),
+            _ => b.generation = Some("another-generation".into()),
+        }
+        let before = digest(&altered);
+        assert!(request.renew_included(&mut altered, &next).is_err());
+        assert_eq!(digest(&altered), before);
+    }
+    let mut missing = request.clone();
+    missing.approved_payment = None;
+    assert!(missing.renew_included(&mut config, &next).is_err());
+    assert_eq!(digest(&config), original);
+    request.renew_included(&mut config, &next)?;
+    grant(&mut config, &first, &list, &next, &request)?;
+    assert!(config.bindings.values().all(|b| b.payment == next));
+    assert_eq!(
+        serde_json::to_value(preview(&config))?["assignments"],
+        public["assignments"]
+    );
+    assert!(!config.contribution.enabled);
+    assert!(request.renew_included(&mut config, &next).is_err());
+    Ok(())
+}
+
+#[test]
+fn idle_proposals_require_explicit_included_access_per_project_and_model() -> Result<()> {
+    let v = view();
+    let mut other = view();
+    other.project = "second".into();
+    let mut config = Settings::default();
+    let list = catalog();
+    let payment = terms();
+    let mut request = selection(&config, &v, &list)?;
+    request.skills.clear();
+    for p in [&v, &other] {
+        config
+            .projects
+            .insert(p.project.clone(), Assignment::new(p.spec.clone()));
+        grant(&mut config, p, &list, &payment, &request)?;
+        assert!(!config.projects[&p.project].discover);
+    }
+    request.discover = true;
+    grant(&mut config, &v, &list, &payment, &request)?;
+    assert!(config.projects[&v.project].discover);
+    assert!(!config.projects[&other.project].discover);
+    for b in config.bindings.values() {
+        assert!(
+            config.projects[&v.project]
+                .scoped(b)
+                .skills
+                .contains("discover")
+        );
+        assert!(
+            !config.projects[&other.project]
+                .scoped(b)
+                .skills
+                .contains("discover")
+        );
+    }
+    assert!(renewal::check_metered_transition(&config, ACCOUNT).is_err());
+    request.approved_catalog = None;
+    request.model = "fixture-v2".into();
+    request.discover = false;
+    grant(&mut config, &v, &list, &payment, &request)?;
+    let local = &config.projects[&v.project];
+    assert!(local.discover);
+    assert_eq!(
+        config
+            .bindings
+            .values()
+            .filter(|b| local.scoped(b).skills.contains("discover"))
+            .count(),
+        2
+    );
+    let mut all = selection(&config, &v, &list)?;
+    all.skills.clear();
+    grant(&mut config, &v, &list, &payment, &all)?;
+    assert!(!config.projects[&v.project].discover);
+    renewal::check_metered_transition(&config, ACCOUNT)?;
+    let before = digest(&config);
+    all.discover = true;
+    all.skills.insert("plan".into());
+    assert!(grant(&mut config, &v, &list, &payment, &all).is_err());
+    assert_eq!(digest(&config), before);
+    Ok(())
+}
+
+#[test]
+fn withdrawal_clears_persisted_proposal_grants_without_making_a_call() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Store::open(root.path().join("db"), Identity::generate())?;
+    let project = db.create(view().spec)?;
+    let v = db.view(&project)?;
+    let mut config = Settings::default();
+    config
+        .projects
+        .insert(project.clone(), Assignment::new(v.spec.clone()));
+    let list = catalog();
+    let mut request = selection(&config, &v, &list)?;
+    request.discover = true;
+    request.skills.clear();
+    let payment = terms();
+    grant(&mut config, &v, &list, &payment, &request)?;
+    let open = || Runtime::new(db.clone(), root.path().into(), None);
+    let runtime = open()?;
+    runtime.apply_account(
+        config,
+        None,
+        Some((
+            Authorization {
+                provider: "codex".into(),
+                payment,
+            },
+            Allowance {
+                capacity: 4,
+                ..Default::default()
+            },
+        )),
+    )?;
+    let before = runtime.account_status(ACCOUNT)?["renewal"].clone();
+    assert_eq!(before["assignments"].as_array().unwrap().len(), 3);
+    drop(runtime);
+    let runtime = open()?;
+    assert_eq!(runtime.account_status(ACCOUNT)?["renewal"], before);
+    assert!(runtime.settings().projects[&project].discover);
+    runtime.withdraw_account(ACCOUNT)?;
+    drop(runtime);
+    let runtime = open()?;
+    let settings = runtime.settings();
+    assert!(settings.bindings.is_empty());
+    assert!(!settings.projects[&project].discover);
+    assert!(settings.projects[&project].grants.is_empty());
+    assert!(runtime.account_status(ACCOUNT)?["renewal"].is_null());
+    assert_eq!(db.account_usage(ACCOUNT)?.tokens.calls, 0);
+    Ok(())
 }
 
 #[test]
@@ -101,6 +314,13 @@ fn automatic_matching_enrolls_the_whole_catalog_without_screenshot_or_spending_c
         executable: "/fixture".into(),
         home: "/fixture".into(),
     };
+    // A setup screen opened before fixing the guest must never implicitly
+    // authorize editing. A trust promotion likewise needs fresh consent.
+    let untouched = digest(&settings);
+    request.approved_access = Some(settings::text_access(false, false, false));
+    assert!(grant(&mut settings, &v, &list, &terms(), &request).is_err());
+    assert_eq!(digest(&settings), untouched);
+    request.approved_access = Some(settings::text_access(false, true, false));
     grant(&mut settings, &v, &list, &terms(), &request)?;
     assert_eq!(settings.bindings.len(), 3);
     for b in settings.bindings.values() {
@@ -112,6 +332,20 @@ fn automatic_matching_enrolls_the_whole_catalog_without_screenshot_or_spending_c
     assert!(grant(&mut settings, &v, &list, &terms(), &request).is_err());
     assert_eq!(digest(&settings), before);
     let payment = settings.bindings.values().next().unwrap().payment.clone();
+    assert!(
+        Runtime::grant_selection(
+            &mut settings,
+            &v,
+            true,
+            endpoint.clone(),
+            &list,
+            payment.clone(),
+            &request
+        )
+        .is_err()
+    );
+    assert_eq!(digest(&settings), before);
+    request.approved_access = Some(settings::text_access(false, true, true));
     Runtime::grant_selection(
         &mut settings,
         &v,
@@ -294,7 +528,7 @@ impl Provider for Model {
         ensure!(data["model"] == self.binding.model && data["provider"] == "codex");
         ensure!(!p.prompt.contains(ACCOUNT) && !p.prompt.contains(&self.binding.id));
         if matches!(self.outcome, Outcome::Denied) {
-            bail!("no request sent")
+            return crate::tests::unsent_preflight(&self.binding, p, send).await;
         }
         send(Update::Dispatched);
         send(Update::Usage {
@@ -380,7 +614,8 @@ async fn three_models_two_projects_one_allowance_and_no_second_introductions() -
     let bindings = settings.bindings.values().cloned().collect::<Vec<_>>();
     assert_eq!(bindings.len(), 3);
     let offer = Offer::new(&settings, &source, &list, None)?;
-    assert_eq!(offer.introductions(&db, &source)?.len(), 3);
+    assert_eq!(offer.introductions(&db, &source)?.pending.len(), 3);
+    assert!(offer.introductions(&db, &source)?.reenroll.is_empty());
     rt.apply_account(
         settings,
         None,
@@ -407,7 +642,12 @@ async fn three_models_two_projects_one_allowance_and_no_second_introductions() -
         rt.perform(&connection(&db, &first, b, Outcome::Success)?)
             .await?;
     }
-    assert!(offer.introductions(&db, &source)?.is_empty());
+    assert!(offer.introductions(&db, &source)?.pending.is_empty());
+    let mut different = source.clone();
+    different.account = "new-source".into();
+    let preview = offer.introductions(&db, &different)?;
+    assert_eq!(preview.pending, offer.eligible);
+    assert_eq!(preview.reenroll, offer.eligible);
     let first_view = db.view(&first)?;
     assert_eq!(first_view.agents.len(), 3);
     assert!(
@@ -454,6 +694,9 @@ async fn three_models_two_projects_one_allowance_and_no_second_introductions() -
     assert_eq!(db.allowance(ACCOUNT)?.outstanding.len(), 1);
     assert_eq!(db.account_usage(ACCOUNT)?.tokens, usage.tokens);
     assert!(rt.settings().bindings.is_empty());
+    let preview = offer.introductions(&db, &source)?;
+    assert_eq!(preview.pending, offer.eligible);
+    assert_eq!(preview.reenroll, offer.eligible);
     Ok(())
 }
 
@@ -465,6 +708,11 @@ fn subscription_catalog_cannot_include_paid_models_or_routing_aliases() -> Resul
     };
     let list = Catalog {
         provider: source.provider.clone(),
+        cursor: Some(kithrail_providers::CursorAccount {
+            personal: true,
+            expires_at: None,
+            binding: Some(digest(&"fixture")),
+        }),
         limits: None,
         models: [
             "composer-2.5",
@@ -511,6 +759,23 @@ fn subscription_catalog_cannot_include_paid_models_or_routing_aliases() -> Resul
     let separate = Offer::new(&settings, &source, &list, Some(&paid))?;
     assert_ne!(preview.fingerprint, separate.fingerprint);
     assert_eq!(separate.additions, list.models.len());
+    let mut changed = list.clone();
+    changed.cursor.as_mut().unwrap().binding = Some(digest(&"a different owner"));
+    let different = Offer::new(&settings, &source, &changed, None)?;
+    assert_ne!(preview.fingerprint, different.fingerprint);
+    assert!(!serde_json::to_string(&changed)?.contains(&digest(&"a different owner")));
+    changed.cursor.as_mut().unwrap().expires_at = Some(now() + 86_400);
+    assert!(
+        Offer::new(&settings, &source, &changed, Some(&paid))?
+            .eligible
+            .is_empty()
+    );
+    changed.cursor.as_mut().unwrap().personal = false;
+    assert!(
+        Offer::new(&settings, &source, &changed, Some(&plan))?
+            .eligible
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -612,6 +877,48 @@ async fn provider_limits_span_projects_and_live_edits_do_not_interrupt_jobs() ->
     invalid.provider_slots.local = 0;
     assert!(rt.contribution(invalid, None, None).is_err());
     assert_eq!(rt.settings().contribution, rules);
+
+    // Zero also holds introductions on the second project, including
+    // those that could reuse a profile without another provider call.
+    rules.provider_slots.codex = 0;
+    rt.contribution(rules.clone(), None, Some(rt.settings().limits_hash()))?;
+    rt.dispatch()?;
+    assert_eq!(rt.state.lock().jobs.len(), 2);
+    assert!(jobs.values().all(|job| !job.token.is_cancelled()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !rt.state.lock().jobs.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    rt.dispatch()?;
+    rt.dispatch()?;
+    let drained = rt.state.lock().jobs.clone();
+    assert!(drained.is_empty());
+    for binding in settings.bindings.values() {
+        assert_eq!(
+            workflow::binding_hold(&drained, &rules, binding),
+            Some(workflow::PROVIDER_PAUSED)
+        );
+    }
+    assert!(workflow::provider_full(&drained, &rules, "codex"));
+    for provider in ["claude", "cursor", "local"] {
+        assert!(!workflow::provider_full(&drained, &rules, provider));
+    }
+    assert_eq!(db.allowance(ACCOUNT)?.spent, 2);
+    assert_eq!(
+        db.local::<Settings>("settings")?.unwrap().contribution,
+        rules
+    );
+    let paused = rt.dashboard(Some(&projects[0]))?;
+    let reports = paused["projects"].as_array().unwrap();
+    assert_eq!(reports.len(), projects.len());
+    for report in reports {
+        assert_eq!(report["coverage"]["provider_paused"], 3);
+        assert_eq!(report["coverage"]["directed"]["agents"], 0);
+    }
+    rules.provider_slots.codex = 1;
+    rt.contribution(rules.clone(), None, Some(rt.settings().limits_hash()))?;
     for pass in 0..10 {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {

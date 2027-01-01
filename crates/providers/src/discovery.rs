@@ -31,11 +31,45 @@ pub struct Catalog {
     pub provider: String,
     pub models: Vec<AvailableModel>,
     pub limits: Option<CodexStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<CursorAccount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CursorAccount {
+    /// A user key has a stable owner. This does not establish plan coverage.
+    pub personal: bool,
+    /// Only a key created by this node's browser flow has a known expiry.
+    pub expires_at: Option<u64>,
+    /// Local, keyed commitment for the setup preview, never a public ID.
+    #[serde(skip)]
+    pub binding: Option<Id>,
 }
 impl Endpoint {
     pub async fn discover(&self, account: &str) -> Result<Catalog> {
+        self.discover_checked(account, None).await
+    }
+    pub async fn discover_checked(
+        &self,
+        account: &str,
+        login: Option<&LoginCheck>,
+    ) -> Result<Catalog> {
+        self.discover_observed(account, login, None).await
+    }
+    /// Inspect a catalog without sending a prompt. The caller decides which
+    /// owner-local scope may retain incidental CLI quota observations.
+    pub async fn discover_observed(
+        &self,
+        account: &str,
+        login: Option<&LoginCheck>,
+        observer: Option<Stream>,
+    ) -> Result<Catalog> {
+        #[cfg(not(unix))]
+        let _ = observer;
         ensure!(valid_name(account), "invalid account alias");
         let alias = format!("provider/{}/{account}", self.kind());
+        let mut cursor_account = None;
         let (mut models, limits) = timeout(Duration::from_secs(45), async {
             Ok::<_, anyhow::Error>(match self {
                 Endpoint::Local { worker } => {
@@ -51,7 +85,7 @@ impl Endpoint {
                     )
                 }
                 Endpoint::Codex { executable, home } => {
-                    let (models, status) = codex::catalog(executable, home).await?;
+                    let (models, status) = codex::catalog(executable, home, login).await?;
                     (models, Some(status))
                 }
                 Endpoint::Claude => {
@@ -68,7 +102,20 @@ impl Endpoint {
                 #[cfg(unix)]
                 Endpoint::ClaudeCode { home } => {
                     ensure!(account == CLAUDE_PERSONAL, "wrong Claude Code account");
-                    let session = kithrail_claude_code::Personal::open(home, None, 256).await?;
+                    let callback = observer.map(|stream| {
+                        Box::new(move |signal, _| {
+                            stream(Update::ClaudeWindow { signal });
+                            Ok(())
+                        }) as kithrail_claude_code::RateObserver
+                    });
+                    let session = kithrail_claude_code::Personal::open_observed(
+                        home,
+                        None,
+                        256,
+                        login.map(|check| check.as_ref()),
+                        callback,
+                    )
+                    .await?;
                     (
                         session
                             .models()
@@ -78,7 +125,9 @@ impl Endpoint {
                     )
                 }
                 Endpoint::Cursor { node, adapter } => {
-                    (cursor::catalog(node, adapter, &alias).await?, None)
+                    let (models, metadata) = cursor::catalog(node, adapter, &alias, login).await?;
+                    cursor_account = Some(metadata);
+                    (models, None)
                 }
             })
         })
@@ -88,6 +137,7 @@ impl Endpoint {
         models.dedup_by(|a, b| a.id == b.id);
         ensure!(models.len() <= 1024, "provider catalog is too large");
         Ok(Catalog {
+            cursor: cursor_account,
             provider: self.kind().into(),
             models,
             limits,

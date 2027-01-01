@@ -33,12 +33,21 @@ pub const SINGLE_LINE: &str = r"^[^\n\r]+$";
 pub const UNNUMBERED_PROSE: &str = "^[^}0-9][^0-9]*$";
 pub const UNNUMBERED_SENTENCE: &str = "^[^}.0-9][^0-9]*$";
 mod dispatch;
+pub use dispatch::confirmed_unsent;
 use dispatch::{Dispatch, send};
 mod discovery;
-pub use discovery::{AvailableModel, Catalog};
+pub use discovery::{AvailableModel, Catalog, CursorAccount};
+pub use kithrail_claude_code::{LimitScope, LimitState, RateSignal};
 mod codex;
 mod cursor;
-pub use codex::{CodexStatus, codex_introduction, codex_login, codex_logout, codex_status};
+pub use codex::{
+    CodexStatus, CodexWindow, codex_introduction, codex_login, codex_logout, codex_status,
+    codex_status_checked,
+};
+pub use cursor::access::{CursorStatus, cursor_login, cursor_status, forget_cursor_login};
+/// Run an owner-local comparison before starting the turn. Never serialize
+/// the provider's login label into status events or the agent profile.
+pub type LoginCheck = Arc<dyn Fn(Option<&str>) -> Result<()> + Send + Sync>;
 /// This device's personal Claude Code session never reads an API credential.
 pub const CLAUDE_PERSONAL: &str = "claude-included";
 
@@ -176,6 +185,10 @@ impl Endpoint {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
+    /// Set by Core after checking the encrypted device registry. Imported
+    /// configurations cannot select an earlier generation or its history.
+    #[serde(skip)]
+    pub generation: Option<Id>,
     pub id: Id,
     pub endpoint: Endpoint,
     pub payment: Payment,
@@ -275,9 +288,14 @@ pub fn check_images(binding: &Binding, images: &[Screenshot]) -> Result<()> {
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Update {
     Dispatched,
+    LocalLoading {
+        process_id: u32,
+        cpu_threads: Option<u16>,
+    },
     LocalWorker {
         process_id: u32,
         load_ms: u64,
+        cpu_threads: Option<u16>,
     },
     Available {
         available: bool,
@@ -293,6 +311,9 @@ pub enum Update {
     },
     Limits {
         status: CodexStatus,
+    },
+    ClaudeWindow {
+        signal: RateSignal,
     },
     Tool {
         name: String,
@@ -314,6 +335,41 @@ impl Default for WindowPolicy {
             emergency: 5,
             urgent: false,
         }
+    }
+}
+impl WindowPolicy {
+    fn permits(self, used: u64, reset: Option<u64>, minutes: Option<u64>, at: u64) -> bool {
+        if self.reserve > 100 || self.emergency > self.reserve || reset.is_some_and(|end| end <= at)
+        {
+            return false;
+        }
+        let emergency = u64::from(self.emergency);
+        let initial = u64::from(self.reserve);
+        let fraction = if self.urgent {
+            emergency
+        } else if let (Some(end), Some(mins)) = (reset, minutes)
+            && (1..=525600).contains(&mins)
+        {
+            let quarter = mins * 15;
+            emergency + ((initial - emergency) * (end - at).min(quarter)).div_ceil(quarter)
+        } else {
+            initial
+        };
+        used < 100 - fraction
+    }
+
+    /// A CLI event can narrow eligibility only. It establishes no plan,
+    /// billing boundary, new allowance, reset credit or spending authority.
+    pub fn allows_claude(self, signal: RateSignal, at: u64) -> bool {
+        if signal.denied() || (signal.state == LimitState::Warning && signal.used.is_none()) {
+            return false;
+        }
+        self.permits(
+            u64::from(signal.used.unwrap_or_default()),
+            signal.resets_at,
+            signal.scope.minutes(),
+            at,
+        )
     }
 }
 pub fn discard() -> Stream {
@@ -360,15 +416,21 @@ pub trait Provider: Send + Sync {
 
 pub struct Adapter {
     binding: Binding,
-    model: Mutex<Option<Worker>>,
+    login: Option<LoginCheck>,
+    // The process retains its launch-time thread count across warm requests.
+    model: Mutex<Option<(Worker, u16)>>,
     threads: std::sync::Mutex<threads::ThreadBudget>,
     cpu_share: AtomicU16,
 }
 impl Adapter {
     pub fn new(binding: Binding) -> Result<Self> {
+        Self::checked(binding, None)
+    }
+    pub fn checked(binding: Binding, login: Option<LoginCheck>) -> Result<Self> {
         binding.check()?;
         Ok(Self {
             binding,
+            login,
             model: Mutex::new(None),
             threads: Default::default(),
             cpu_share: AtomicU16::new(u16::MAX),
@@ -390,6 +452,7 @@ impl Adapter {
         token: &CancellationToken,
         s: &Stream,
         policy: WindowPolicy,
+        delivery: &dispatch::Delivery,
     ) -> Result<Completion> {
         let b = &self.binding;
         ensure!(!b.disabled, "provider disabled");
@@ -402,22 +465,38 @@ impl Adapter {
                 && serde_json::to_vec(prompt)?.len() <= 1_040_000,
             "invalid generation bounds"
         );
+        let dispatch = Dispatch::new(&b.payment, token, s, delivery);
         match &b.endpoint {
             Endpoint::Local { worker } => {
                 let mut slot = self.model.lock().await;
                 // If the future is cancelled in mid-frame, dropping the owned
                 // worker prevents its reply leaking into a later request.
-                let mut loaded = match slot.take() {
-                    Some(w) => w,
+                let warm = slot.take();
+                let count = warm
+                    .as_ref()
+                    .map_or_else(|| self.launch_threads(worker), |(_, n)| *n);
+                // A warm slot keeps the pool from the original launch. Never
+                // report the next cold retry ceiling as this call's pool.
+                let cpu_threads = (!worker.gpu).then_some(count);
+                let _running = cpu_threads.map(|n| threads::running(&self.threads, n));
+                let mut loaded = match warm {
+                    Some((w, _)) => w,
                     None => {
                         let mut config = worker.clone();
-                        config.threads = self.launch_threads(worker);
-                        Worker::launch(&config, token).await?
+                        config.threads = count;
+                        Worker::launch_observed(&config, token, |process_id| {
+                            s(Update::LocalLoading {
+                                process_id,
+                                cpu_threads,
+                            });
+                        })
+                        .await?
                     }
                 };
                 s(Update::LocalWorker {
                     process_id: loaded.process_id().context("worker exited")?,
                     load_ms: loaded.load_ms,
+                    cpu_threads,
                 });
                 let reply = loaded
                     .generate_stream(prompt, token, |part| {
@@ -426,7 +505,7 @@ impl Adapter {
                         });
                     })
                     .await?;
-                *slot = Some(loaded);
+                *slot = Some((loaded, count));
                 Ok(reply)
             }
             Endpoint::Codex { executable, home } => {
@@ -436,24 +515,37 @@ impl Adapter {
                     &b.model,
                     prompt,
                     images,
-                    Dispatch::new(&b.payment, token, s),
+                    dispatch.verify_login(self.login.as_ref()),
                     policy,
                 )
                 .await
             }
-            Endpoint::Claude => {
-                claude::generate(b, prompt, images, Dispatch::new(&b.payment, token, s)).await
-            }
+            Endpoint::Claude => claude::generate(b, prompt, images, dispatch).await,
             #[cfg(windows)]
             Endpoint::ClaudeCode { .. } => {
                 anyhow::bail!("Connect Claude Code on a macOS or Linux execution peer")
             }
             #[cfg(unix)]
             Endpoint::ClaudeCode { home } => {
-                let session =
-                    kithrail_claude_code::Personal::open(home, Some(&b.model), prompt.max_tokens)
-                        .await?;
-                let dispatch = Dispatch::new(&b.payment, token, s);
+                let stream = Arc::clone(s);
+                let selected = b.model.clone();
+                let session = kithrail_claude_code::Personal::open_observed(
+                    home,
+                    Some(&b.model),
+                    prompt.max_tokens,
+                    self.login.as_deref(),
+                    Some(Box::new(move |signal, before| {
+                        stream(Update::ClaudeWindow { signal });
+                        if before && signal.scope.applies_to(&selected) {
+                            ensure!(
+                                policy.allows_claude(signal, now()),
+                                "Claude Code quota unavailable or reserved"
+                            );
+                        }
+                        Ok(())
+                    })),
+                )
+                .await?;
                 let start = Instant::now();
                 let reply = session
                     .answer(&serde_json::to_value(prompt)?, || {
@@ -477,7 +569,7 @@ impl Adapter {
                     adapter,
                     b,
                     prompt,
-                    Dispatch::new(&b.payment, token, s),
+                    dispatch.verify_login(self.login.as_ref()),
                 )
                 .await
             }
@@ -583,17 +675,23 @@ impl Provider for Adapter {
         s: Stream,
         policy: WindowPolicy,
     ) -> Result<Completion> {
-        complete_request(
+        let delivery = dispatch::Delivery::default();
+        let result = complete_request(
             &self.binding.endpoint,
             prompt,
             token,
             &s,
-            self.request(prompt, images, token, &s, policy),
+            self.request(prompt, images, token, &s, policy, &delivery),
         )
-        .await
+        .await;
+        if self.binding.payment.account().is_some() {
+            result.map_err(|error| delivery.finish(&s, error))
+        } else {
+            result
+        }
     }
     async fn unload(&self) {
-        if let Some(mut m) = self.model.lock().await.take() {
+        if let Some((mut m, _)) = self.model.lock().await.take() {
             m.stop().await
         }
     }
@@ -638,6 +736,7 @@ mod tests {
                 weights: "/weights".into(),
             };
             let adapter = Adapter::new(Binding {
+                generation: None,
                 id: "fixture".into(),
                 endpoint: Endpoint::Local {
                     worker: worker.clone(),

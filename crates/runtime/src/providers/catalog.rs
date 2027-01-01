@@ -11,6 +11,12 @@ pub(super) struct Offer {
     remaining: usize,
 }
 
+#[derive(Default)]
+pub(super) struct Introductions {
+    pub pending: Vec<String>,
+    pub reenroll: Vec<String>,
+}
+
 impl Offer {
     pub(super) fn new(
         settings: &Settings,
@@ -24,6 +30,25 @@ impl Offer {
         let mut blocked = Map::new();
         let mut additions = 0;
         for model in &catalog.models {
+            if let Some(meta) = &catalog.cursor {
+                if matches!(terms, Some(Payment::HardCap { .. })) && meta.expires_at.is_some() {
+                    blocked.insert(
+                        model.id.clone(),
+                        "Browser logins permit included work only".into(),
+                    );
+                    continue;
+                }
+                if !matches!(terms, Some(Payment::HardCap { .. }))
+                    && (!meta.personal || meta.binding.is_none())
+                {
+                    blocked.insert(
+                        model.id.clone(),
+                        "A current adapter and a personal SDK key are required for included use"
+                            .into(),
+                    );
+                    continue;
+                }
+            }
             if source.provider == "cursor"
                 && !matches!(terms, Some(Payment::HardCap { .. }))
                 && !kithrail_providers::cursor_first_party(&model.id)
@@ -65,6 +90,16 @@ impl Offer {
             &eligible,
             &blocked,
         ));
+        let fingerprint = match &catalog.cursor {
+            Some(meta) => digest(&(
+                "cursor-catalog/v1",
+                fingerprint,
+                &meta.binding,
+                meta.expires_at,
+                meta.personal,
+            )),
+            None => fingerprint,
+        };
         Ok(Self {
             fingerprint,
             eligible,
@@ -76,19 +111,30 @@ impl Offer {
 
     /// The dashboard can show which models need an invocation without
     /// exposing a profile from an unrelated project.
-    pub(super) fn introductions(&self, db: &Store, source: &Source) -> Result<Vec<String>> {
-        let node = db.identity().id();
-        let mut pending = vec![];
+    pub(super) fn introductions(&self, db: &Store, source: &Source) -> Result<Introductions> {
+        let mut plan = Introductions::default();
+        let registry = crate::incarnation::Registry::load(db)?;
         for model in &self.eligible {
-            let id = Agent::identity(&node, &source.provider, model);
+            let Some(id) =
+                registry.account_agent(db.identity(), &source.provider, model, &source.account)
+            else {
+                // A signed v1 foreground introduction cannot be replayed as a
+                // fresh identity. Only a new grant can assign a generation.
+                plan.pending.push(model.clone());
+                plan.reenroll.push(model.clone());
+                continue;
+            };
             if !db
                 .local::<Profile>(&workflow::profile_key(&id))?
                 .is_some_and(|p| prompts::full_name(&p.name))
             {
-                pending.push(model.clone());
+                if id != Agent::identity(&db.identity().id(), &source.provider, model) {
+                    plan.reenroll.push(model.clone());
+                }
+                plan.pending.push(model.clone());
             }
         }
-        Ok(pending)
+        Ok(plan)
     }
 }
 
@@ -109,12 +155,20 @@ impl Runtime {
             );
             return Self::grant_provider(settings, view, trusted, endpoint, catalog, payment, opts);
         };
-        ensure!(opts.model.is_empty(), "choose one selection mode");
         let offer = Offer::new(settings, &opts.source, catalog, Some(&payment))?;
         ensure!(
             *approved == offer.fingerprint,
             "model availability changed. Review the refreshed list before connecting"
         );
+        if !opts.model.is_empty() {
+            // The desktop also pins the account and current key lifetime
+            // when selecting just one reviewed Cursor model.
+            ensure!(
+                catalog.cursor.is_some() && offer.eligible.contains(&opts.model),
+                "choose one selection mode"
+            );
+            return Self::grant_provider(settings, view, trusted, endpoint, catalog, payment, opts);
+        }
         ensure!(
             !offer.eligible.is_empty(),
             "no eligible models for this account"

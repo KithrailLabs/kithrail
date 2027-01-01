@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod access;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -153,11 +154,12 @@ fn check_frame(frame: &Value) -> Result<()> {
         26 => "Cursor cannot run the selected model",
         30 => "Cursor attempted a tool or subtask outside the broker",
         31 => "Cursor exposed unexpected tools in a text-only turn",
-        32 => "Cursor returned a different model from the one requested",
+        32 => "Cursor could not confirm the requested fixed model in standard mode",
         33 => "Cursor reply exceeded the size limit",
         34 => "Cursor stopped without completing the turn",
         35 => "Cursor did not return the expected final answer",
         36 => "Cursor did not choose a complete first and last name",
+        37 => "Cursor returned an inconsistent usage receipt",
         _ => "Cursor run failed",
     };
     bail!("{reason}")
@@ -359,36 +361,103 @@ impl Endpoint {
         select(adapter, &candidates).await
     }
 }
-pub(super) async fn catalog(node: &Path, root: &Path, alias: &str) -> Result<Vec<AvailableModel>> {
+fn verify_owner(frame: &Value, check: Option<&LoginCheck>, required: bool) -> Result<bool> {
+    check_frame(frame)?;
+    ensure!(frame["version"] == 1, "unsupported Cursor account response");
+    if frame["owner"].is_null() {
+        ensure!(
+            !required,
+            "a verified personal Cursor SDK login and current adapter are required for included work"
+        );
+        if let Some(check) = check {
+            check(None)?;
+        }
+        return Ok(false);
+    }
+    let owner = frame["owner"]
+        .as_u64()
+        .filter(|id| (1..=9_007_199_254_740_991).contains(id))
+        .context("invalid Cursor account response")?;
+    if let Some(check) = check {
+        check(Some(&owner.to_string()))?;
+    }
+    Ok(true)
+}
+
+// Keep discovery separate from model requests. Use the same borrowed key for
+// the account check and dispatch, including after a keychain rotation.
+async fn read_account(
+    node: &Path,
+    root: &Path,
+    key: &str,
+    operation: &'static str,
+) -> Result<Value> {
     let dir = tempfile::tempdir()?;
     let mut process = start(node, root, dir.path(), false)?.spawn()?;
-    let key = kithrail_identity::vault_get(alias)?;
     send(
         &mut process,
         &CatalogRequest {
             version: 1,
-            operation: "models",
-            key: &key,
+            operation,
+            key,
         },
     )
     .await?;
-    drop(key);
     let mut reader = BufReader::new(process.stdout.take().unwrap());
-    let frame = recv(&mut reader).await?;
-    check_frame(&frame)?;
-    ensure!(frame["version"] == 1, "Cursor model catalog unavailable");
-    Ok(frame["models"]
+    recv(&mut reader).await
+}
+fn fixed_model(id: &str) -> Option<AvailableModel> {
+    if matches!(
+        id.to_ascii_lowercase().as_str(),
+        "auto" | "auto-smart" | "default"
+    ) {
+        return None;
+    }
+    AvailableModel::new(id, false, 16384)
+}
+
+fn verify_selection(frame: &Value, model: &str) -> Result<()> {
+    ensure!(
+        frame["catalog"] == "fixed-v1",
+        "update the Kithrail Cursor adapter to verify standard-mode selections"
+    );
+    let ids = frame["models"]
+        .as_array()
+        .context("missing Cursor model list")?;
+    ensure!(
+        fixed_model(model).is_some()
+            && ids.iter().filter(|id| id.as_str() == Some(model)).count() == 1,
+        "the requested fixed Cursor model is no longer available in standard mode. Refresh the model list"
+    );
+    Ok(())
+}
+
+pub(super) async fn catalog(
+    node: &Path,
+    root: &Path,
+    alias: &str,
+    login: Option<&LoginCheck>,
+) -> Result<(Vec<AvailableModel>, CursorAccount)> {
+    let secret = kithrail_identity::vault_get(alias)?;
+    let credential = access::Credential::parse(&secret)?;
+    let frame = read_account(node, root, credential.usable(now(), None)?, "models").await?;
+    let expires_at = credential.expires_at;
+    drop(secret);
+    let personal = verify_owner(&frame, login, expires_at.is_some())?;
+    let models = frame["models"]
         .as_array()
         .context("missing Cursor model list")?
         .iter()
-        .filter_map(|v| {
-            let id = v.as_str()?;
-            if matches!(id.to_ascii_lowercase().as_str(), "auto" | "default") {
-                return None;
-            }
-            AvailableModel::new(id, false, 16384)
-        })
-        .collect())
+        .filter_map(|v| fixed_model(v.as_str()?))
+        .collect();
+    Ok((
+        models,
+        CursorAccount {
+            personal,
+            expires_at,
+            binding: None,
+        },
+    ))
 }
 // The SDK has an asynchronous cancel API. Signal it via EOF on the
 // dedicated authorization pipe and allow a short grace period for cleanup.
@@ -425,9 +494,31 @@ pub(super) async fn generate(
         .await
         .context("Cursor runtime check timed out")?
         .context("Cursor native module check failed. Reconnect with a standalone Node runtime")?;
+    let secret = kithrail_identity::vault_get(&b.alias())?;
+    let credential = access::Credential::parse(&secret)?;
+    let included = matches!(b.payment, Payment::Included { .. });
+    ensure!(
+        !included || dispatch.login.is_some(),
+        "missing local Cursor account verification"
+    );
+    // Recheck capability and ownership on the dispatch credential before
+    // recording a possible charge or disclosing project data. A saved binding
+    // can outlive the model or a change to the account's available variants.
+    let frame = timeout(
+        Duration::from_secs(30),
+        read_account(
+            node,
+            root,
+            credential.usable(now(), Some(&b.payment))?,
+            "models",
+        ),
+    )
+    .await
+    .context("Cursor account and model check timed out")??;
+    verify_owner(&frame, dispatch.login, included)?;
+    verify_selection(&frame, &b.model)?;
     let dir = tempfile::tempdir()?;
     let mut process = start(node, root, dir.path(), false)?.spawn()?;
-    let key = kithrail_identity::vault_get(&b.alias())?;
     let s = dispatch
         .send(
             process.stdin.as_mut().context("provider closed")?,
@@ -436,11 +527,11 @@ pub(super) async fn generate(
                 version: 1,
                 model: &b.model,
                 prompt: p,
-                key: &key,
+                key: credential.usable(now(), Some(&b.payment))?,
             },
         )
         .await?;
-    drop(key);
+    drop(secret);
     let mut reader = BufReader::new(process.stdout.take().unwrap());
     let _run = ActiveRun(Some((process, dir)));
     let mut total = 0;
@@ -461,6 +552,57 @@ pub(super) async fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dispatch_requires_a_unique_fixed_standard_model_on_the_current_account() -> Result<()> {
+        let mut frame = json!({"version":1,"owner":41,"models":["city"]});
+        assert!(verify_selection(&frame, "city").is_err());
+        frame["catalog"] = json!("fixed-v1");
+        verify_selection(&frame, "city")?;
+        assert!(verify_selection(&frame, "City").is_err());
+        for id in ["auto", "AuTo-SMaRT", "default", "", "bad model"] {
+            frame["models"] = json!([id]);
+            assert!(verify_selection(&frame, id).is_err());
+        }
+        for ids in [json!(null), json!(["city", "city"]), json!(["different"])] {
+            frame["models"] = ids;
+            assert!(verify_selection(&frame, "city").is_err());
+        }
+        assert!(
+            check_frame(&json!({"error":37,"detail":"private"}))
+                .unwrap_err()
+                .to_string()
+                .ends_with("inconsistent usage receipt")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn identity_check_binds_only_the_provider_user_and_never_a_service_key() -> Result<()> {
+        let check: LoginCheck = Arc::new(|id| {
+            ensure!(id == Some("125"), "wrong account");
+            Ok(())
+        });
+        for owner in [
+            json!(true),
+            json!(-1),
+            json!(0),
+            json!(1.5),
+            json!(9_007_199_254_740_992u64),
+            json!("125"),
+            Value::Null,
+            json!(26),
+        ] {
+            assert!(verify_owner(&json!({"version":1,"owner":owner}), Some(&check), true).is_err());
+        }
+        assert!(verify_owner(
+            &json!({"version":1,"owner":125}),
+            Some(&check),
+            true
+        )?);
+        assert!(!verify_owner(&json!({"version":1}), None, false)?);
+        assert!(verify_owner(&json!({"version":1}), Some(&check), false).is_err());
+        Ok(())
+    }
     #[test]
     fn diagnostics_use_fixed_categories_and_never_echo_provider_data() {
         for code in [
@@ -610,6 +752,8 @@ mod tests {
         let empty = Path::new("/usr/bin/true");
         assert!(select(&root, &[empty]).await.is_err());
         let selected = select(&root, &[empty, &node]).await?;
+        let temp = tempfile::tempdir()?;
+        access::probe_login(&node, &root, temp.path()).await?;
         assert!(
             matches!(selected,Endpoint::Cursor{node: chosen,adapter} if chosen==node && adapter==root)
         );

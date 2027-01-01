@@ -218,6 +218,7 @@ fn ready_work_precedes_more_calls_for_duplicate_roles_on_one_account() -> Result
     let all = remote_model(&project, "desk", &["plan", "review"]);
     let other = remote_model(&project, "second", &["plan"]);
     let profile = Profile {
+        personality: None,
         name: "Fixture Worker".into(),
         presentation: "neutral".into(),
         avatar: Avatar::default(),
@@ -295,6 +296,7 @@ fn an_unfilled_review_only_promotes_an_independent_new_model() -> Result<()> {
         &b,
         &node,
         Profile {
+            personality: None,
             name: "Fixture Worker".into(),
             presentation: "neutral".into(),
             avatar: Avatar::default(),

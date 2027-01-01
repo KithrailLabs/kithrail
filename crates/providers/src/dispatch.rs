@@ -2,26 +2,102 @@
 //! a thread startup. Recheck access at the last local step before sending a
 //! billable request. Once writing starts, a lost reply must keep the hold.
 use super::*;
+use std::sync::{Weak, atomic::AtomicBool};
 use zeroize::Zeroizing;
+
+// Private construction and a weak reference to this exact invocation stop
+// an error from a different call from releasing a reservation. Never
+// persist a receipt or keep an adapter's callback alive.
+#[derive(Debug)]
+struct BeforeDispatch {
+    stream: Option<Weak<dyn Fn(Update) + Send + Sync>>,
+    cause: anyhow::Error,
+}
+
+impl std::fmt::Display for BeforeDispatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.cause, f)
+    }
+}
+impl std::error::Error for BeforeDispatch {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
+/// A built-in adapter exited before the first possible billable write.
+/// Callers must also rule out observed delivery or output and use a fresh
+/// stream for every invocation. A missing event is never a receipt.
+pub fn confirmed_unsent(error: &mut anyhow::Error, stream: &mut Stream) -> bool {
+    let Some(receipt) = error
+        .downcast_mut::<BeforeDispatch>()
+        .and_then(|proof| proof.stream.take())
+    else {
+        return false;
+    };
+    let matches = receipt.ptr_eq(&Arc::downgrade(stream));
+    drop(receipt);
+    // Acquire exclusive access before reading the observed delivery flags.
+    // Even a retained weak reference could permit a late callback.
+    matches && Arc::get_mut(stream).is_some()
+}
+
+#[derive(Default)]
+pub(super) struct Delivery(AtomicBool);
+impl Delivery {
+    pub(super) fn finish(&self, stream: &Stream, error: anyhow::Error) -> anyhow::Error {
+        if self.0.load(Ordering::Acquire)
+            || error.is::<tokio::time::error::Elapsed>()
+            || error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+            || error.is::<InvalidOutput>()
+        {
+            return error;
+        }
+        BeforeDispatch {
+            stream: Some(Arc::downgrade(stream)),
+            cause: error,
+        }
+        .into()
+    }
+}
 
 pub(super) struct Dispatch<'a> {
     payment: Payment,
     cancel: CancellationToken,
     pub(super) stream: &'a Stream,
+    pub(super) login: Option<&'a LoginCheck>,
+    delivery: Option<&'a Delivery>,
 }
 
 impl<'a> Dispatch<'a> {
-    pub(super) fn new(payment: &Payment, cancel: &CancellationToken, stream: &'a Stream) -> Self {
+    pub(super) fn new(
+        payment: &Payment,
+        cancel: &CancellationToken,
+        stream: &'a Stream,
+        delivery: &'a Delivery,
+    ) -> Self {
         Self {
             payment: payment.clone(),
             cancel: cancel.clone(),
             stream,
+            login: None,
+            delivery: Some(delivery),
         }
+    }
+
+    pub(super) fn verify_login(mut self, check: Option<&'a LoginCheck>) -> Self {
+        self.login = check;
+        self
     }
 
     pub(super) fn start(self, provider: &str) -> Result<&'a Stream> {
         ensure!(!self.cancel.is_cancelled(), "provider request interrupted");
         self.payment.validate(provider, now())?;
+        if let Some(delivery) = self.delivery {
+            delivery.0.store(true, Ordering::Release);
+        }
         (self.stream)(Update::Dispatched);
         Ok(self.stream)
     }
@@ -57,7 +133,13 @@ impl<'a> Dispatch<'a> {
                 overages_disabled: true,
             }
         };
-        Self::new(&payment, &CancellationToken::new(), stream)
+        Self {
+            payment,
+            cancel: CancellationToken::new(),
+            stream,
+            login: None,
+            delivery: None,
+        }
     }
 }
 
@@ -87,6 +169,98 @@ pub(super) async fn send(child: &mut Child, data: &impl Serialize) -> Result<()>
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn cancellation_before_preflight_is_confirmed_for_each_hosted_route() -> Result<()> {
+        let path = std::env::temp_dir().join("unused-adapter");
+        let prompt = Prompt {
+            system: "Fixture".into(),
+            prompt: "Fixture".into(),
+            schema: Some(serde_json::json!({"type":"object"})),
+            max_tokens: 12,
+        };
+        for endpoint in [
+            Endpoint::Codex {
+                executable: path.clone(),
+                home: path.clone(),
+            },
+            Endpoint::Claude,
+            Endpoint::ClaudeCode { home: path.clone() },
+            Endpoint::Cursor {
+                node: path.clone(),
+                adapter: path.clone(),
+            },
+        ] {
+            let mut stream: Stream = Arc::new(|_| panic!("cancelled request reached a transport"));
+            let payment = match &endpoint {
+                Endpoint::ClaudeCode { .. } => Payment::Included {
+                    account: CLAUDE_PERSONAL.into(),
+                    overages_disabled: true,
+                    expires: now() + 300,
+                },
+                _ => Dispatch::fixture(&stream, matches!(&endpoint, Endpoint::Claude)).payment,
+            };
+            let adapter = Adapter::new(Binding {
+                generation: None,
+                id: "fixture".into(),
+                endpoint,
+                payment,
+                model: "fixture".into(),
+                family: "test".into(),
+                context: 8192,
+                skills: BTreeSet::new(),
+                projects: BTreeSet::new(),
+                disabled: true,
+            })?;
+            let stop = CancellationToken::new();
+            stop.cancel();
+            let mut error = adapter
+                .generate(&prompt, &stop, stream.clone())
+                .await
+                .unwrap_err();
+            assert!(confirmed_unsent(&mut error, &mut stream));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsent_receipts_are_bound_to_one_call_and_end_at_first_write() -> Result<()> {
+        for provider in ["claude", "codex", "cursor"] {
+            let mut stream = discard();
+            let payment = Dispatch::fixture(&stream, provider != "codex").payment;
+            let delivery = Delivery::default();
+            let stop = CancellationToken::new();
+            stop.cancel();
+            let interrupted = |stream: &Stream| {
+                let error = Dispatch::new(&payment, &stop, stream, &delivery)
+                    .start(provider)
+                    .err()
+                    .expect("cancelled before sending");
+                delivery.finish(stream, error)
+            };
+            let mut proof = interrupted(&stream);
+            assert!(confirmed_unsent(&mut proof, &mut stream));
+            assert!(!confirmed_unsent(&mut proof, &mut stream));
+            assert!(!confirmed_unsent(&mut interrupted(&stream), &mut discard()));
+            let retained = stream.clone();
+            assert!(!confirmed_unsent(&mut interrupted(&stream), &mut stream));
+            drop(retained);
+            let weak = Arc::downgrade(&stream);
+            assert!(!confirmed_unsent(&mut interrupted(&stream), &mut stream));
+            drop(weak);
+            let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+            assert!(!confirmed_unsent(
+                &mut delivery.finish(&stream, timeout.into()),
+                &mut stream
+            ));
+            let _ = Dispatch::new(&payment, &CancellationToken::new(), &stream, &delivery)
+                .start(provider)?;
+            // The first write may be live even when the next request is
+            // cancelled before dispatch and no completion is returned.
+            assert!(!confirmed_unsent(&mut interrupted(&stream), &mut stream));
+        }
+        Ok(())
+    }
 
     #[test]
     fn interrupted_and_expired_routes_never_mark_a_billable_request() -> Result<()> {

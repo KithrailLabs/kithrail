@@ -2,6 +2,14 @@
 
 Start with [the product goals](product-promises.md) and [project controls](project-controls.md). Each row describes a failure someone can introduce and a result they can inspect. The fixtures use disposable projects. A scripted provider exercises orchestration. Only the separate model rehearsals measure actual generation. [Release gates](verification.md#stable-release-gates) cover the remaining live services and hardware.
 
+## What the private trials established
+
+Four local models worked on a disposable issue against Kithrail's own code while every validator was stopped. Three isolated checks and two independent approvals produced one local integration even after the first merge reply was lost. An optional, separately verified private claim followed later. In a separate test, all four models approved an unsafe example. Automatic recommendations were withheld. Passing one project trial cannot qualify a reviewer for arbitrary work.
+
+Read the [Core results and remaining gates](kithrail/CORE.md#evidence-and-remaining-gates) before enrolling a project. In the separate KithrailNetwork checkout, `docs/kithrail/RELEASE_REPORT.md` records the complete private exercise, known limitations and reproducible commands. No external account or real funds are required for these checks.
+
+## Try each promise
+
 | Promise | Exercise | Evidence to check |
 | --- | --- | --- |
 | 1. Give it an objective and walk away | [Interrupt a shared allowance](../crates/runtime/src/tests/mixed.rs) and [lose the publisher's reply](../crates/runtime/src/tests/publication.rs). | A hold remains for an uncertain charge. Another authorized worker continues. Three peers recover the same revision and a single merge. |

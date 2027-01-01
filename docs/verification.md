@@ -315,6 +315,62 @@ In 0.1.6, separate runs passed 17 opt-in runtime tests, 11 guest tests and two C
 | Portable Studio registry in 0.1.6 | The ARM guest resolved the pinned Studio server, selected the test fixture and returned a 1,958-byte viewport capture. The station exercise exported a 105,088-byte GLB and reproduced 11 outputs in a fresh VM. A tampered copy failed validation. | The portable exercise uses the actual pinned export code. The MCP test uses an isolated sample viewer. The native game and full viewer still need the x86-64 environment. |
 | Station example | Studio exported the source asset and Rust sample to a temporary receiver. A new guest used the pinned game’s own export verifier on nine manifest entries, reproduced generated output, ran two boarding tests, rendered the shelter in Godot and rejected a tampered asset. | [Standalone fixture](../examples/station/README.md). The game received no gameplay or artwork changes. |
 
+## Record an independent Core reliability check
+
+Use the [clock and recovery guide](kithrail/CORE_SOAK.md) to distinguish a continuous run from recovery after host suspension. Only a full-duration report with `release_eligible` set to `true` satisfies this Core gate.
+
+Use Python 3.11 or newer on Linux or macOS. The isolated Python command loads trusted helper modules beside the selected script. Core starts the test daemons with a private, owner-only home and a minimal environment. Provider, account, wallet, proxy and global Git settings from your normal shell stay outside those processes.
+
+Use an isolated system-drive temporary directory, a fresh report path and the exact trusted daemon executable. The default test runs for seven days with three local processes. It needs no network account, reward enrollment, model, blockchain or checkout. All three peers bind to loopback and use ephemeral test keys. A separate multi-computer exercise remains necessary for hardware and link diversity.
+
+```sh
+python3 -IB scripts/verify_core_soak.py run --binary "$BIN/kithraild" \
+  --report "$PRIVATE/core.jsonl" --stop-file "$PRIVATE/stop"
+```
+
+Retain the printed `trace_sha256` separately, with the exact executable or its trusted build provenance. On another host you can check the file and executable without starting a daemon.
+
+```sh
+python3 -IB scripts/verify_core_soak.py check --binary "$BIN/kithraild" \
+  --report "$PRIVATE/core.jsonl" --sha256 "$TRACE_SHA256"
+```
+
+For a short rehearsal, give `run` a different report file and add `--seconds 90 --interval 1 --disrupt-every 3`. Only `check --allow-short` accepts its evidence. A stop file asks the runner to finish the current round, recover the encrypted backup, tear down the peers and mark the report incomplete. An interrupted trace cannot pass.
+
+The test rotates missing peers, alternates graceful stops and forced crashes, and restarts all processes at every third interruption. Each round checks identical authorized projections, disabled contributions and no connected provider or job. The verifier checks elapsed monotonic time and the host clock, gaps between observations, outage order, repeated or omitted decisions, peer agreement, size limits and full paged history on each peer plus a new offline installation. A different test device must fail to open the backup. Disrupted-round timing includes stop, an offline write, restart and convergence. The separate convergence timing starts after restart.
+
+The default ceiling is 256 MiB of logical file sizes for the three profiles and recovery copy. The sealed executable and evidence log have separate accounting. The report is limited to 16 MiB. At least 80% of the nominal weekly decision count must complete, with one interruption every 15 rounds or more often. Reports contain digests and local timing measurements. Preserve the receipt separately to detect subsequent edits. Measurements require a trusted test host. The verifier cannot authenticate an invented report from an untrusted operator.
+
+## Check retained decision volume
+
+For a separate measurement of database growth, replay a week’s **record count** in one private run. Use a system-drive temporary directory for the Cargo target and test profiles.
+
+```sh
+cargo test --locked -p kithrail-sync --test history -- \
+  --ignored --exact weekly_history_volume --nocapture
+```
+
+This rehearsal generates 10,080 signed decisions. Each block of 1,440 starts with a normal local write and continues with verified ingestion of signed batches. A second encrypted store catches up after each block over loopback. The original endpoint then disappears. A third member that stayed offline starts with its original membership, connects to the second member at its new loopback address and retrieves the entire history. The test delivers a sample of records again in reverse order, compares all signed identifiers and projected data, and checks searches at the beginning, middle and end. It rejects a different device’s key before restoring a private backup on the authorized device.
+
+The JSON summary records the observed logical sizes of the profiles and backup copies, synchronization and recovery times, and connection retries. The signed event sizes count JSON bytes before transport framing. This method does not measure network bandwidth or a week of elapsed work. Use the separate three-process reliability trial above for duration. The ordinary test suite runs a smaller 36-decision case.
+
+On 24 December 2026 an unoptimized Apple Silicon test used three encrypted stores, two runtime threads, local QUIC links and no provider, model or blockchain. The private `history` test binary had SHA-256 `e5e63a6930d42bf459a59b5a8c27e0c531e0b15ce12a858b83d552ff80f30aaa`. File sizes below are observed logical totals across the test directory at each checkpoint. They include SQLite journals when present. They are not counts of physical blocks.
+
+| Stage | Seconds since start | Logical bytes |
+|---|---:|---:|
+| Enrolled before writes | — | 682,904 |
+| 1,440 decisions copied to the second peer | 2.824 | 19,193,880 |
+| 2,880 | 5.894 | 31,348,848 |
+| 4,320 | 9.511 | 39,286,896 |
+| 5,760 | 13.543 | 49,896,720 |
+| 7,200 | 18.172 | 60,241,232 |
+| 8,640 | 23.430 | 67,765,584 |
+| 10,080 | 29.080 | 76,100,640 |
+| Third peer caught up and verified | — | 91,607,408 |
+| Peak observed including backup and restored profile | 49.725 | 153,197,808 |
+
+The synthetic decisions totaled 6,880,470 bytes as signed JSON. The member that had remained disconnected since enrollment took 13.250 seconds to reopen its store and retrieve the full remote history. It connected to a restarted mirror after the owner exited. No session expired or needed another connection. All 10,081 event identifiers, including the initial project event, matched. A reversed duplicate batch of 75 records inserted nothing. The 27,013,120-byte encrypted backup took 0.467 seconds. Opening a recovery copy with a different member's key failed. Reopening with the original key, rebuilding and checking the projection, record identifiers and search results took 6.228 seconds. The largest observed footprint stayed under 256 MiB. Short synthetic notes, batched writes and loopback networking limit how far these figures generalize.
+
 ## Repeat the tests
 
 Use a private system-drive temporary directory, available free disk and the latest source. The toolchain and package prerequisites are in the [operations guide](operations.md). Set `CARGO_TARGET_DIR` outside the checkout. Run the core suite with local socket permissions.
@@ -334,6 +390,8 @@ VM diagnostics, GUI launches, builds and emulators can use significant memory, C
 In the current source, the Python installation, local team, parallel, distributed and cross-platform verification scripts use the temporary node’s normal power and load thresholds. Local model generation waits for ten idle minutes by default. Add `--while-active` only when intentionally testing during computer use or on a dedicated computer with no idle reading. This permission covers the disposable test profile. `--headless` skips the dashboard. It grants no permission to generate during use. A custom timeout includes time spent waiting for inactivity. The browser’s live local team rehearsal leaves foreground generation unchecked unless explicitly started with `KITHRAIL_TEST_WHILE_ACTIVE=1`. Rust integration tests, emulator commands and explicit VM diagnostics have their own behavior and can start immediately.
 
 Exercise a packaged installation first with `scripts/verify_install.py PACKAGE --guest --baseline --draft`. Add `--headless` to skip the dashboard. Mac verification in 0.1.2 starts the test webview with the application activation policy set to prohibited, disables focus and omits the tray icon. Verification fails if the window gains focus or becomes visible at the final check. The regular app still opens a normal interactive window. The script tests the daemon's private control socket, dashboard lifetime where available, two private VMs before enrollment, encrypted backup and recovery, a disposable Git baseline and the bundled worker. The baseline commits a synthetic file outside the selected inputs and checks that the private guest cannot see it, the synthetic host marker or the local profile variables. It never starts an ordinary user workflow.
+
+On Linux, read the [session requirements](operations.md#linux-host-setup) before running `--draft` or `--crash-worker`. For a guest and recovery check without weights or a login session, run `scripts/verify_install.py PACKAGE --headless --guest --baseline`. The draft and model interruption tests remain separate.
 
 With the source build, exercise crash recovery on a temporary owner profile. These switches require a local `pgrep` and kill only the command's own test daemon. `--crash-guest` includes a baseline and `--crash-worker` includes a local draft. To check a proposed upgrade, supply two trusted packages. The second build reopens the first build's temporary profile and restores a separate encrypted backup. A restored profile must have execution disabled.
 
@@ -356,13 +414,16 @@ The CPU lookup has a separate equivalence test. Set `KITHRAIL_WORKER` to the pac
 
 The team exercises use a private directory `WEIGHTS` containing the approved GGUF files with their original catalog filenames. They do not provision models. The four-model test needs considerably more memory than the bundled model alone.
 
+For a [verified installation](kithrail/CORE.md#verify-a-private-installation) with all four CPU models, run `python3 -IB scripts/verify_distributed_team.py --binary "$BIN/kithraild" --separate-operators`. It uses four loopback daemons, with a dedicated validator. Each daemon verifies the original proposal and the local adoption. They all opt out of rewards. The owner is offline while the reviewers vote. The test simulates operator separation on one machine and never publishes to a remote. The source-level three-daemon command below can also use `--separate-operators` to add the fourth node.
+
 ```sh
-python3 -B scripts/verify_local_team.py --daemon "$BIN/kithraild" --vm "$KITHRAIL_VM" --worker "$KITHRAIL_WORKER" --image "$KITHRAIL_IMAGE" --weights "$WEIGHTS" --boarding --timeout 1500
-python3 -B scripts/verify_local_team.py --daemon "$BIN/kithraild" --vm "$KITHRAIL_VM" --worker "$KITHRAIL_WORKER" --image "$KITHRAIL_IMAGE" --weights "$WEIGHTS" --measured --timeout 1500
-python3 -B scripts/verify_local_team.py --daemon "$BIN/kithraild" --vm "$KITHRAIL_VM" --worker "$KITHRAIL_WORKER" --image "$KITHRAIL_IMAGE" --weights "$WEIGHTS" --multi --timeout 1500
-python3 -B scripts/verify_distributed_team.py --daemon "$BIN/kithraild" --vm "$KITHRAIL_VM" --worker "$KITHRAIL_WORKER" --image "$KITHRAIL_IMAGE" --weights "$WEIGHTS"
-python3 -B scripts/verify_parallel.py --daemon "$BIN/kithraild" --vm "$KITHRAIL_VM" --worker "$KITHRAIL_WORKER" --image "$KITHRAIL_IMAGE" --weights "$WEIGHTS" --broad
-python3 -B scripts/verify_parallel.py --daemon "$BIN/kithraild" --vm "$KITHRAIL_VM" --worker "$KITHRAIL_WORKER" --image "$KITHRAIL_IMAGE" --weights "$WEIGHTS" --interrupt
+python3 -IB scripts/verify_local_team.py --daemon "$BIN/kithraild" --vm "$KITHRAIL_VM" --worker "$KITHRAIL_WORKER" --image "$KITHRAIL_IMAGE" --weights "$WEIGHTS" --boarding --timeout 1500
+python3 -IB scripts/verify_local_team.py --daemon "$BIN/kithraild" --vm "$KITHRAIL_VM" --worker "$KITHRAIL_WORKER" --image "$KITHRAIL_IMAGE" --weights "$WEIGHTS" --measured --timeout 1500
+python3 -IB scripts/verify_local_team.py --daemon "$BIN/kithraild" --vm "$KITHRAIL_VM" --worker "$KITHRAIL_WORKER" --image "$KITHRAIL_IMAGE" --weights "$WEIGHTS" --multi --timeout 1500
+python3 -IB scripts/verify_distributed_team.py --daemon "$BIN/kithraild" --vm "$KITHRAIL_VM" --worker "$KITHRAIL_WORKER" --image "$KITHRAIL_IMAGE" --weights "$WEIGHTS"
+python3 -IB scripts/verify_parallel.py --daemon "$BIN/kithraild" --vm "$KITHRAIL_VM" --worker "$KITHRAIL_WORKER" --image "$KITHRAIL_IMAGE" --weights "$WEIGHTS" --broad
+python3 -IB scripts/verify_parallel.py --daemon "$BIN/kithraild" --vm "$KITHRAIL_VM" --worker "$KITHRAIL_WORKER" --image "$KITHRAIL_IMAGE" --weights "$WEIGHTS" --interrupt
+python3 -IB scripts/verify_parallel.py --daemon "$BIN/kithraild" --vm "$KITHRAIL_VM" --worker "$KITHRAIL_WORKER" --image "$KITHRAIL_IMAGE" --weights "$WEIGHTS" --broad --interrupt --decline-rewards
 ```
 
 To exercise the complete publication path with the offline local team, run `KITHRAIL_PUBLICATION_WEIGHTS="$WEIGHTS" cargo test --release --locked -p kithrail-runtime --lib -- --exact tests::publication::model_driven_publication --ignored --nocapture` with the private VM and CPU worker settings above. It uses a temporary bare Git repository. The publisher used by this test is compiled only in test builds. Verify GitHub separately with an authorized protected repository.
@@ -372,6 +433,27 @@ To repeat the ten-objective, one-slot scheduling exercise, set the same private 
 For the local writer, use `cargo test --locked --release -p kithrail-runtime --lib incomplete_draft_has_one_bounded_correction -- --ignored --test-threads=1 --nocapture` with the VM settings above. To exercise the whole queue with real models on a full installation, use `python3 -B scripts/verify_backlog.py --binary "$BIN/kithraild"`. It creates a fresh offline profile, expects the four catalog models to be installed and respects the normal idle threshold. It adds two requests during active work and checks the accepted notices, votes, citations and encrypted evidence again after a forced daemon restart. The test supplies no real checkout, login or billing account.
 
 A 0.1.4 run of this scenario stopped for human input after a local model exhausted the output limit on a short notice. The isolated comparison reproduced repeated punctuation and a copied example. Version 0.1.5 removes a duplicate instruction, constrains the opening of short local notices, rejects the copied example and can use one existing correction turn for malformed local output. Separate prompts still produced unsupported details such as a guessed recall reason. Never infer factual accuracy from a valid response shape or an approval count alone.
+
+### Test a review retry after another vote
+
+The [scripted provider](../crates/runtime/src/tests/volunteers/included/review_dispatch.rs) records one call with a malformed response. A new signed vote becomes visible before the notification that normally stops obsolete work. Run from the Core checkout with a prepared offline build cache.
+
+```sh
+cargo test --locked --offline -p kithrail-runtime --lib \
+    tests::volunteers::included::review_dispatch:: -- --test-threads=1
+```
+
+Expect five tests. A peer's blocking finding, this reviewer's own recorded vote or retirement must leave the original call count, hold, history and usage unchanged. One approval from another reviewer must allow the valid second call when this seat is still needed. The fifth test checks that a formatting retry waits if it would consume a call needed to finish the other sections. The example uses temporary identities and signed fixtures. No paid account, VM or installed model is required. A decision that has yet to synchronize cannot prevent a call from starting.
+
+For the cross-project case, use the private guest configuration above and run the following test. It uses scripted included replies and real disposable checks.
+
+```sh
+cargo test --locked --offline -p kithrail-runtime --lib \
+    tests::volunteers::restart_after_a_rejected_answer_keeps_only_one_guided_retry \
+    -- --ignored --exact --test-threads=1
+```
+
+One shared call remains. A two-section review must preserve that call across restart for the other project's single-section review. When the fixture adds two units, the first project must finish with both sections in its evidence, three calls spent in total and no pending charge.
 
 ### Test review accuracy
 
@@ -446,11 +528,23 @@ python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE
 python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --scenario guests
 python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --scenario goals
 python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --scenario scheduler
+python3 -IB scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --offline-suite
 ```
+
+`--offline-suite` uses the prepared `npm/` and `browsers/` caches. It builds once and runs ten independent scenarios in sequence. Each one starts with an empty home, browser session and daemon profile. Account and hardware responses use local fixtures. This check requires no provider login, guest, model weights or wallet. Fetch tools separately. You cannot combine this switch with an individual scenario, a download or an execution grant.
+
+After cleanup the last line of a successful run is a JSON object with `suite` set to `kithrail/dashboard-offline/v1`, `status` set to `passed`, the before-and-after `daemon_sha256`, total `elapsed_ms` including the build and one duration per scenario in `cases_ms`. Verify the exit code and compare the digest with your independently verified installation. A changed daemon or failing scenario stops the run without producing the success record.
 
 | Scenario | What the test runs |
 | --- | --- |
 | `controls` (default) | Project setup, repeated objective entry, duplicate rejection, communication, decisions, permissions, Git previews, agent setup, resource controls, pause and restart. No model inference or guest launch. |
+| `rewards` | First-run consent, private chain checks, challenge cancellation, read-only balance display and opt-out. |
+| `discovery` | Project-specific model recommendations, trial consent, limits, signed reports and withdrawal. |
+| `providers` | Three provider flows, all-model consent, automatic matching, usage windows and shared quotas using synthetic account state. |
+| `farming` | Stop a local permit, reject stale confirmations, request unpaid resumption and select the public scheduler key. |
+| `supervision` | Grant status-only or emergency stop rights, detect stale readings and send or cancel a stop request to a simulated peer. |
+| `recap` | Check maintenance limits and withdrawal, recover unread project histories and reject stale acknowledgements. |
+| `focus` | Check dynamic weights, work categories, exclusive focus, draft estimates and changes after restart. |
 | `safeguards` | Exercise stale checkout approval and review the files in a disposable snapshot. Simulate a pending upgrade, a moved install, an offline validator, recovered syncs, storage limits, Linux memory pressure and a failed check. The daemon stays offline. |
 | `guests` | The controls plus cancellation of a private VM diagnostic and two fresh guest checks. |
 | `goals` | Create a measured objective, reject malformed targets, check the final condition on the board, revise the comparison and turn persistence off and back on. A display fixture also checks links to individual results, missing evidence and a missed threshold despite exit code zero. |
@@ -459,6 +553,16 @@ python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE
 | `coding` | The full local team, a proposed correction, evidence, two independent reviews, export to a disposable Git bundle and a Git integrity check. All four models must already be present. Use `--while-active` only in a quiet test window if you want to override the default ten-minute idle wait. |
 
 The command removes its temporary profile and UI build when it finishes. An explicit `--cache` remains available for another run. Without a cache, `--fetch-tools` keeps the downloaded tools only for the duration of that check.
+
+#### Run the offline coding scenario
+
+Run from the trusted source tree with Node 22.13 or later, npm and Python 3.11 or later. Use the [local team package](operations.md#local-team-without-a-wallet) with all four models and a working private guest. Set `CACHE` to a prepared dashboard test cache outside the checkout with `npm/` and `browsers/`. On macOS, set `BIN="$PACKAGE/Contents/MacOS"`. This separate exercise uses the prepared tools without fetching dependencies.
+
+```sh
+python3 -IB scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --scenario coding
+```
+
+The test declines rewards in a fresh profile, uses only local models, waits for two distinct reviewers to rerun the check and verifies the exported Git bundle. It removes the temporary project afterward. Leave the computer idle on AC power. Look for `Dashboard completed the live offline exercise and refreshed the pinned source after export.` and a zero exit status.
 
 ### Extra x86-64 compatibility checks on an ARM build host
 
@@ -615,6 +719,8 @@ Run `cargo test --locked -p kithrail-claude-code`. A disposable CLI fixture exer
 
 To check a live subscription after browser approval, use **Check subscription** or `kithraild claude-code status`. This reports the plan without testing a generation, included usage, rate limits or unattended execution.
 
+On macOS or Linux, run `cargo test --locked -p kithrail-runtime --lib providers::usage::claude::` to exercise [automatic quota checks](../crates/runtime/src/providers/usage/claude/refresh/tests.rs) with synthetic catalog responses. Check that only an eligible blocked window reopens, a pending reservation survives, and an interrupted check remains rate-limited after restart. The tests also cover incomplete, duplicate, expired and conflicting information. They make no provider calls. Actual clients may omit quota events during initialization.
+
 Run `cargo test --locked -p kithrail-runtime introductions::tests` to exercise encrypted staging, restart import, replay, wrong-device messages, stale scope and symlinks. The desktop upgrade probe checks that an inaccessible device key leaves the original node running before the successful switch.
 
 ### Claude transport
@@ -665,6 +771,16 @@ At `4bd07a5` the four local peers completed this exercise in 532.89 seconds. The
 At `ca3ce58`, the same exercise ran during a complete outage of an optional private settlement service. All four validators stopped after funding and before planning. The app completed its part in 528.43 seconds. Each receiving peer's outcome report matched the signed policy epoch, separate validator, vote weights, approvals and Git receipt. Deployment remained unobserved. After restart the private client refused a signed proposal, a mixture of proposal and merge signatures and an incomplete set. The integrated result settled once. The full test took 531.46 seconds. The settlement implementation and test balances belong to a separate, local experiment. The desktop app has no balance or wallet requirement.
 
 During a repeat of the four-operator exercise at `a8b6ada`, local CPU and GPU limits delayed the second review. The first approval survived. All four simulated operators signed the proposal, then signed the integrated result after the local publisher recovered a lost reply. The temporary Git history and replayed snapshot agreed on one merge with three fresh checks and two approvals. The app took 712.79 seconds. All four test validators were offline for that work. On restart the private network refused the proposal by itself and recorded a single settlement for the integration. The exercise used no external issue, provider account or repository.
+
+The current **Develop Kithrail** and **Develop runtime** presets supply a [priority test](../crates/project/src/self_project/priority_contract.rs) from the installed application. The guest creates a temporary integration target in its reduced workspace, runs only that target, checks the named result, removes the target and runs the ordinary tests. To exercise the fixture against this checkout and check the command sequence offline with cached dependencies, run the following from the repository root.
+
+```sh
+cargo test --locked --offline -p kithrail-runtime --lib tests::registry::priority_contract::required_scheduler_priority_order
+cargo test --locked --offline -p kithrail-project --test snapshot connected_scopes_are_local_and_bound_to_reviewable_changes
+python3 -B -m unittest scripts.test_self_workspaces.PriorityContract
+```
+
+The Python tests simulate Cargo. The guest exercises require **Verified scheduler priority contract** in the report. The repair exercise additionally requires the independent test and the original scheduler test to reject the seeded error before dispatch. Earlier recorded runs predate this requirement.
 
 For a repair to existing source, the [scheduler exercise](../crates/runtime/src/tests/publication/scheduler_repair.rs) introduces a priority error in a disposable Git repository and checks that the six-crate suite fails for that reason. A synthetic issue describes the expected ordering. Only the scheduler priority file is writable. The test requires the validator and two reviewers to reproduce the fix and checks the resulting Git tree against the original clean commit. It also interrupts the local publisher's merge response. Each of the three temporary peers can fetch up to 96 MiB of public, locked dependencies. The guests build offline. Allow a quiet two-hour window after dependency preparation.
 
@@ -742,10 +858,12 @@ KITHRAIL_VM="$BIN/kithrail-vm" KITHRAIL_IMAGE="$IMAGE" \
 The following opt-in check uses the real Rust thread budget module in a disposable Git repository. It creates a regression-test scaffold and a protected Rust harness there. The only authorized change is a test file. The generated test must pass with the unchanged implementation and detect three intentionally incorrect versions. An assertion must catch rounding down and both off-by-one errors in the cooldown. A compile failure cannot count as a detected regression. The validator and both reviewers must reproduce the results. The script validates the patch with Git, then deletes the temporary repository and profile. The source workspace needs no Git settings for this rehearsal.
 
 ```sh
-python3 -B scripts/verify_local_team.py --self-test --timeout 2000 \
+python3 -IB scripts/verify_local_team.py --self-test --decline-rewards --timeout 2000 \
   --daemon "$BIN/kithraild" --worker "$BIN/kithrail-model" --vm "$BIN/kithrail-vm" \
   --image "$IMAGE" --weights "$WEIGHTS"
 ```
+
+The optional `--decline-rewards` check starts only on empty profiles. It chooses ordinary work without enabling a wallet, then checks the choice during the assignment and after delivery. The parallel exercise also checks it after every peer restarts. Omit this flag for builds that predate the rewards question.
 
 This requires a full offline local team and the matching tool image with Rust and protected inputs. If the planner calls for an independent device, the single-device exercise stops. To test implementation and review separately from automatic planning, run a fresh rehearsal with `--manual-plan`. This supplies one fixed unit-test task in a new disposable project. No risk or review decision in the earlier run changes. The test retains the temporary node’s power limits. Use the [activity options](#choose-a-quiet-test-window) to select the timing. It makes no release, update or publication request.
 
@@ -860,5 +978,5 @@ These results measure recovery and repeatability on one fixture. The [faulty-cha
 - Verify authenticated discovery, supported automation, cancellation, tool restrictions, final usage and hard billing boundaries separately for each authorized service. Block any route with ambiguous cost or authorization.
 - Complete a protected-branch trial with an isolated GitHub App and a disposable repository. Change the base and head during review, interrupt multi-repository publication and verify recovery independently against GitHub.
 - Run the full game baseline, a representative authorized gameplay and source asset change, Studio and combined export validation, independent gameplay checks and review of real rendered captures on the trusted Linux worker.
-- Sustain a full seven-day run on actual participating computers. Run `scripts/soak.py --binary "$BIN/kithraild" --seconds 604800` for a separate repeatable local stress test. The script exercises signed notes, outages, restarts, bounded profile growth and restore. It cannot replace a real distributed development workload. Record disk growth, useful objectives, duplicated attempts, tokens, recovery time, pending charges, reviewer quality and escaped defects.
+- Sustain a full seven-day run on actual participating computers. Run the [independent Core reliability check](#record-an-independent-core-reliability-check) with its full-duration defaults for a separate repeatable local stress test. The script exercises signed notes, outages, restarts, bounded profile growth and restore. It cannot replace a real distributed development workload. Record disk growth, useful objectives, duplicated attempts, tokens, recovery time, pending charges, reviewer quality and escaped defects.
 - Audit the OS key stores, recovery procedure, entitlements, third-party notices and upgrade behavior. Check the two-second dispatch and ten-second interruption targets under representative workloads before relying on unattended operation.

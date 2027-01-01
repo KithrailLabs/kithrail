@@ -4,16 +4,22 @@ This guide covers the v1 preview. For the full desktop walkthrough, [try the cod
 
 See the [native build matrix](native-builds.md) for architecture coverage and the [project controls](project-controls.md) for idle guest offers, independent operators and evidence recovery.
 
+For private test profiles, [Core identity, recovery and optional rewards](kithrail/CORE.md) covers device recognition, agent retirement, local compute limits, signed work evidence and an optional scheduler.
+
 ## Installed files and profiles
 
 | Platform | Programs | Profile | Packaged resources |
 | --- | --- | --- | --- |
 | Apple Silicon | `~/Applications/Kithrail.app/Contents/MacOS` | `~/Library/Application Support/Kithrail` | `Contents/Resources/kithrail` |
-| Linux x86-64 | `~/.local/opt/kithrail/bin` | `$XDG_DATA_HOME/kithrail` or `~/.local/share/kithrail` | `share/kithrail` inside the installation |
+| Linux x86-64 and ARM64 | `~/.local/opt/kithrail/bin` | `$XDG_DATA_HOME/kithrail` or `~/.local/share/kithrail` | `share/kithrail` inside the installation |
 
 The examples below use `kithraild` from the selected installation. On macOS set `PATH="$HOME/Applications/Kithrail.app/Contents/MacOS:$PATH"` in the current shell. On Linux use `PATH="$HOME/.local/opt/kithrail/bin:$PATH"`. A terminal started by a different operating system user will see a different profile.
 
-The dashboard starts or reconnects to the personal daemon. Starting `kithraild serve` manually runs in the foreground. Use `serve --offline` to turn off peer transport. Provider and download settings remain separate. Select `--port 45220` for a fixed UDP port or leave the port unspecified to try the saved ports before assigning new ones. An optional `--relay https://relay.example.org` selects your own iroh relay. By default Kithrail uses direct connections with no public relay.
+The dashboard connects to a running personal daemon without changing its peer settings. A new desktop profile starts with direct connections and no public relay. To start privately, run `kithraild serve --offline` in the foreground before opening the dashboard on the same profile. This turns off peer transport. Provider and download settings remain separate.
+
+If the daemon stops, both **Reconnect** and a fresh dashboard launch remember direct or offline mode on this computer. Restored backups and older profiles without a recorded choice open offline. Check **Resources → Peer status**. To switch modes when the node is idle, stop the existing service with `kithraild shutdown`, wait for it to exit and start `kithraild serve` for direct connections or `kithraild serve --offline` to stay private. Use the same profile in both commands. For a managed service, change its launch settings and restart it through its service manager.
+
+Use `--port 45220` for a fixed UDP port or leave it unspecified to try saved ports before assigning new ones. An optional `--relay https://relay.example.org` selects your own iroh relay. For a fixed port, relay or [loopback session](#connect-a-second-device), restart the daemon with its original settings before reconnecting. The desktop cannot recreate custom settings automatically.
 
 `kithraild doctor` inspects the default installation with no running daemon, profile initialization, credentials or network. Use `doctor --verify` to read and hash the guest files and installed models. The dashboard’s **Setup guide → Installation checks** uses the currently configured VM and resource limits. The host checks detect the platform components. For a direct test use **Test private VM** or `kithraild check-guest` with the daemon running. The test reserves a single local slot and runs only when the machine has no other job in progress. It can run while background contributions are disabled. It honors the node's power, schedule, thermal, memory, CPU and storage limits. It starts two guests one after another using up to one core, 512 MiB of memory and a 128 MiB writable disk each. Each guest runs the same fixed check on random sample data. This checks a non-root user, loopback, writable private storage and removal. Cancel from the dashboard or use `kithraild stop` for an emergency stop. A separate project baseline tests actual project inputs and tools. Missing optional weights are reported separately from invalid files.
 
@@ -23,7 +29,9 @@ With a `--game` image, select **Render test scene** in the same panel or run `ki
 
 ## Build from source
 
-Build natively in the source checkout. The packager stages source copies, the UI, build output and test dependencies under the system temporary directory. A reusable `--cache` must be outside this project. Set `TMPDIR` to a private local filesystem with ample space. A first build downloads Rust and Node dependencies, the Linux kernel, development tools and model weights. Plan for tens of GiB of temporary storage and several GiB for an installed development image. Keep spare space for guest disks.
+Build natively in the source checkout. The packager stages source copies, the UI, build output and test dependencies under the system temporary directory. A reusable `--cache` must be outside this project. Set `TMPDIR` to a private local filesystem with ample space. A first build can download Rust and Node dependencies, the Linux kernel and development tools. Plan for tens of GiB of temporary storage and several GiB for an installed development image. Keep spare space for guest disks.
+
+The default package includes the signed model catalog and **no weights**. To bundle approved local files, use `--weights FILE` for the orchestration model or `--team-weights DIRECTORY` for all four catalog files. Only `--include-orchestrator` requests a weight download during packaging. Review the model licenses before choosing any of these options.
 
 - Use Rust and Cargo with rustup, Python 3.11 or newer, a native C/C++ toolchain, CMake, pkg-config, Perl, Git at `/usr/bin/git`, bsdtar, 7zz or 7z, zstd and mke2fs (e2fsprogs). Rust 1.99.1 is the tested toolchain. The dashboard uses Node 22.13 or later and npm.
 - On a Mac, install Xcode command line tools and librsvg for `rsvg-convert`. Select Xcode with Metal tools for precompiled shaders. When the Metal compiler is absent the worker compiles shaders at runtime. This adds startup time. The packaged VM helper carries the virtualization entitlement. A local ad hoc signature is the default. Distribution signing and notarization are separate release steps.
@@ -33,13 +41,56 @@ Before testing, [choose a quiet test window](verification.md#choose-a-quiet-test
 
 ### Apple Silicon
 
+#### Local team without a wallet
+
+Start in a trusted, clean source export without Git metadata. Install the `aarch64-unknown-linux-musl` target ahead of time with `rustup target add aarch64-unknown-linux-musl`. Set `WEIGHTS` to the directory containing the four approved GGUF files named in [the signed catalog](../crates/inference/catalog.json). Set `BUILD_CACHE` to a prepared private package cache outside the source tree. Use a new destination.
+
 ```sh
-rustup target add aarch64-unknown-linux-musl
-python3 -B scripts/package.py --backend metal --game --output "$HOME/Applications/Kithrail.app"
-python3 -B scripts/verify_install.py "$HOME/Applications/Kithrail.app" --guest --graphics godot --baseline
+PACKAGE="$HOME/Applications/Kithrail.app"
+python3 -B scripts/package.py --offline --cache "$BUILD_CACHE" --backend cpu --display \
+  --team-weights "$WEIGHTS" --output "$PACKAGE"
 ```
 
-Add `--draft` to the verification command only when you built with `--weights`, `--team-weights` or `--include-orchestrator`. The draft test requires a verified local orchestration model and never provisions one.
+This build needs cached Cargo, npm, guest and tool dependencies. For a first build, omit `--offline` only if you approve fetching those dependencies. The team weights still come from the supplied directory.
+
+Follow [package verification](#verify-a-private-core-package-before-launch) with `SOURCE` set to the build’s clean export and check the Mac signature. After verification, rehearse with a disposable profile. This starts guests immediately. Check that all four models report `verified` in the preflight output.
+
+```sh
+python3 -IB scripts/verify_install.py "$PACKAGE" --headless --guest --baseline
+```
+
+To exercise model selection, review and bundle export before opening your own profile, run the [offline coding scenario](verification.md#run-the-offline-coding-scenario). For a single draft instead, add `--draft` to the installation rehearsal. It needs a verified orchestration model and never provisions one.
+
+1. For a fresh Kithrail profile, start `"$PACKAGE/Contents/MacOS/kithraild" serve --offline` **before** opening the app. Leave that terminal running. If you already have a profile, review [upgrade precautions](#upgrade-an-existing-node) and [peer settings](#installed-files-and-profiles) first.
+2. Open that copy of Kithrail and choose **No, continue without rewards**. Look for **Peer sync is off** under **Resources → Peer status**. The daemon’s `--offline` flag only disables peer transport. Leave hosted providers, discovery downloads and publication disabled.
+3. Choose **Try example → Create example → Set up local team**. Leave hosted providers unchecked. Confirm each recommendation says **Installed**. If asked to download weights, cancel and inspect the installation. Follow [the coding exercise](getting-started.md#try-one-coding-task) through review and export. For a [first real objective](getting-started.md#move-a-first-task), use a local-only project in proposal mode with checks that need no extra downloads.
+4. Closing the dashboard leaves permitted work running. To stop, close the dashboard and run the following in another terminal under the same user and profile. The first command interrupts work and disables contributions. The second exits the daemon.
+
+```sh
+"$HOME/Applications/Kithrail.app/Contents/MacOS/kithraild" stop
+"$HOME/Applications/Kithrail.app/Contents/MacOS/kithraild" shutdown
+```
+
+#### Optional Godot build
+
+With the same Rust target installed, build a separate Metal package for local graphics testing. The private receipt checker excludes game tools. This example permits dependency downloads and includes no model weights by default.
+
+```sh
+GAME_PACKAGE="$HOME/Applications/Kithrail-Game.app"
+python3 -B scripts/package.py --backend metal --game --output "$GAME_PACKAGE"
+python3 -IB scripts/verify_install.py "$GAME_PACKAGE" --headless --guest --graphics godot --baseline
+```
+
+### Linux ARM64
+
+Build the CPU package on an ARM64 Linux host. Check that `uname -m` prints `aarch64` and `getconf PAGESIZE` prints `4096` before preparing a Firecracker worker. Physical Linux ARM64 KVM isolation, desktop operation and CPU model execution still require qualification on the intended machine. Keep automatic work disabled during setup.
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+python3 -B scripts/package.py --headless --backend cpu --output "$HOME/.local/opt/kithrail"
+```
+
+For a disconnected build, preinstall the Rust target and use `--offline --cache "$BUILD_CACHE"` with the matching Cargo, guest and tool archives available. A desktop build also needs the frontend cache and Linux desktop dependencies. Omit `--headless` to build it. The [transfer archive](#transfer-a-linux-worker), CUDA, Blender and the full game pilot require Linux x86-64. Use a new destination and [verify the package](#verify-a-private-core-package-before-launch) before [host setup](#linux-host-setup).
 
 ### Linux x86-64
 
@@ -52,11 +103,11 @@ For a desktop omit `--headless`. For an NVIDIA worker add `--backend cuda`. CPU 
 
 ### Upgrade an existing node
 
-Version 0.1.14 uses encrypted database schema 5. Opening an earlier profile upgrades its database, including when the dashboard starts a stopped node. **Before first launch**, open your earlier version, stop work and use **Control center → Save backup…**. Export the recovery key to a separate, secure location. Verify both files and the device ID. If an older standard node is still running when you open the new dashboard, you can also use **Back up before updating** on the upgrade screen. Verification works on a temporary copy.
+Version 0.1.16 uses encrypted database schema 7. Opening an earlier profile upgrades its database, including when the dashboard starts a stopped node. **Before first launch**, open your earlier version, stop work and use **Control center → Save backup…**. Export the recovery key to a separate, secure location. Verify both files and the device ID. If an older standard node is still running when you open the new dashboard, you can also use **Back up before updating** on the upgrade screen. Verification works on a temporary copy.
 
-On the first open of an older database the daemon creates a private encrypted file named `before-v5-<id>.kithrail-db` next to the database. It uses the device’s existing recovery key. The daemon checks the file and saves it before changing the schema. Leave room for one complete copy plus temporary space for rebuilding the search index. The daemon replays signed records to identify the latest project and organization pauses or resumes. A failed copy or an unverifiable saved pause stops migration. The dashboard waits up to 90 seconds for startup. If a large history takes longer, leave the service running and reconnect once the migration finishes. **Control center → Backup and recovery** shows the filename, size and date while the file remains in place. New installations and recovery checks do not create this copy. An on-device copy cannot protect against losing the device. Keep the verified off-device backup and the separate key.
+On the first open of an older database the daemon creates a private encrypted file named `before-v7-<id>.kithrail-db` next to the database. It uses the device’s existing recovery key. The daemon checks the file and saves it before changing the schema. Leave room for one complete copy plus temporary space for rebuilding the search index. The daemon replays signed records to identify the latest project and organization pauses or resumes. A failed copy or an unverifiable saved pause stops migration. The dashboard waits up to 90 seconds for startup. If a large history takes longer, leave the service running and reconnect once the migration finishes. **Control center → Backup and recovery** shows the filename, size and date while the file remains in place. New installations and recovery checks do not create this copy. An on-device copy cannot protect against losing the device. Keep the verified off-device backup and the separate key.
 
-A 0.1.13 or earlier daemon cannot read schema 5. During a rolling upgrade the older peers can exchange decisions but cannot confirm the latest pause. Wait for every operator to upgrade before enabling independent review groups.
+An earlier daemon cannot open schema 7. Finish upgrading all peers before resuming work. During a rolling upgrade, a 0.1.15 peer may already hold every signed record but still show a conflict for a correction saved after a failed integration check. Version 0.1.16 rebuilds that view on the first open, even when there is nothing left to synchronize. The replay preserves signed pause decisions and authorship. It grants no new approvals or publication authority. Keep any older rollback files until you have verified the upgrade.
 
 To roll back before any new activity, shut down the new daemon, keep its profile safely offline, and use the old build to restore the verified **pre-upgrade** backup into an empty destination. Only one machine may run as this identity. If the node has signed more events since backup, avoid reusing an earlier sequence number. Recover the latest state with a compatible build or enroll a replacement device before resuming work.
 
@@ -78,11 +129,90 @@ When the dashboard finds an older node running, it shows the two versions and th
 | `--offline` | Use existing Cargo, npm, appliance and tool caches. Use `--weights` or `--team-weights` to include local files. |
 | `--reuse-tool-image IMAGE_DIR MANIFEST_SHA256` | Reuse the tools disk from an approved build. Pass the previously recorded SHA-256 of its `image.json` and the same tool options. The packager rebuilds the inventory, checks the pinned manifest, architecture and disk bytes, and builds a new guest and kernel bundle. |
 | `--no-weights` | Explicitly omit bundled weights. This is the default. |
-| `--stock-inference` | Use the original mistral.rs embedding layer for comparison. The default source package decodes only requested token rows for Qwen3 CPU inference. |
+| `--stock-inference` | Compare the original mistral.rs embedding layer and Candle CPU kernels with the optimized package. This disables the row lookup, file mapping and Apple Silicon dot product changes. |
 
 The packager checks each archive against the Cargo lockfile before modifying a temporary build copy. Qwen3 and Qwen2.5 Coder CPU workers decode only the token rows needed from the original quantized table. GPU lookup and model grants are unchanged. A direct Cargo build in `workers/inference` or packaging with `--stock-inference` uses the upstream loaders. For offline builds, retain the locked `mistralrs-core-0.8.1.crate` and `candle-core-0.10.2.crate` in Cargo’s cache. The packager leaves registry sources untouched.
 
 On macOS, the daemon attempts to make a private [APFS clone](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/FAQ/FAQ.html) in the worker’s temporary directory. It verifies the clone and grants the CPU sandbox read access to that file. The optimized worker can [map its immutable pages](https://developer.apple.com/library/archive/documentation/Performance/Conceptual/FileSystem/Articles/MappingFiles.html) so macOS can reclaim them. The daemon unlinks the clone after initialization. When cloning is unavailable, for example across volumes, Kithrail verifies the cached file and uses the copying reader. The same memory checks and owner limits apply either way.
+
+The Apple Silicon build uses signed integer dot products for selected Q4_K, Q5_K, Q6_K and Q8_0 CPU operations when the target supports NEON and dot products. This path needs Rust 1.98 or later. On one thread, a mapped Q8_0 prompt can reuse a weight across eight input rows. The Q4_K, Q5_K and Q6_K formats can process four independent prompt rows at once. Smaller requests, parallel calls and the final incomplete group use the ordinary row loop. Scaling and floating point addition stay in their original order. The daemon still enforces each interruption, thread reduction and memory check.
+
+## Verify a private Core package before launch
+
+Run the [receipt checker](../scripts/verify_bundle.py) from an independently trusted checkout matching the release version. It reads regular files on macOS or Linux without executing package code. Use a new, empty private working directory, an unmodified source export with no Git metadata or build output, and a stable copy of the package. Keep the receipt outside both trees.
+
+On the build computer, point `SOURCE` to the exact clean tree used by `scripts/package.py`. The following command writes a new owner-only receipt and prints its SHA-256 digest. It refuses to replace an existing receipt.
+
+```sh
+python3 -I -B scripts/verify_bundle.py create \
+  --source "$SOURCE" --bundle "$PACKAGE" --receipt "$PRIVATE/core.json"
+```
+
+Send the digest through a separately authenticated channel. On the receiving computer, obtain the trusted digest independently of the downloaded package and receipt. Do not derive it from the downloaded files. Use a fresh folder, preserve file permissions during transfer and keep other users from modifying the files during inspection or launch.
+
+```sh
+python3 -I -B scripts/verify_bundle.py verify \
+  --bundle "$PACKAGE" --receipt "$PRIVATE/core.json" \
+  --sha256 "$TRUSTED_RECEIPT_SHA256" --source "$SOURCE"
+```
+
+Verification compares the complete file set, permissions, source and dependency locks, guest manifest, tools, approved weight hashes and packaged scripts. If you omit the optional `--source` at verification, the result explicitly reports `source_checked: false`. A match checks integrity against the approved bytes. It cannot establish who compiled them or prove that the compiler produced the binaries from the recorded source.
+
+The checker covers ordinary Apple Silicon and Linux ARM64 and x86-64 packages, including headless Linux, minimal images and standard developer images with optional display support. Check that the receipt reports `linux-aarch64` with the CPU backend or `linux-x86_64` with the selected backend. Linux programs, the VM helper, kernel and tool layer must match the guest architecture. The checker rejects extra layers such as private registries, game tools, separately bundled Linux kits and experimental inference variants. Never add a private project file or a credential to a release package. Keep any receipt private.
+
+On macOS, separately run `codesign --verify --deep --strict "$PACKAGE"`. Ad-hoc signatures support local testing. Public distribution still requires trusted publisher signing and notarization. After the integrity checks, use [the isolated installation rehearsal](../scripts/verify_install.py) with disposable profiles.
+
+Both the Mac packager and Tauri read the build counter from `bundle.macOS.bundleVersion` in `desktop/src-tauri/tauri.conf.json`. Increase that counter for each distributed build, including rebuilds of the same public version. The private receipt checker compares both version fields and checks the desktop configuration against the trusted checkout.
+
+## Optional macOS login and crash recovery
+
+A personal [launchd agent](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) can start the daemon when you log in and restart it after failure while the dashboard is closed. It runs under your account, ends at logout and does not wake a sleeping Mac. Existing permissions, account holds, leases, checkpoints and hardware limits still apply. This is an optional operator procedure. Packaging and opening the dashboard never register a job.
+
+Use an Apple Silicon Mac, an [independently verified package](#verify-a-private-core-package-before-launch) at its final location, and the existing default personal profile with Keychain. Leave custom ports, loopback, relays, other profiles and key-file installations on their original startup procedure. Before switching, make an encrypted backup, record the current device ID with `kithraild identity`, finish or checkpoint work and choose **Stop local work**. Confirm contributions are disabled. Close the dashboard, run `kithraild shutdown` and wait for normal exit. Use the same personal login throughout. Never use `sudo`.
+
+**Preview first.** These commands use the [packaged renderer](../packaging/macos/node_service.py). Set `app` to your installed bundle. The default `offline` option saves an offline peer choice when the service starts. Choose `saved` before rendering to preserve the earlier direct or offline choice. A missing saved choice stays offline and custom modes require manual startup. Offline peers and permission to contact providers, repositories or download servers are separate controls.
+
+```sh
+umask 077
+app="$HOME/Applications/Kithrail.app"
+daemon="$app/Contents/MacOS/kithraild"
+renderer="$app/Contents/Resources/kithrail/packaging/macos/node_service.py"
+transport=offline
+label=com.kithraillabs.kithrail.node
+domain="gui/$(id -u)"
+folder="$HOME/Library/LaunchAgents"
+target="$folder/$label.plist"
+preview=$(mktemp -d "${TMPDIR:?}/kithrail-agent.XXXXXXXX")
+draft="$preview/$label.plist"
+python3 -IB "$renderer" --bundle "$app" --transport "$transport" > "$draft"
+plutil -lint "$draft"
+plutil -p "$draft"
+```
+
+Check the executable, profile, transport and restart policy. The renderer reads file metadata and bundle information. It never opens the encrypted store or accesses credentials. The job uses a direct argument list, requests mode `077` for the creation mask and throttles repeated launches to a 60-second interval. No login secret belongs in the property list.
+
+**Enable only after review.** From the same shell, run this block to add the job for this login and future logins. Stop if the destination already exists, another daemon is active or any step fails. If macOS asks about background activity, check the program and account before enabling it.
+
+```sh
+(
+  set -eu
+  python3 -IB "$renderer" --bundle "$app" --transport "$transport" --check "$draft"
+  mkdir -p "$folder"
+  test ! -L "$folder"
+  test ! -e "$target"
+  test ! -L "$target"
+  set -C
+  cat "$draft" > "$target"
+  python3 -IB "$renderer" --bundle "$app" --transport "$transport" --check "$target"
+  launchctl bootstrap "$domain" "$target"
+)
+```
+
+Remove your preview with `unlink "$draft"` and `rmdir "$preview"` after reviewing the result, even if you declined installation. After startup, run `launchctl print "$domain/$label"`, `"$daemon" identity` and `"$daemon" status`. Before re-enabling contributions, compare the full device ID, peer mode and paused state with your expectations, then check again after login. Keychain and OS permissions may require interaction. A missing profile or an already locked node leaves this job stopped. A failed startup can trigger a retry. Unload the job before diagnosing repeated failures or changing the installation.
+
+* **Pause work across restarts.** `"$daemon" stop` persists the local stop and interrupts active tasks. Re-enable only after reviewing the affected projects.
+* **Stop the process.** `"$daemon" shutdown` exits cleanly. The job stays stopped until the next login or `launchctl kickstart "$domain/$label"`. Opening the dashboard before restarting the job can start a separate, unsupervised daemon.
+* **Remove or upgrade.** Stop work, shut down the process, then run `launchctl bootout "$domain/$label"`. Verify the exact installed file again with `python3 -IB "$renderer" --bundle "$app" --transport "$transport" --check "$target"`. Only after successful verification, remove that file with `unlink "$target"`. Leave the application, profile, Keychain and other jobs untouched. To change the bundle or mode, repeat the preview after [upgrading the node](#upgrade-an-existing-node). No new service registration follows from an upgrade.
 
 ## Transfer a Linux worker
 
@@ -99,7 +229,13 @@ mkdir -m 700 "$HOME/.local/opt/kithrail" &&
   (cd "$HOME/.local/opt/kithrail" && sha256sum --check --quiet SHA256SUMS)
 ```
 
-Confirm that both extraction and verification succeeded. Stop on any mismatch. Read the installed guide in `share/kithrail/docs/operations.md`. The worker can start with no active grants. Follow the host steps before enabling work. A package can be checked with `bin/kithraild doctor --verify` and `python3 -B share/kithrail/scripts/verify_install.py "$HOME/.local/opt/kithrail" --headless --guest --baseline --draft` after service installation.
+Confirm that both extraction and verification succeeded. Stop on any mismatch. Read the installed guide in `share/kithrail/docs/operations.md`. The worker can start with no active grants. Follow [Linux host setup](#linux-host-setup) before enabling work. After service installation, these checks exercise the private guests and encrypted recovery without generating a model response.
+
+```sh
+PREFIX="$HOME/.local/opt/kithrail"
+"$PREFIX/bin/kithraild" doctor --verify
+python3 -B "$PREFIX/share/kithrail/scripts/verify_install.py" "$PREFIX" --headless --guest --baseline
+```
 
 If `bin/kithrail-desktop` is present, you can run it in a graphical session as the same ordinary account. The transferred desktop build targets GNU/Linux with glibc 2.34 or later. It uses GTK 3, WebKitGTK 4.1, Wayland client libraries, D-Bus, desktop portals for file selection and an unlocked Secret Service for credentials. An Ayatana indicator or AppIndicator library adds a tray menu. For a headless computer, run `bin/kithraild serve` and use the command line or connect a trusted peer. Only the graphical app needs the display libraries.
 
@@ -123,8 +259,8 @@ The offline path has no download fallback. It stages a bounded copy, checks the 
 
 Keep the daemon unprivileged. On a dedicated, trusted worker, the administrator should review the installed `host` kit before granting access. It defines a socket-activated service that creates a jail per guest. Read [Firecracker production host setup](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md) when selecting the host kernel and mitigation policy.
 
-1. Use a systemd host with hardware virtualization enabled, `/dev/kvm`, cgroups v2 with CPU, memory and PID controllers, and a dedicated non-root `kithrail` group. Grant membership only to trusted node operators. Reserve a contiguous range of unused jail UIDs and GIDs outside login, container and subordinate ID allocations.
-2. Review and copy the entire `host` kit and verified upstream Firecracker and jailer binaries to a root-owned tree with no writable ancestors for other users. The package deliberately excludes these two privileged upstream programs. Obtain and verify both hashes independently.
+1. Use a systemd host with 4 KiB pages, hardware virtualization enabled, `/dev/kvm`, cgroups v2 with CPU, memory and PID controllers, and a dedicated non-root `kithrail` group. Grant membership only to trusted node operators. Reserve a contiguous range of unused jail UIDs and GIDs outside login, container and subordinate ID allocations.
+2. Review and copy the entire `host` kit and verified upstream Firecracker and jailer binaries to a root-owned tree with no writable ancestors for other users. Select matching Linux `aarch64` or `x86_64` builds for the actual host and guest. The ARM64 kernel must declare 4 KiB pages. The package deliberately excludes these two privileged upstream programs. Obtain and verify both hashes independently.
 3. Review `python3 -I -B install-host.py --help` from that tree. Run `inspect` to print the file and policy manifest. Run `check` as the administrator for a non-installing preflight. Use these arguments with each action, replacing the environment variables with the verified paths, hashes and unused first ID.
 
 ```sh
@@ -136,7 +272,11 @@ python3 -I -B install-host.py check \
 ```
 
 4. Size the hard limits for the desired workloads before replacing `check` with `install`. The example is for small projects. The pilot needs a much larger disk, memory and timeout. Installation writes under `/usr/local/libexec/kithrail`, `/var/lib/kithrail`, `/etc/kithrail` and `/etc/systemd/system`. Installation leaves the socket disabled. On approval, the administrator can run `systemctl enable --now kithrail-guest.socket`. Start a new login session for group changes.
-5. Run `python3 -B scripts/verify_install.py "$HOME/.local/opt/kithrail" --headless --guest --baseline` as the unprivileged user. Add `--draft` if the package includes the orchestration model. Treat any missing isolation feature, unavailable kernel device or guest failure as a blocker. Avoid adding the daemon to the KVM group or relaxing directory permissions to work around errors.
+5. Run `python3 -B scripts/verify_install.py "$HOME/.local/opt/kithrail" --headless --guest --baseline` from the source checkout as the unprivileged user. For a transferred package use the [installed checker](#transfer-a-linux-worker). Treat any missing isolation feature, unavailable kernel device or guest failure as a blocker. Avoid adding the daemon to the KVM group or relaxing directory permissions to work around errors.
+
+**Optional local draft.** If the package includes the orchestration model, add `--draft` from a current Linux login session with working idle reporting. The checker compares `XDG_SESSION_ID` with the caller's session reported by `loginctl`. The daemon still waits for ten idle minutes on AC power. This reading covers the selected session. Choose a quiet window for everyone using the machine.
+
+A headless service can have no login session, even on an unused machine. Leave out `--draft` and `--crash-worker` for the checks above. Never copy a session ID from another login. On dedicated hardware with the owner's explicit permission, `--draft --while-active` allows the disposable test to generate during use. Power, load and storage limits remain in force. This permission ends with the test. A persistent node has [separate enrollment controls](#headless-enrollment).
 
 The Linux installer includes a read-only inventory of the administrator’s VM ceilings at `/var/lib/kithrail/image/host-limits.json`. In **Setup guide** or **Control center → Edit limits → Guest and model limits**, check that CPU, memory, writable disk, processes and time fit those ceilings. A setting above the ceiling stops new project work on this node. Select a value that still meets the project requirements or choose a different peer. Older kits can lack this inventory. The service enforces its private policy on every launch.
 
@@ -151,12 +291,37 @@ export KITHRAIL_HOME="$HOME/.local/share/kithrail"
 export KITHRAIL_KEY_FILE="$HOME/.config/kithrail/device.key"
 mkdir -p -m 700 "$HOME/.config/kithrail"
 kithraild init
-kithraild serve
+kithraild serve --offline
 ```
+
+### Run a private headless user service
+
+The foreground example above starts offline. Record the device ID locally with `kithraild identity` from another terminal using the same environment. Wait for the node to be idle, run `kithraild shutdown` and wait for it to exit before switching to a managed service.
+
+The supplied user unit starts direct connections by default. Your shell exports do not configure the user service. For the profile and key paths above, install the reviewed `host/kithraild.service` as `~/.config/systemd/user/kithraild.service` under the ordinary node account. Keep existing custom settings if the unit is already installed. Run `systemctl --user daemon-reload` followed by `systemctl --user edit kithraild.service` and add this override **before** starting the unit. Use the same actual paths as your CLI, including the installation prefix. The `%h` specifier means this account’s home directory.
+
+```ini
+[Service]
+Environment="KITHRAIL_HOME=%h/.local/share/kithrail"
+Environment="KITHRAIL_KEY_FILE=%h/.config/kithrail/device.key"
+ExecStart=
+ExecStart=%h/.local/opt/kithrail/bin/kithraild serve --offline
+```
+
+Keep key material and credentials out of the unit, environment and logs. Only the key file path belongs here. Confirm the key file already exists, belongs to this account and has mode `0600`. With the original CLI exports still set, run the following as the node user.
+
+```sh
+systemctl --user daemon-reload
+systemctl --user start kithraild.service
+kithraild identity
+kithraild status
+```
+
+Wait for startup, compare the full device ID and check that `network` is `false`. On a mismatch stop with `systemctl --user stop kithraild.service` and verify the paths and override. Only after these checks, use `systemctl --user enable kithraild.service` if you want startup at login. Recheck the ID and peer mode after a fresh login with the same CLI exports. The offline setting covers peer transport. Keep provider and download grants off for a disconnected profile.
 
 ## Connect a second device
 
-For local rehearsals only, `kithraild serve --loopback` binds a single IPv4 loopback socket and accepts only loopback contacts. It uses a distinct saved port from a standard launch. It cannot connect to other computers or a relay. This setting limits peer traffic. Keep provider and other network grants disabled in a test profile. To disable peer traffic altogether, use `--offline`.
+For local rehearsals only, `kithraild serve --loopback` binds a single IPv4 loopback socket and accepts only loopback contacts. It uses a distinct saved port from a standard launch. It cannot connect to other computers or a relay. After a shutdown or interruption, repeat the same `--loopback` command before selecting **Reconnect**. This setting limits peer traffic. Keep provider and other network grants disabled in a test profile. To disable peer traffic altogether, use `--offline`.
 
 1. On the new device, choose **Device identity** and copy its public identity. Verify its full ID directly with the owner.
 2. On the owner's device, select the project on **Organization** and choose **Invite**. Paste the public identity and grant only the needed role. Invitation lifetime and membership expiration are independent. The trust checkbox allows independent evidence from this device.
@@ -209,6 +374,8 @@ Enabling a model or validation enables local contributions on the node. For dedi
 
 ### When background work runs
 
+For a separate local farming scheduler, see [private scheduler setup and optional background delivery](kithrail/CORE.md#keep-a-private-inbox-active-after-closing-the-dashboard). Normal project queues continue without a scheduler or wallet.
+
 By default, local inference and automatically scheduled guest work on an interactive computer wait for ten minutes without input on AC power. A guest uses local CPU, memory and disk even when its provider runs remotely. The same rule covers an automatic validator with no model installed. When activity resumes, Kithrail stops starting those jobs and requests cancellation of active ones. An interrupted validation cannot issue a partial approval. Its candidate stays available for fresh checks. Work sent to an external provider before cancellation may still use allowance. The ledger keeps uncertain charges reserved.
 
 **Resources → Local activity** shows the remaining wait. An unavailable idle reading keeps the gate closed. With AC required, **Waiting for a power reading** means the node cannot confirm the power source. **AC power required** means the system reported battery use. On macOS, the node checks a fresh IOKit reading at each sample. An unknown or UPS source cannot confirm AC power.
@@ -219,7 +386,9 @@ Baseline checks and installation diagnostics are explicit requests and can start
 
 ### Active agents per provider
 
-Choose **Workforce → Agent limits** or **Control center → Edit limits**. Set **Concurrent jobs** for this computer, then set a maximum for Codex, Claude, Cursor and local models. Each value accepts 1 through 16. A new device starts at one job and one active agent per provider. An upgrade preserves the existing device total and starts each provider at one.
+Choose **Workforce → Agent limits** or **Control center → Edit limits**. Set **Concurrent jobs** for this computer, then set a maximum for Codex, Claude, Cursor and local models. The device total and local models accept 1 through 16. Each hosted provider accepts 0 through 16. A new device starts at one job and one active agent per provider. An upgrade preserves the existing device total and starts each provider at one.
+
+Set a hosted provider to **0** to pause new jobs across all its accounts and projects on this computer. This also holds new profile requests, including foreground introductions. Existing jobs can finish and may use more calls under their original limits. Quota checks and account history remain available. Other providers and local models can still accept work within their own permissions. Restore a positive limit when ready. This keeps enrolled identities and leaves the account allowance unchanged. **Withdraw account access** permanently retires that account’s agents on this computer, including unassigned agents.
 
 For example, set the total to three, Codex to two and Claude to one. Ten connected Codex models can take turns in those two slots while a Claude agent uses the third. If a validator occupies a slot, only two agent jobs can run until it finishes. These are ceilings. Idle slots remain available to eligible work from other providers, subject to their own ceilings.
 
@@ -238,6 +407,8 @@ For a headless node, read the current settings or change just the limits you nam
 kithraild concurrency
 kithraild concurrency --total 3 --codex 2 --claude 1 --cursor 1 --local 1
 ```
+
+To pause just Codex, use `kithraild concurrency --codex 0`. Read `kithraild concurrency` to verify the change. Use **Stop local** if you need to interrupt all agent jobs on the device.
 
 To fill missing scores on connected local models, set an optional [automatic test limit](models.md#fill-missing-scores-during-spare-time) with `kithraild concurrency --idle-benchmarks 1`. The default is zero. This example permits one suite to start in a rolling 24-hour window across all projects on this computer.
 
@@ -301,9 +472,27 @@ Open **Organization** or **Task board** for the intended project. Choose **New o
 
 You can submit more work while earlier tasks run. To change the direction of an existing objective, choose **Revise**. Changing projects in the dashboard does not stop background work on the others.
 
+Connecting a new project's inputs keeps existing jobs running when their permissions, models, billing and device settings stay the same. Assign workers separately. Adding workers to one enrolled project can leave unrelated calls running on unchanged models and accounts. Sharing a worker with another project replaces its connection and can interrupt its current call. Changes to existing checkouts, permissions, billing or device limits can also interrupt work. Check **Resources → Account allowances** for any unconfirmed usage.
+
 Use **Organization → Project focus** to [balance projects and work queues](focus.md). By default eligible critical work goes first. Dynamic focus weighs waiting requests against active agents across projects, then within each project’s queues. Set a fixed project split with **Weighted** or reserve a computer for one project with **Full focus**. These preferences apply to new starts on this device. Changing focus leaves running work alone.
 
 A paused project or one missing an independent reviewer can wait while another project moves forward. A new objective grants no permissions and does not enable contributions. If nothing is running, check **Resources** for the idle timer, machine limits and remaining allowances. Then check the selected project's input access, eligible roles and review requirements.
+
+### When a request needs a revision
+
+The **Task board** keeps the original request and explains what stopped planning. Choose **Revise request** to edit it. Keep a copy of any steps you want to submit separately. A maintainer can also use **Define tasks** to supply a valid plan. Other eligible work can proceed while the request waits. Restarting a peer does not clear a problem in the signed revision.
+
+Automatic planning checks these limits before requesting a model turn.
+
+- Split outlines longer than 128 distinct tasks. Give each task a short, unique title. Plan titles have a 4,096-byte limit and must remain distinct after shortening and case comparison.
+- Each task can contain 32 acceptance criteria of up to 2,048 UTF-8 bytes each. Leave room for the requested outcome, a required project check when applicable, and a numeric goal when specified. A task with all three can take 29 more criteria.
+- A signed plan must fit in one 768 KiB record. Repeating the same checklist on many tasks can exhaust the limit. Automatic planning also reserves space for peer history. Group related checks and split large objectives when prompted.
+
+For a direct request, put separate deliverables on separate lines. Use **Then** to mark a step that needs the previous group to finish. Put explicit checks under **Acceptance criteria**. A proposed plan must preserve the prerequisites and checks. If Kithrail cannot verify that structure, it uses the outline. For one matching deliverable it can use a signed project template, adding your checks to each final result. Separate requested steps take precedence over a template prefix. Imported issues retain their full descriptions without turning pasted logs or reproduction steps into assignments.
+
+When a planning request exceeds a model's context window, Kithrail prefers another eligible planner. A small local model may still classify a short request. Otherwise the existing rules can plan the objective without a generation charge. The context estimate allows room for the entire response and can be conservative. Provider restrictions, account availability and the guest requirement still apply.
+
+After a project edit, check any existing numeric goal against the current command. If the project has no repositories left, restore the repository and its checks to keep the goal. To switch to documents, open the revision, inspect the old target and confirm **Remove the repository goal for this revision**. This also stops continuation from repository drafts. Cancel to keep the existing revision. If someone changes the project while the form is open, reopen it before saving.
 
 ### Continue work across sessions
 
@@ -433,7 +622,7 @@ During a job, **Resources** shows the current VM’s file transfer total and the
 
 ### Monitor a shared snapshot
 
-Under **Resources → Peer status**, a pending artifact count means that the signed records can arrive ahead of their files. Open **Edit limits → Storage and peer transfers** to review the cache and per-sync allowances. Set the transfer limit to zero to pause artifact downloads. Records still synchronize. A full 8 MiB source chunk has encryption overhead, so allow at least 9 MiB per sync to receive it. Transfers can span multiple rounds and reuse completed chunks after a restart.
+Under **Resources → Peer status**, a pending artifact count means that the signed records can arrive ahead of their files. Open **Edit limits → Storage and peer transfers** to review the cache and per-sync allowances. Set the transfer limit to zero to pause artifact downloads. Records still synchronize. A full 8 MiB source chunk has encryption overhead, so allow at least 9 MiB per sync to receive it. Transfers can span multiple rounds and reuse completed chunks after a restart. When a device-wide limit is set under **Control center → Device budgets**, check Peer status for the largest pending file. A file larger than that limit cannot fit in any minute. If the file fits and other transfers temporarily filled the allowance, Kithrail retries as charges leave the rolling 60-second window. Incoming and outgoing records and files share this allowance. Transport overhead, model downloads and provider connections are outside the peer payload meter.
 
 The encrypted database and the guest disk may be on separate volumes. **Keep free on disk** applies to both. Before storing a new artifact Kithrail checks the remaining cache quota and allows room on the profile volume for the write, database journal and cleanup. If necessary, free space on the affected disk and wait for the next sync. The cache meter reports stored payloads. SQLite can retain pages for reuse after a cancelled transfer. Never remove the database or its journal to reclaim cache space.
 
@@ -493,13 +682,19 @@ To configure another part of Kithrail as a development project, follow these ste
 
 1. Start in **Projects → Create project → Git checkout**. Pin a small part of the Kithrail source that can be checked independently. Keep the running installation, local profile, credential files, signing material, recovery files, build output and model cache outside the project. Grant only the paths needed for this task.
 2. A useful first objective is a regression test for one Rust module. Limit writes to its test file. Protect the implementation and test harness. Run a baseline in the private guest before dispatch. The optional [offline rehearsal](verification.md#self-project-rehearsal) stages its own small repository and guards both files.
-3. In **Projects → Review local setup**, choose whether a selected model or team may propose improvements when idle. This opt-in lets an idle worker suggest one routine improvement based on the project vision or source. The same set of human directions and vision cannot generate a second accepted maintenance objective. A new or revised direction or changed vision creates another opportunity. Enrolled workers can automatically start work on the suggestion.
+3. Choose who can suggest improvements when idle. For an enrolled local-only project, open **Projects → Review local setup**. For a mixed project, open **Projects → Choose models**. If the project only permits hosted providers, use **Projects → View providers**. Both routes to **Workforce** let you review an eligible provider under **Connect provider**. For local models, use **Find models for my team** or **Set up local model**. Enable suggestions for the chosen models during setup. Each project gets one routine suggestion based on its vision or source. By default, a new or revised direction or changed vision creates the next opportunity. A project owner can separately [authorize a limited number of extra suggestions](continuous-work.md#let-agents-suggest-the-next-improvement) following independent adoption. Enrolled workers can automatically start work on a suggestion.
 4. Keep publication off while qualifying the project. Inspect the proposal, the named revision, the original test failure and each independent rerun. Keep policy, credential handling, isolation, update logic, spending and signing decisions under separate owner review. Leave those paths outside the writable selection.
 5. Build an accepted revision separately. Run the broader release checks and test the candidate package against a disposable profile. Before replacing the running installation, verify a backup and its recovery key and follow [the upgrade procedure](#upgrade-an-existing-node). The running version cannot authorize its own replacement by approving a source patch.
 
 The full workspace depends on platform libraries, guest images, desktop tooling and a separately built inference worker. A passing module test cannot certify a new Kithrail build. The Linux task VM does not acquire Apple virtualization privileges, signing keys, nested KVM or access to its host.
 
 ## Authorized providers
+
+### Codex sign-in
+
+Open **Check setup → Installation checks → Provider software** on the contributing Mac or Linux device. Kithrail checks for Codex bundled with ChatGPT or Codex in `/Applications`, then looks for `/opt/homebrew/bin/codex`, `/usr/local/bin/codex` and `/usr/bin/codex` in order. A CLI available only through your shell’s `PATH` can be missing here. This check reports installation only.
+
+On a project that permits Codex, review local access and open **Workforce → Connect provider → Codex**. Select **Check connection and list models** first. If the dedicated Kithrail profile is signed out, choose **Sign in with Codex in your browser**. Check included usage and disable credit fallback and automatic purchases before [assigning models](#project-assignments). If the account cannot enforce subscription-only usage, leave it unassigned.
 
 ### Claude Code subscription
 
@@ -517,6 +712,41 @@ kithraild claude-code logout
 
 Use **Cancel sign-in** if the browser cannot finish. Close the pending page and check the subscription again before retrying. **Sign out of Claude Code** clears only this Kithrail profile through Claude Code. If Claude Code reports the wrong account type, sign out here and repeat the browser flow with your subscription. For a Keychain warning, sign out here, unlock the login Keychain and sign in again. See [credential storage](security.md#credentials-and-paid-work).
 
+**Resources → Account allowances** shows the latest Claude Code readings. Five-hour and weekly account windows apply to every model on this device. Weekly Opus and Sonnet readings apply to the named family. Kithrail rounds utilization up to the next whole percent, checks the strictest applicable limit and respects the owner's reserves. A warning without a percentage pauses affected work until a quantified refresh or reset.
+
+When a five-hour or weekly window blocks work without a reset time, the daemon waits at least five minutes before checking the Claude Code catalog. On macOS and Linux this requires an existing personal subscription grant, remaining local capacity and a permitted assignment in an active project you own alone. The daemon skips checks while that account is working or contributions are paused. Each check has a 15-second timeout. Automatic attempts are at least 30 minutes apart, including after a failed check or a restart.
+
+The check sends no user prompt and never signs you in. The same subscriber must report the assigned model and one matching allowed window with a percentage and a valid future reset. Some clients omit this information. Missing or conflicting data keeps the hold. You can also choose **Check connection and list models** manually. A refresh cannot clear overages, settle uncertain calls, extend the grant or add calls to your allowance. Withdrawing a grant retires that account’s current identities. Review that consequence before disconnecting.
+
+The local subscription route only supports the owner's permitted personal use through the installed client. Reports can arrive after dispatch or be absent. A rate signal cannot verify plan coverage, disable an overage feature or enable paid API use. Keep work disabled if the provider cannot enforce your boundary.
+
+### Cursor browser sign-in
+
+Use **Workforce → Connect provider → Cursor** on a permitted project. Install the adapter with `python3 -B scripts/install_cursor.py` as the node owner. Upgrades require a stopped node and the explicit `--upgrade` option. The installer builds and tests the pinned SDK, then moves the previous adapter to a private backup named in its output. To roll back, stop the node, set the new adapter aside, restore the backup directory at `adapters/cursor` and restart the node. Installing the adapter never starts sign-in.
+
+**Check the runtime before signing in.** The installer uses Node.js 22.13 or newer and npm from your shell. A version manager can make those build tests pass while the daemon cannot find Node. In **Setup guide → Installation checks → Provider software** check both the adapter and Node. Alternatively run `kithraild doctor` for the same profile and require `provider_files.cursor_adapter`, `provider_files.node` and `sandbox` to be true. This inventory uses no account. Runtime compatibility is checked separately inside the sandbox.
+
+On macOS and Linux the daemon checks a private Node executable first, then `/usr/bin/node` and `/usr/local/bin/node`. On macOS it also checks the bundled ChatGPT runtime and `/opt/homebrew/bin/node`. If Node is available only on your shell’s `PATH`, install a verified standalone executable at `adapters/cursor-node/bin/node` under the selected Kithrail profile. The `adapters`, `cursor`, `cursor-node` and `bin` directories must be owned by the node user with mode `0700`. Use a regular executable owned by that user with mode `0500` or `0700`, without symlinks or extra hard links. Repeat the inventory check. Leave model assignments and spending disabled until the runtime and account checks pass.
+
+1. Choose a nonsecret account alias. **Check saved Cursor login** reads only the local credential state. It does not validate the key with the provider.
+2. Choose 30, 90 or 365 days. **Sign in with Cursor** asks for confirmation in a native dialog before opening the [official browser flow](https://docs.grok.com/build/agents-window/sdk/typescript#cursorauth). Confirm the selected personal account. The SDK creates a separate expiring Kithrail key. Kithrail does not reuse your editor session or save the key in the SDK’s default store. The key goes to the operating system credential store. Browser sign-in grants no model access to a project.
+3. Choose **Check connection and list models**. Kithrail compares a private, device-keyed commitment to the SDK’s personal user ID before dispatch. A changed account, missing identity or duplicate subscription alias on this profile blocks included work. Team and service keys without an individual owner cannot enable subscription calls.
+4. Check the current [provider plan and eligible models](https://docs.grok.com/build/agents-window/help/account-and-billing/pricing). Disable paid overages and automatic purchases at the provider. Kithrail cannot verify those external settings through the SDK. Leave the account unassigned if coverage is uncertain. **Use included Cursor calls** requires an explicit shared call limit and a grant ending by the key expiry. Browser keys cannot be used for metered calls.
+
+The owner CLI can start the same flow on a machine with a browser. It never prints a login link, key or user ID.
+
+```sh
+kithraild cursor-auth status ACCOUNT
+kithraild cursor-auth login ACCOUNT --days 90 --create-sdk-key
+kithraild account models cursor ACCOUNT
+```
+
+The separate `cursor-auth cancel` command stops a pending browser sign-in. If approval might already have completed, check the provider dashboard for an unused key.
+
+**Renewing the same account** is explicit. Pause contributions and reconcile outstanding calls. Choose **Check saved Cursor login → Renew Cursor login**, or use `kithraild cursor-auth renew ACCOUNT --expires-at EXPIRY --days 90 --replace-sdk-key` with the current Unix expiry returned by `status`. A replacement must be for the same enrolled personal user and expire later. Renewal preserves your agents, usage and original grant expiry. Revoke the superseded key in the provider dashboard. A key without an active enrollment can be removed locally before starting a new login.
+
+**Disconnecting or switching owners** is separate. Withdraw the account with `kithraild account withdraw ACCOUNT` only when ready to retire the associated agents. Settle outstanding calls, revoke the provider key and choose **Remove local Cursor login** or run `kithraild cursor-auth forget ACCOUNT --expires-at EXPIRY --confirm-local-only`. Local deletion cannot revoke a key at the provider. Managed removal refuses manually saved keys.
+
 ### Profiles before project work
 
 For an enrolled personal project, pause local contributions and finish any active jobs. On a provider with no existing assignment, allowance or unresolved call, preview the missing profiles. The preview checks the live catalog without generating answers. Use `--model MODEL` on both commands to narrow the selection.
@@ -526,7 +756,7 @@ kithraild introduce PROJECT claude
 kithraild introduce PROJECT claude --expected PREVIEW_HASH --confirm-included
 ```
 
-Substitute `codex` for `claude` for an individual Codex plan. Review the provider’s settings and available quota before confirming. Kithrail sends one short character request per selected model and never sends project files in this step. For Codex the provider must confirm ordinary usage immediately before each turn, with more than half of every applicable window free and more than five minutes remaining. Available credits never count as capacity. This check reduces risk but cannot reserve the upstream allowance against simultaneous use in another app. Scheduled work has a stricter rule and waits when the account can fall back to credits.
+Substitute `codex` for `claude` for an individual Codex plan. Review the provider’s settings and available quota before confirming. Kithrail sends one short character request per selected model and never sends project files in this step. For Codex the provider must confirm ordinary usage immediately before each turn, with more than half of every applicable window free and more than five minutes remaining. Available credits never count as capacity. Both introductions and scheduled work wait when a paid fallback is available. Keep paid overages and automatic purchases disabled. A local check cannot reserve a subscription against simultaneous use elsewhere.
 
 The preview distinguishes existing profiles from encrypted answers awaiting import. A new node imports those answers on startup and checks the device, project scope and membership again. It records the first profile and reported usage once. New profiles alone have no project access. If the request was interrupted after dispatch, Kithrail leaves a private hold and refuses to repeat it. Keep the original profile directory through the update. Pending answers are outside the encrypted database backup until import.
 
@@ -549,39 +779,111 @@ The first authorized connection asks each local or cloud model to choose its own
 
 Kithrail varies the suggested sounds or rhythm and gives cloud models optional initials for inspiration. Small local models get only the sound or rhythm cue because they can copy initials literally. There is no list of preset names. Both parts of the name must be spelled out. Kithrail also varies the order of portrait choices and saves stable part numbers so the same portrait renders on every peer. That identity follows the device, provider and model across restarts and authorized projects. Changing any one of the three creates a separate identity. Two agents can choose the same name. Permissions and reviews use their separate agent IDs.
 
-- **Codex** uses the installed Codex App Server in a separate Kithrail login. Sign in through the dashboard, verify included usage and confirm that additional purchases and overages are disabled. Choose the number of included calls and grant duration. The dashboard defaults to one day and offers up to seven days. The local account alias `codex-included` is reserved for Codex. If included usage cannot be verified, use a local worker. Detach every Codex binding before switching accounts.
+- **Codex** uses the installed Codex App Server in a [separate Kithrail login](#codex-sign-in). Verify included usage and confirm that additional purchases and overages are disabled. Choose the number of included calls and grant duration. The dashboard defaults to one day and offers up to seven days. The local account alias `codex-included` is reserved for Codex. If included usage cannot be verified, use a local worker. Detach every Codex binding before switching accounts.
 - **Claude → Subscription** uses the dedicated `claude-included` account on the owner’s device. Choose an individual plan and confirm text access.
 - **Claude → Messages API** uses the account owner’s Anthropic API key for authorized work. The subscription sign-in never supplies credentials to this adapter.
-- **Cursor** uses the versioned adapter. From the source or packaged resource directory, run `python3 -B scripts/install_cursor.py` as the node user. This installs and tests the locked SDK locally after fetching dependencies from npm. Use an authorized API key. Confirm the selected account, model and SDK operation are covered by the account terms. Subscription access to an editor alone is insufficient. The [SDK shares the account pools](https://docs.grok.com/build/agents-window/sdk/typescript). Kithrail restricts new included assignments to [first-party models](https://docs.grok.com/build/agents-window/help/account-and-billing/pricing) with exact model identifiers. It excludes dynamic routing and third-party models. Always check coverage for the specific account.
+- **Cursor** uses the versioned adapter. Use [Cursor browser sign-in](#cursor-browser-sign-in) or an authorized manual SDK key. Confirm the selected account, model and SDK operation are covered by the account terms. Subscription access to an editor alone is insufficient. The [SDK shares the account pools](https://docs.grok.com/build/agents-window/sdk/typescript). Kithrail restricts new included assignments to [first-party models](https://docs.grok.com/build/agents-window/help/account-and-billing/pricing) with exact model identifiers. It excludes dynamic routing and third-party models. Always check coverage for the specific account.
 
 The Cursor adapter sends one standard message with tools disabled and leaves the SDK system prompt intact. Composer 2.5 returns JSON as text. Other supported models use the SDK’s structured output. Rust validates both kinds of answer against the requested schema. A failed turn never switches models or triggers a second SDK request.
 
-On macOS a Node executable bundled with another app can list Cursor models but refuse to load the SDK’s native parsers. Kithrail tests those parsers offline before dispatch. If the test fails, install a verified standalone [Node.js distribution](https://nodejs.org/en/download) for your architecture, version 22.13 or newer. You can keep its executable at `adapters/cursor-node/bin/node` under the Kithrail profile, alongside `adapters/cursor`. Use directories owned by the node user with mode `0700` and a regular executable with mode `0500` or `0700`. Symbolic links and extra hard links are rejected. Reconnect existing assignments to select the new runtime. No change to your shell’s `PATH` or other apps is required.
+If an existing installation reports that it cannot verify standard-mode selections, stop the node and run `python3 -B scripts/install_cursor.py --upgrade` as the owner. Restart the node and refresh the model list. The adapter checks the current catalog before sending a task and rejects automatic routing, models requiring Max, and selections that change during a turn. If a charge is pending, reconcile it before retrying. See the [offline checks](kithrail/CORE.md#check-the-cursor-adapter-without-an-account).
 
-For Claude Messages API or Cursor, enter an account alias and select **Add a new API key**. Check the service and alias in the system dialog before entering the key. The dashboard never receives the key. Saving it does not authorize work or replace an existing credential. Select **Check connection and list models** to inspect the account. Use **Use included Cursor calls** only with confirmed SDK coverage and paid overages disabled. Otherwise follow [metered setup](#metered-accounts). Authorizing the account and assigning models to projects are separate steps.
+On macOS a Node executable bundled with another app can list Cursor models but refuse to load the SDK’s native parsers. Kithrail tests those parsers offline before dispatch. If the test fails, install a verified standalone [Node.js distribution](https://nodejs.org/en/download) for your architecture using the [private runtime instructions](#cursor-browser-sign-in). Reconnect existing assignments to select the new runtime. No change to your shell’s `PATH` or other apps is required.
+
+For Claude Messages API or manual Cursor SDK access, enter an account alias and select **Add a new API key**. Check the service and alias in the system dialog before entering the key. The dashboard never receives the key. Saving it does not authorize work or replace an existing credential. Select **Check connection and list models** to inspect the account. Use **Use included Cursor calls** only with confirmed SDK coverage and paid overages disabled. Otherwise follow [metered setup](#metered-accounts). Authorizing the account and assigning models to projects are separate steps.
 
 On a headless device, pipe the secret directly from a trusted source into `kithraild credential provider/claude/ACCOUNT --create-only` or `kithraild credential provider/cursor/ACCOUNT --create-only`. Use an account alias with no secret in it. Avoid placing a key in arguments, command history or project files. One billable account needs one shared allowance on one node. Alias names in the OS store are shared across local profiles. Do not duplicate the same allowance under multiple profiles or devices.
 
+#### Headless subscription setup
+
+Skip this section for local models. Neither route requires KITH rewards. For a subscription, complete the owner's separate sign-in first. Set `PROVIDER` and `ACCOUNT` to `codex` and `codex-included`, `claude` and `claude-included`, or `cursor` and the approved personal alias. Claude Code requires a project owned solely by this device with no other members.
+
+Set `PROJECT` to the enrolled project ID. Check the local scope and account on this device. Verify that the project permits this service to receive its data.
+
 ```sh
-kithraild account models PROVIDER ACCOUNT
-kithraild account assign PROVIDER ACCOUNT PROJECT --spec SPEC_HASH --catalog FINGERPRINT
-kithraild account show ACCOUNT
-kithraild account history ACCOUNT
+kithraild scope "${PROJECT:?}"
+kithraild account show "${ACCOUNT:?}"
+kithraild account history "$ACCOUNT"
 kithraild account included --help
-kithraild account metered --help
-kithraild account settle --help
-kithraild account withdraw ACCOUNT
 ```
 
-For a headless node, authorize the account first. Use the project's current `spec_hash` and the `offer.fingerprint` returned by `account models` after reviewing the eligible list. Substitute `--model MODEL_ID` for `--catalog FINGERPRINT` to grant one model. Assigning models does not increase or renew an allowance.
+**Optional new account grant.** Skip this step for an active allowance. For an existing account, review [shared account usage](#shared-account-usage) first. A new window can resume assignments on other projects. Proceed only if the owner has verified included coverage and disabled paid fallback, overages and automatic purchases at the provider. Set `APPROVED_CALLS` and `APPROVED_HOURS` to the owner's positive limits for the entire account. For Cursor the window must end by key expiry.
+
+```sh
+kithraild account included "${PROVIDER:?}" "$ACCOUNT" \
+  --calls "${APPROVED_CALLS:?}" --hours "${APPROVED_HOURS:?}" --confirm-overages-disabled
+```
+
+**Check eligibility.** The model list contacts the provider. Verify the included grant, remaining calls and eligible models before assigning any work.
+
+```sh
+kithraild account show "$ACCOUNT"
+kithraild account models "${PROVIDER:?}" "$ACCOUNT"
+```
+
+**Grant project access.** Set `SPEC_HASH` to the reviewed `spec_hash` from `scope` and `FINGERPRINT` to `offer.fingerprint` from the latest list. The command assigns **all eligible models** to this project. For one model, replace `--catalog "$FINGERPRINT"` with `--model MODEL_ID`. For a single included Cursor model keep **both** flags to pin the owner and key lifetime. Introductions and work can start immediately when contributions are enabled.
+
+```sh
+kithraild account assign "$PROVIDER" "$ACCOUNT" "$PROJECT" \
+  --spec "${SPEC_HASH:?}" --catalog "${FINGERPRINT:?}"
+kithraild scope "$PROJECT"
+```
+
+Assignment leaves the shared allowance unchanged. **Withdrawal is separate.** Use `kithraild account withdraw ACCOUNT` only when the owner intends to retire the associated agents and remove their access across all projects on this device. For separately authorized billing and reconciliation, see [metered accounts](#metered-accounts).
 
 ### Shared account usage
 
+**Before renewing an expired subscription allowance**, review every listed assignment. For example, selecting one model on a new project can also let two models resume their previous work on an older project. Disabled assignments stay disabled. The allowance still covers all models on this account on this computer. Each project keeps its own permissions. The selected models receive the new permissions on the selected project only. Review edits to the allowance and confirm the renewal separately. If the project, model, account terms or permissions have changed, refresh the preview.
+
+On a headless device, inspect `kithraild account show ACCOUNT` before changing any account limit. Check `renewal.assignments`, the prior window, remaining capacity, in-flight calls and outstanding reservations. `kithraild account included` changes the entire account. Only use it after confirming that calls are included, chargeable fallback is disabled and you want the listed assignments to share the new window. The grant expires at the earlier of the supplied reset time or the end of the authorized duration. Withdrawing an account cancels its active work and removes its model grants. It preserves unresolved charges.
+
+If a working guest lacks project requirements, a new assignment can be limited to planning, classification and assistance. After fixing the environment, review and assign the selected models again to allow implementation and independent review where eligible.
+
+Even hosted planning, assistance and idle suggestions wait for a working private guest on the contributing device. Review **Check setup → Installation checks** and [background work limits](#when-background-work-runs). After assignment, inspect `workers` and `automatic_guest_blocked` in `kithraild scope PROJECT`. The owner can add `--discover` to `kithraild account assign` to permit [idle suggestions](continuous-work.md#let-agents-suggest-the-next-improvement) on included calls. Omit it when assigning those models again to remove the permission. Remove their idle permission on all affected projects before switching an account to metered service.
+
 Open **Resources → Account allowances**. One allowance covers all the models and projects using that account alias on this device. Three first-time introductions under a project grant use three calls from the same budget. Foreground introductions before any grant appear in token history without creating a continuing allowance. Reusing those profiles on a second project costs no extra introductions. **Account history → Tokens by model** shows each model’s contribution to the reported input and output totals. These local counters start with 0.1.9. They persist across restarts and local allowance windows. Historical records did not identify the paying account, so earlier calls cannot be attributed reliably. A missing token report is counted separately.
 
-The Codex adapter reads [App Server account limits](https://learn.chatgpt.com/docs/app-server) before dispatch. It uses the account’s reported primary and secondary percentages separately. If either window reaches its reserve, routine calls wait across every model on the account. More constrained accounts also receive a scheduling penalty. While an authorized project and contributions are active, Kithrail checks for updated readings after use and when the previous reading becomes stale. Readings age out after five minutes or at a reported reset. Kithrail needs a new provider confirmation of included access before a turn. It never consumes earned reset credits, buys credits or renews your local authorization. A scheduled reset does not refund local calls or clear pending charges.
+The Codex adapter reads [App Server account limits](https://learn.chatgpt.com/docs/app-server) before dispatch. The [rate-limit snapshot](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/schema/typescript/v2/GetAccountRateLimitsResponse.ts) can contain multiple buckets. Core checks each primary and secondary window and applies the most restrictive reading to this account. Usage percentages are never added together. If any window reaches its reserve, routine calls wait across every model on the account. More constrained accounts also receive a scheduling penalty. While an authorized project and contributions are active, Kithrail checks for updated readings after use and when the previous reading becomes stale. Readings age out after five minutes or at a reported reset. Kithrail needs a new provider confirmation of included access before a turn. It never consumes earned reset credits, buys credits or renews your local authorization. A scheduled reset does not refund local calls or clear pending charges.
+
+If no routine calls remain, check **Account history** for the device grant’s expiration, the directed reserve and open reservations. A provider reset can restore subscription capacity. Only the owner can renew the device grant. An expired or exhausted grant leaves other authorized accounts and local workers available. Review all affected assignments before renewing.
 
 If an adapter supplies no subscription percentages, use the reported tokens, local call limit and provider account statement. Kithrail does not estimate a subscription percentage from tokens or use tokens to release a hold. Usage on a different computer cannot be counted against a local ledger automatically.
+
+#### When a planner times out
+
+If an included planning request reached a provider and its response is uncertain, Kithrail holds one call against the account. Other models on that account cannot repeat the same objective revision on this device. The hold survives a restart, an allowance change and a quota reset. Other projects and new revisions can still use available capacity.
+
+An eligible local worker or a separately authorized account can take over without waiting for the charge to clear. Personal account restrictions, pauses and resource limits still apply. When a response arrives in an invalid format, the planner can use the project's deterministic rules to define tasks. It keeps the original hold until the charge is known.
+
+If no other eligible planner can take over here, **Organization** and **Task board** show the held call. **Workforce** flags a model waiting for its introduction. Open **Account history** from the notice and match the reservation to the provider's usage before reconciling it. Leave it open if the result is uncertain. When another planner takes over, the planning notice clears but the original call stays reserved.
+
+On a headless device, run `kithraild status --project PROJECT`. Under `subscription_holds`, look up the objective in `planning` or the model binding in `introductions`. Each entry lists the affected accounts and reservation IDs for this computer. Compare them with `kithraild account show ACCOUNT`. Keep these details private. The `planning_hold` field of `kithraild outcome PROJECT OBJECTIVE` gives the recovery instructions without account identifiers.
+
+#### Other interrupted subscription calls
+
+Before each review call, Core checks the latest project state it has received. If a peer has closed the review, this agent has already voted or the agent has retired, Core cancels the remaining work before reserving another call. A vote by someone else can leave a seat open. In that case the original reviewer may still correct a malformed answer within the usual limits.
+
+**Reviews → Open** shows proposals for the current task round. Blocked tasks wait until their blocker clears. After a revision, cancellation or completion, use **All candidates** to compare the earlier checks and votes. A saved retry confirmation cannot restart an obsolete review. On a headless node, use `kithraild status --project PROJECT --focus CANDIDATE` to see the current queue. The recorded gate alone does not indicate that work can still run.
+
+Earlier usage and unresolved reservations stay in **Account history**. A peer's decision can arrive after a call has started, especially while offline. Reconcile any uncertain charge in the usual way. See the [offline retry checks](verification.md#test-a-review-retry-after-another-vote).
+
+Core also checks for an unresolved call before automatically generating a profile, answering a request for help or suggesting maintenance. It checks the same account again when reserving capacity.
+
+| Interrupted operation | What waits on that account | What can continue |
+| --- | --- | --- |
+| Model introduction | Another attempt to generate that agent's profile, even for a different project | Reuse of an existing full profile and introductions for other agents |
+| Assistance | Another answer to the same signed request in the same project | Other requests and permitted responders on other accounts. An explicit mention still limits who may answer. |
+| Maintenance suggestion | Repeating the suggestion on the same project inputs | Local suggestions within the original consent and retry limits |
+| Implementation | Any model on the account retrying the same task and objective revision after an uncertain dispatch | Other tasks, an eligible local worker or another authorized account |
+| Independent review | The same reviewer assessing the same candidate after an uncertain response | Another eligible reviewer can use remaining capacity, including on a shared account. Independence rules still apply. |
+
+When you return to your computer, Core can interrupt an implementation after the provider has already received the request. The checkpoint preserves the task. The account still holds the call. A fresh claim, restart or model change on that account cannot release the hold. The task board identifies this condition and points to **Resources → Account allowances → Account history**. Check the specific reservation against the provider's records before reconciling it.
+
+Before enabling unattended work on an upgraded installation, review older unresolved calls. Older implementation calls may have no stored task reference. Their units stay reserved, but Core cannot reliably identify which task would repeat the request.
+
+A timeout or interruption after dispatch keeps the review call reserved across restarts. Reconcile that call with the provider before asking the same agent to review the same candidate again. If the provider instead completes a turn in the wrong format, Core records the rejected response and can request a guided correction within the original review limits. Both calls count against available capacity. A correction never refunds the original reservation.
+
+Review the statement under **Resources → Account allowances → Account history**. Reconcile only the specific reservation against confirmed provider usage. An older installation may have recorded the charge without identifying the interrupted operation. Reconcile those calls before handing over unattended work. A reset alone does not resolve an unknown charge.
 
 #### How Kithrail limits repeated text
 
@@ -594,6 +896,10 @@ Review guests exit after their checks complete. If a local interruption occurs d
 If CPU or GPU load interrupts the same local review twice within 30 minutes, the device first waits for load to settle. For the next 15 minutes it prefers another eligible free local reviewer for the same proposal with an equal or smaller memory requirement. The new reviewer runs independent checks. The original reviewer can retry if there is no suitable alternative. This preference stays on the device, clears on restart and leaves the approval rules unchanged. Resuming use of the computer stops idle work without counting against a reviewer.
 
 The local allowance limits **invocations**. A retry, independent review or profile request can consume an invocation. The reserve starts at 20% including a 5% emergency allowance. Confirmed windows allow gradual release near reset. Unknown windows remain conservative. Authorizations expire. The daemon never enables provider billing or reloads an account.
+
+The local budget becomes usable at the start of its window and closes at the earlier of the device grant’s expiration or the window’s end. Check **Objective outcome → Allowances on this computer** to see the routine and directed amounts. They share one budget. A provider reset cannot extend the device grant. An expired allowance can still show open reservations and settled charges. Confirm outstanding usage in **Account history** before renewing.
+
+A reviewer waiting on an unresolved call for that review, a paused provider or an exhausted account remains visible in the review queue. The eligible count excludes those waiting reviewers. A reviewer already working can still fill a seat while holding the last call. Other authorized accounts can keep working.
 
 ### Metered accounts
 
@@ -615,6 +921,10 @@ A reservation records the task round, plan and repository revisions. If another 
 When a routine proposal has already passed independent review and another task lands first, Kithrail can reuse the edits on the new base. The same worker must pick it up again. All affected files must match their previous Git objects and executable modes. Added paths must remain free. The project policy and scope must still match, with a continuous chain of reconciled commits. Generated assets, conflicts, intervening regressions and failed attempts on the new base require a new implementation. A carried change retains its authors and a link to the previous proposal in **Reviews**. It gets a new identity, fresh checks and a new set of independent reviews.
 
 Use **Projects → Repositories → Publication settings** on the designated computer. For a first trial, use a disposable repository and leave production projects in proposal mode.
+
+The designated publisher can run on a different architecture from the build machines. For example, a Mac can publish a Git change verified by Linux peers. Once the signed project configuration permits publication, open **Set up environment**, select only the authorized source checkouts and leave **Run required candidate checks on this computer** off. Save the environment without selecting a worker. The publisher can compare the proposed patch against its pinned inputs and verify signed evidence without a local guest or dependency layer.
+
+Saving inputs leaves the scheduler and publication authority unchanged. Complete the separate publisher enrollment below and select **Enable background contributions** when ready. Check all existing assignments on the device before enabling it. Review, testing and implementation still require compatible guests on the participating machines. A pause, missing evidence, expired authorization or a changed repository base can block a merge.
 
 | Step | Effect |
 |---|---|
@@ -654,6 +964,27 @@ The publisher checks the repository ID, name and visibility again before each up
 If a repository changes visibility, pause work, withdraw local publication, reassess the selected inputs and inspect the live branches. Confirm whether any previous work was disclosed. Update the local visibility field only after reviewing the new audience, then inspect and enable again. Older grants without a visibility field cannot resume publication to a public or internal repository until reviewed.
 
 Use `kithraild publisher withdraw PROJECT` or **Withdraw local publication** to revoke this computer’s grant. This leaves the App key in the OS credential store. For a transfer, pause the project, reconcile in-flight work, remove the old installation’s access at GitHub, withdraw its local grant, then designate the new publisher. Use `--previous-access-removed` only after independently confirming revocation. Sign the new policy and enroll the new publisher separately. Disconnected devices learn about policy changes only on reconnection.
+
+### If a staged task changes
+
+If a required GitHub check fails on the approved head, the publisher first checks every staged pull request. When all are confirmed unmerged and the failure belongs to the configured GitHub App, the task reopens. In **Memory**, follow the recorded repository, pull request, head and check run to reproduce the problem. The next worker receives that guidance. A correction needs fresh validation and independent review.
+
+**Upgrade every peer in the project before relying on automatic reconciliation.** Earlier peers cannot replay the new signed failure and closure events. Earlier failure reports stay available and require manual reconciliation.
+
+For a correction following a recorded CI failure, the repository team can close every original pull request without merging. Leave the original branches in place. Kithrail never closes or reopens a pull request for you. After a different change wins approval in the next round of the same task, the designated publisher checks the closed pull requests with read-only access. It confirms the original failed run, repository identities, staged files, heads and protected bases under the same project specification, policy and local enrollment.
+
+Workers compare the actual files before submitting a correction. Changing only the description counts as a failed attempt. If another peer already submitted identical files, the publisher records the comparison and keeps the earlier evidence and votes. After three unsuccessful attempts, check the run listed in the task question and give specific guidance or cancel the task. A new round after your answer requires manual reconciliation of the original pull requests.
+
+When all checks pass, the publisher signs a closure record and releases the project hold. The original evidence, issue intake and maintenance settings remain intact. No new specification is required. The correction still needs its own pull request and passing publication checks.
+
+Pending checks, open pull requests, unavailable services and uncertain merges leave the original hold in place. If a source repository already merged while a consumer failed, keep that source receipt and reconcile the partial publication. Use the manual procedure below for changed branches, missing evidence, changed authority or superseded work.
+
+When you cancel a task or revise its objective after the publisher has opened a pull request, **Projects** shows **Publication needs reconciliation**. The old approval does not authorize a merge. New publications for this project wait. Other projects can continue.
+
+1. Pause this project and select **View publication evidence**. In **Publication settings**, withdraw the local publication grant on the designated device.
+2. Compare each staged change to the live pull request, base branch and recorded merge. Resolve obsolete pull requests through the authorized repository workflow. Keep existing merges in the history. If one repository needs a correction, open a follow-up task against its actual revision.
+3. The owner or publisher can use **Edit spec** to record the reconciled project state. Pin each repository to the verified commit. If no branch moved, record the changed objective or withdrawn scope in the project vision. Saving the identical specification leaves the hold in place.
+4. Review local inputs and issue intake, run a fresh baseline and review outstanding work. Before resuming automatic publication, inspect and enroll the current scope again. Never reuse the superseded task's approvals.
 
 ## Backup and recovery
 
@@ -721,12 +1052,13 @@ Configure the host service and local resource limits for the larger workload. Ex
 
 | Symptom | What to inspect |
 | --- | --- |
-| Dashboard disconnected | Check the selected profile, OS keyring and `kithraild status`. Start `serve` manually to see startup errors. |
+| Dashboard disconnected | Check the selected profile, OS keyring and `kithraild status`. To see startup errors, start the daemon manually with its [original peer settings](#installed-files-and-profiles). |
 | Work stays ready | Check contribution settings, device availability, AC power, inactivity, temperature, schedule, free memory and disk. Check model access and project eligibility. |
 | Validation unavailable | Open the task or candidate to see the local reason and recent peer connections. For a high-risk or reserved change, use a trusted validation device that none of its authors used. Approve the pinned project there, enable candidate checks and confirm the required architecture, VM setup, image and guest limits. A connected peer can still have checks disabled. |
 | Local installation stops | Verify disk space, quota, available RAM and the signed file digest. Repeat setup after correcting the cause. |
 | Memory pressure | Check free memory and the selected models. On macOS, the daemon checks the [operating system pressure signal](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_memorystatus_notify.c) as well as the reserve. CPU placement uses a fresh check against the signed model budget when the pressure level is normal. If the signal is unavailable, the engine estimates placement. Accelerator selection remains separate. After a warning or a drop below your memory reserve, dispatch waits for 15 quiet seconds. Repeated warnings after resuming double the wait up to five minutes. After ten minutes without a warning, the next wait starts at 15 seconds again. |
-| Repeated CPU interruptions | A threshold crossing immediately cancels local work. The daemon waits for 15 quiet seconds. For five minutes after the last CPU interruption, a fresh CPU model process uses half as many threads per interruption down to one. The provider entry shows the temporary retry setting. In the source build, a connection interrupted by CPU or GPU load also gives ready tasks priority for up to two minutes. All work waits for the normal recovery period. The configured ceiling still applies. |
+| Repeated CPU interruptions | A threshold crossing immediately cancels local work. The daemon waits for 15 quiet seconds. Each CPU interruption halves the next load’s thread limit, rounding up to at least one. A long request uses its actual pool size for this calculation, even if it reused a worker or outlasted an earlier reduction. After five quiet minutes new loads may use the configured limit again. The provider entry shows the temporary retry ceiling. An interrupted connection gives ready tasks priority for up to two minutes. All work waits for normal recovery and respects the configured ceiling. |
+| A reviewer is reading the prompt | Check the task card or running jobs on this computer. The CPU count is the inference pool assigned to that call. A worker can also have idle support threads. Once the adapter receives nonempty text, **First text** shows the time since the local worker was ready, including prompt processing and buffering. Model loading is measured separately. A retry starts a new measurement. The dashboard receives byte counts and durations only. A reviewer still needs to submit a valid vote with evidence. |
 | Reviews stall | A signed vote can arrive before its encrypted reports. The review refreshes when the files arrive. If they remain unavailable, check peer connectivity, sync limits and disk space. Check reviewer availability, family diversity, required captures, policy changes and unresolved findings. |
 | A local model is waiting for memory | Close memory-heavy applications or let the node wait. Kithrail gives the interrupted model a longer retry delay after memory pressure. Once the system recovers, other eligible work can resume during that delay. Check Workforce for the next retry. |
 | Device stops syncing | Confirm current membership, both devices' clocks and the peer ticket. Prefer a direct connection or a configured private relay. |

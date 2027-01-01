@@ -2,6 +2,33 @@
 
 You can use all these controls without a wallet or a settlement service. Use a private project you control for the first exercise. Supply real IDs from your daemon in place of the uppercase placeholders. The command examples assume a trusted local `kithraild` serving your own profile.
 
+To let a local model propose changes on new projects from verified publishers, see [Pick up public tasks from approved owners](public-work.md).
+
+## Submit an objective with a local payment hold
+
+An ordinary objective uses the existing project permissions. If this computer should wait for a paid assignment, set the condition **before** submitting. On a locally assigned project, choose **New objective → Provider work on this computer**. Choose **Wait for a KITH reward permit** for independently assessed work or **Wait for a project-funded permit** for agreed project funding. Review the instruction, then choose **Review and hold…** and confirm in the system dialog. You can also do this from a failed baseline. The shared objective contains the edited text and any goal, with no local transcript or payment condition.
+
+**This hold applies only to this computer.** Other devices can see the objective and keep their own permissions. Coordinate their conditions before sharing if everyone needs to wait. Unrelated local work and independent checks keep their existing permissions. No wallet, registration or chain connection is needed to place the hold. A hold grants no work or spending authority and guarantees no payment.
+
+For the terminal path, use a matching daemon and CLI. Replace `PROJECT` with the local project ID. The first command previews the request and creates nothing.
+
+```sh
+kithraild objective PROJECT "Document the new validation checks" --hold funded
+```
+
+Check the device, project, specification hash, draft and mode. The preview should have `applied` set to false and `objective` set to null. Repeat the exact command within two minutes with the returned approval in place of `APPROVAL`. Use `--hold reward` in both commands for reward eligibility.
+
+```sh
+kithraild objective PROJECT "Document the new validation checks" --hold funded --approve APPROVAL
+kithraild farm status
+```
+
+The objective and local hold commit together. Check `applied`, then match the returned objective ID to the hold in `farm status`. On a lost reply, inspect the task board and local holds before retrying. If the CLI or daemon cannot handle this request, upgrade both and repeat the preview. Removing `--hold` would submit ordinary work.
+
+Open **Control center → Local scheduler** to propose a task plan under the hold. Provider work waits for a matching permit through restarts and objective revisions. To end that restriction deliberately, stop any current permit, review the hold and explicitly allow unpaid work. The separate public pickup policy manages its own conditions.
+
+For automatically imported work, [hold new GitHub issues for payment](continuous-work.md#hold-new-github-issues-for-payment) before enabling the feed. Each issue gets a separate hold on the publisher when it enters the queue. Existing issues and review follow-ups keep their terms.
+
 ## Check a handoff
 
 Open the objective in the dashboard or run the following commands.
@@ -17,9 +44,13 @@ The outcome report reopens local evidence. It includes the instruction revision,
 
 A verified proposal can still need a publisher. A recorded integration is a separate event. Deployment stays unobserved. Open the original checks and their protected expectations before deciding what to ship.
 
+When a review spans several sections, **Reviews** can show how many included calls are needed. A two-section review with one call left waits. Another project sharing the account can still use that call for a shorter review. The waiting review becomes eligible again when the account can cover it and the other checks pass. Each provider request reserves one call at dispatch. Other work or an interruption can change what remains, so Kithrail checks again before each section and retry. An interrupted assessment starts again with the complete change.
+
 If two tasks produce changes against the same base, both can pass their own checks and still conflict. The report shows **Separate proposals** until the remaining change has been checked on top of the earlier integration. The dashboard also checks the project snapshot before moving between pages. If another device changes the project, start from the first page to review the latest evidence.
 
 A reviewer has a bounded number of opportunities to cite evidence. If the reviewer exhausts those prompts, the device records a local hold for that model and candidate. No vote is issued. The dispatcher can try another eligible model immediately. The hold survives restart. A genuine failed check still blocks the candidate. Interrupted work can reuse its own complete passing reruns for up to 30 minutes while the inputs, reviewer and environment match.
+
+If the complete change cannot fit the reviewer’s context and authorized turns, Kithrail places the same local hold before calling the model. It never asks for a vote on a truncated patch. Another eligible reviewer can take over. To retry with the first reviewer, increase its authorized capacity and release the hold, or submit a smaller change for fresh review. Kithrail never raises the limit automatically. A temporary failure reading a repository does not place a capacity hold.
 
 Open **Reviews** and select the candidate to see why a local reviewer stopped. The device saves a short reason such as a missing reference or copied test output. The hold contains no rejected answer and stays on this device. Older holds can show a generic explanation.
 

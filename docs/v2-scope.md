@@ -1,6 +1,6 @@
 # Kithrail v2 scope
 
-**Status · Proposal for after v1.** This document records product direction. It adds no requirements to the [v1 release gates](verification.md#stable-release-gates). The mobile apps, personal accounts, public directory and rewards described here are future work.
+**Status · Product direction with an active mobile side objective.** The [v1 release gates](verification.md#stable-release-gates) remain separate. The iOS and Android work includes on-device agents, peer collaboration and private Kithrail Network verification. The wider public directory and account proposals remain future work.
 
 ## The experience we want
 
@@ -27,6 +27,8 @@ Adopting an existing v1 installation should preserve its device key, signed hist
 [Matrix cross-signing](https://spec.matrix.org/v1.17/client-server-api/#cross-signing) is a useful reference for separating a person’s identity from their device keys. The exact recovery and key rotation protocol needs review before implementation.
 
 ## iPhone, iPad and Android
+
+Aim for the same outcomes as a computer using phone-appropriate controls. A phone can draft and review work offline, verify certified balances with a light client and coordinate isolated execution on an authorized computer. Keep wallet enrollment optional. The side objective tracks on-device functionality and evidence by platform in the companion Network repository's `docs/kithrail/MOBILE.md`. A successful desktop test does not establish phone support.
 
 Build a mobile peer with a small encrypted local cache. Reuse the Rust event, permission and synchronization code. Evaluate [Tauri 2 mobile](https://v2.tauri.app/blog/tauri-20/) with native support for secure storage, pairing, sharing and app lifecycle events.
 

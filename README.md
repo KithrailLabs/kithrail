@@ -73,17 +73,23 @@ The [native build matrix](docs/native-builds.md) covers Windows and Linux on ARM
 
 Try the included coding exercise without a provider login or a personal repository. In a [recorded run](docs/verification.md#exercised-paths), **four local models** fixed a Python bug. A validator and two independent reviewers each ran **64 cases** in a fresh private VM.
 
-1. [Build the full Mac preview](docs/operations.md#build-from-source) and open **Kithrail → Try example → Create example**.
+1. [Build the full Mac preview](docs/operations.md#build-from-source) and open Kithrail. Choose **No, continue without rewards** on first launch, then **Try example → Create example**.
 2. Choose **Set up local team**, check the recommended models and any downloads, then select **Enable local team**.
 3. Follow **Workforce** and **Task board**. In **Reviews**, inspect the evidence and choose **Save bundle and finish…** to export a local Git bundle.
 
 [Connect your own project](docs/getting-started.md#move-a-first-task) and choose **Submit and add another** to [queue more work](docs/operations.md#queue-work-across-projects). Live provider sessions, physical Linux KVM, protected GitHub merges and sustained multi-machine operation still need [release verification](docs/verification.md#stable-release-gates).
 
+## Give useful work credit
+
+A reviewer can earn credit for catching a bug even when the team rejects the change. Kithrail keeps the evidence for the finding and the fix, even when the network is offline. Technical reputation comes from verified work. Buying tokens gives nobody a stronger review vote.
+
+[Optional KITH rewards](docs/kithrail/CORE.md#would-you-like-to-enable-kith-rewards) let a team try Kithrail Farming on a private testnet. Only newly authorized work qualifies. Test units have no monetary value. You can run Core, share work with peers and build your team’s history without a wallet or a blockchain connection.
+
 ## Explore Kithrail
 
 | Area | Resources |
 | --- | --- |
-| **Operate** | [Desktop walkthrough](docs/getting-started.md) · [Project setup](docs/operations.md#run-a-project) · [Linux workers](docs/operations.md#linux-host-setup) · [Upgrades](docs/operations.md#upgrade-an-existing-node) · [Recovery](docs/operations.md#backup-and-recovery) |
+| **Operate** | [Core setup and controls](docs/kithrail/CORE.md) · [Desktop walkthrough](docs/getting-started.md) · [Project setup](docs/operations.md#run-a-project) · [Linux workers](docs/operations.md#linux-host-setup) · [Upgrades](docs/operations.md#upgrade-an-existing-node) · [Recovery](docs/operations.md#backup-and-recovery) |
 | **Build** | [Rust runtime](crates/runtime) · [Scheduler](crates/scheduler) · [Local inference](workers/inference) · [Peer sync](crates/sync) · [Tauri and Svelte dashboard](desktop) |
 | **Verify** | [Ten promises in practice](docs/promise-verification.md) · [Test results](docs/verification.md) · [Security and review policy](docs/security.md#review-and-integration) · [Third-party notices](docs/THIRD_PARTY.md) |
 | **Look ahead** | [Proposed v2 scope](docs/v2-scope.md) for mobile peers, on-device models and decentralized accounts |

@@ -959,6 +959,7 @@ impl Runtime {
             None,
             false,
         )?;
+        let _notice = self.report_implementation(job, &current);
         self.run_claimed(job, self.attempt(job, &current, task, attempt), || {
             let latest = self.db.view(&v.project)?;
             self.permitted(job, &latest)?;

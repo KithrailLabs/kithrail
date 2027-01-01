@@ -2,6 +2,7 @@
   import WorkSource from './WorkSource.svelte';
   import { untrack, onMount } from 'svelte';
   import { request, short, number, elapsed, resumeLabel, reviewWeight, type Note } from './client';
+  import {attemptStatus,taskSignal} from './workforce';
   import ReviewTally from './ReviewTally.svelte';
   import { Download, FileText, ChevronRight, Copy, MessageCircle, LifeBuoy, ShieldCheck, CheckCircle2, CircleAlert, LoaderCircle } from '@lucide/svelte';
   import type {Desk} from './workspace.svelte';
@@ -17,6 +18,7 @@
   let d=$derived(ws.data!);
   let view=$derived(ws.view);
   let task=$derived(view?.tasks[id]);
+  let signal=$derived(taskSignal(d,id,ws.workforce.byAgent));
   let revisionProblem=$derived(task&&d.states[id]!=='superseded'?d.goal_status?.[task.objective]?.problem:undefined);
   let resume=$derived(d.resumptions?.[id]);
   let affected=$derived.by(()=>{
@@ -166,7 +168,7 @@
   <p class="muted" role="status">Loading full work details…</p>
 {:else if kind==='task'&&task}
   <div class="stack">
-    <div class="row"><Badge value={resumeLabel(d,id)?'ready':d.states[id]} text={resumeLabel(d,id)}/><Badge value={task.work.risk}/><span class="space"></span><button class="text-btn" onclick={()=>ws.copy(id)}>Copy task ID<Copy size={13}/></button></div>
+    <div class="row"><Badge value={signal?.value??(resumeLabel(d,id)?'ready':d.states[id])} text={signal?.text??resumeLabel(d,id)}/><Badge value={task.work.risk}/><span class="space"></span><button class="text-btn" onclick={()=>ws.copy(id)}>Copy task ID<Copy size={13}/></button></div>
     <h3>{task.work.title}</h3>
     {#if d.focus===task.id&&d.task_guidance?.task===task.id&&d.task_guidance.round===task.round}
       <div class="item">
@@ -193,7 +195,7 @@
       </button>
     {/if}
     <div class="tags"><code>{task.work.domain}</code><code>Difficulty {task.work.needs.difficulty}/5</code><code>{task.work.needs.seconds}s</code><code>{number(task.work.needs.tokens)} tokens</code></div>
-    {#each d.peer_work?.filter(step=>step.task===id)??[] as step}
+    {#each ws.workforce.reports.filter(step=>step.task===id) as step}
       <small>{step.agent?ws.name(step.agent)+' · ':''}{step.label} on {ws.device(step.node)} · reported by peer</small>
     {/each}
     {#if d.states[id]==='validation'&&d.preferred_candidates?.[id]}
@@ -220,8 +222,9 @@
         {#each ws.attempts.filter(a=>a.task===id) as a}
           <article class="item">
             <div class="line"><strong>{ws.name(a.agent)}</strong><code>{short(a.id)}</code></div>
+            <small>{attemptStatus(d,a,ws.workforce.byAgent.get(a.agent))} · Round {a.round+1}</small>
             {#if view?.continuations?.includes(a.id)}<small class="lilac">Saved for the next attempt</small>{/if}
-            {#if a.failure}<p class="error">{a.failure}</p>{:else}<p>{a.checkpoint||'Claimed'}</p>{/if}
+            {#if a.failure}<p class="error">{a.failure}</p>{:else if a.checkpoint}<p>{a.checkpoint}</p>{/if}
             {#if a.result}<button class="text-btn" onclick={()=>ws.open('review',a.result!)}>Candidate · {short(a.result)}<ChevronRight size={14}/></button>{/if}
           </article>
         {/each}

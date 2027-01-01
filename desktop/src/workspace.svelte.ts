@@ -1,5 +1,6 @@
 import { saveRecord, type NativeExport, connect, ready, request, subscribe, short, fullName, type Snapshot, type Dialog, type Page, type Channel, type Candidate } from './client';
 import {hosted} from './ProviderOptions.svelte';
+import {connectedPeers,projectWorkforce,sampleStale,type Signal} from './workforce';
 
 export class Workspace {
   data = $state.raw<Snapshot>();
@@ -76,9 +77,23 @@ export class Workspace {
   permits = $derived(this.reviews.open.filter(c=>['permission','visual'].includes(this.data?.gates[c.id]??'')));
   pending = $derived(this.questions.length + this.permits.length);
   conflicts = $derived(Object.values(this.view?.conflicts ?? {}));
-  online = $derived(Object.values(this.data?.peers ?? {}).filter(p=>p.online).length);
+  onlinePeers = $derived(connectedPeers(this.data));
   members = $derived(Object.entries(this.data?.policy?.grants ?? {}).filter(([,g])=>!g.expires||g.expires>(this.data?.time??0)));
-  live = $derived(this.attempts.filter(a=>this.data?.active_attempts?.[a.task]===a.id));
+  // A stalled status request can leave a whole snapshot frozen, including
+  // its daemon clock. Expire live labels after three missed polling periods.
+  private sampledAt = 0;
+  private stale = $state(false);
+  signal:Signal = $derived(this.connectionError?'disconnected':this.stale?'stale':undefined);
+  workforce = $derived(projectWorkforce(this.data,this.agents,this.signal));
+  private accept(data:Snapshot,started:number) {
+    this.data=data;
+    this.sampledAt=started;
+    this.checkAge();
+    this.connectionError='';
+  }
+  private checkAge() {
+    this.stale=sampleStale(this.sampledAt,Date.now());
+  }
 
   async start() {
     if (this.starting) return;
@@ -93,7 +108,7 @@ export class Workspace {
     this.closed=false;
     void this.start();
     const stop = subscribe(()=>void this.refresh()).catch(()=>undefined);
-    const interval=window.setInterval(()=>void this.refresh(),5000);
+    const interval=window.setInterval(()=>{this.checkAge();void this.refresh();},5000);
     return ()=>{
       this.closed=true;
       window.clearInterval(interval);
@@ -117,6 +132,7 @@ export class Workspace {
     const gen=this.generation;
     try {
       const focus=this.modal&&['task','review','permit'].includes(this.modal.kind)?this.modal.id:null;
+      const started=Date.now();
       const data=await request<Snapshot>('status',{project:this.target||null,focus});
       if (gen!==this.generation||this.closed)return;
       // Status can fall back to the first visible project after access changes.
@@ -132,10 +148,9 @@ export class Workspace {
         this.taskQuery='';
       }
       const first=!this.data;
-      this.data=data;
+      this.accept(data,started);
       if(first&&!data.upgrade)void ready(data.version);
       this.target=data.view?.project??'';
-      this.connectionError='';
     } catch(e) {
       if(gen!==this.generation||this.closed)return;
       this.connectionError=String(e);
@@ -162,6 +177,7 @@ export class Workspace {
     const generation=++this.generation;
     try {
       const focus=detail==='task'?update.task:detail==='review'?update.candidate:null;
+      const started=Date.now();
       const data=await request<Snapshot>('status',{project:update.project,focus});
       if(this.closed||generation!==this.generation)return;
       const view=data.view;
@@ -176,7 +192,7 @@ export class Workspace {
       }
       ++this.generation;
       this.target=update.project;
-      this.data=data;
+      this.accept(data,started);
       this.channel='project';
       this.navigate(update.objective?'Task board':'Projects');
       this.selectedObjective=update.objective??'';

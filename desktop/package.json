@@ -7,7 +7,7 @@
     "build": "vite build",
     "dev": "vite --host 127.0.0.1",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test": "node --experimental-strip-types --test tests/registry.mjs tests/allowance.mjs"
+    "test": "node --experimental-strip-types --test tests/registry.mjs tests/allowance.mjs tests/workforce.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

@@ -2,7 +2,9 @@
   import WorkSource from './WorkSource.svelte';
   import HeldCall from './HeldCall.svelte';
   import type { Desk } from './workspace.svelte';
-  import { samples, elapsed, label, rate, short, number, resumeLabel, strengths, modelAccessHold, workerActivity } from './client';
+  import { samples, elapsed, label, rate, short, number, resumeLabel, modelAccessHold } from './client';
+  import Workforce from './Workforce.svelte';
+  import {taskSignal} from './workforce';
   import Portrait from './Portrait.svelte';
   import Badge from './Badge.svelte';
   import GoalProgress from './GoalProgress.svelte';
@@ -34,24 +36,7 @@
 </script>
 {#if ws.page==='Workforce'}
   {#if ws.agents.length}
-    <div class="agents">
-      {#each ws.agents as [id,a]}
-        {@const activity=workerActivity(d,id,a,ws.live.find(c=>c.agent===id))}
-        {@const stats=d.experience[id]?.personal}
-        {@const best=strengths(d.fit?.[id],!view?.spec.repos.length)}
-        <button class="panel profile" onclick={()=>ws.open('agent',id)}>
-          <div class="line"><Badge value={activity.value} text={activity.text}/><ArrowUpRight size={16} class="muted"/></div>
-          <Portrait avatar={a.profile.avatar} name={ws.name(id)} size={112}/>
-          <h2>{ws.name(id)}</h2>
-          <span class="muted">{label(a.provider)} · {a.model}</span>
-          {#if a.node===d.device.id&&activity.value!=='retired'&&d.contribution.provider_slots?.[a.provider]===0}<small class="amber">New jobs paused</small>{/if}
-          <div class="tags">{#each best.slice(0,2) as item}<Badge value="active" text={item.label} dot={false}/>{:else}<small>Learning strengths</small>{/each}</div>
-          {#if activity.task}<p class="clip">{view?.tasks[activity.task]?.work.title}</p>
-          {:else if activity.objective}<p class="clip">{view?.objectives[activity.objective]?.title.split('\n')[0]}</p>{/if}
-          <div class="foot"><span><b>{stats?.accepted??0}</b> accepted</span><span><b>{stats?.reviews??0}</b> reviewed</span><span>{ws.device(a.node)}</span></div>
-        </button>
-      {/each}
-    </div>
+    {#key ws.project}<Workforce {ws}/>{/key}
   {:else}
     <section class="panel empty lineup">
       <div class="row">{#each samples as avatar}<Portrait {avatar} size={80}/>{/each}</div>
@@ -122,7 +107,7 @@
   </section>
 {:else if ws.page==='Task board'}
   {#each ws.objectives.filter(o=>!o.planned&&!view?.dismissed?.includes(o.id)) as o}
-    {@const planning=d.jobs.find(j=>j.project===view?.project&&j.operation?.objective===o.id)??d.peer_work?.find(j=>j.objective===o.id)}
+    {@const planning=ws.workforce.jobs.find(j=>j.operation?.objective===o.id)??ws.workforce.reports.find(j=>j.objective===o.id)}
     {@const problem=d.goal_status?.[o.id]?.problem}
     {@const hold=d.subscription_holds?.planning[o.id]}
     <div class="banner"><ListTree size={18}/><div class="grow">
@@ -173,8 +158,9 @@
     <section class="panel">
       {#each tasks as t}
         {@const resume=resumeLabel(d,t.id)}
+        {@const signal=taskSignal(d,t.id,ws.workforce.byAgent)}
         <button class="list-item bare" onclick={()=>ws.open('task',t.id)}>
-          <Badge value={resume?'ready':d.states[t.id]} text={resume}/><div class="grow"><strong>{t.work.title}</strong><small>{t.work.domain} · {label(t.priority)} · Revision {t.revision}</small></div>
+          <Badge value={signal?.value??(resume?'ready':d.states[t.id])} text={signal?.text??resume}/><div class="grow"><strong>{t.work.title}</strong><small>{t.work.domain} · {label(t.priority)} · Revision {t.revision}</small></div>
           <Badge value={t.work.risk}/><ChevronRight size={16}/>
         </button>
       {:else}<div class="empty"><ListTree/>No matching tasks</div>{/each}

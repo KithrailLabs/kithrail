@@ -173,6 +173,7 @@ export interface Task {
 }
 export interface Attempt {
   id:string;task:string;agent:string;score:number;until:number;round:number;started:boolean;
+  updated?:number;
   checkpoint:string|null;suspended:boolean;failure:string|null;result:string|null;
   usage:{input:number;output:number;millis:number}
 }
@@ -448,7 +449,7 @@ export interface Snapshot {
   peer_work?:{node:string;agent:string|null;label:string;objective:string|null;task:string|null}[];
   jobs:{key:string;project:string;task:string|null;agent:string|null;started:number;label:string;provider?:string|null;
     reserved?:{memory_mib:number;disk_mib:number}|null;
-    operation?:{kind:string;review?:boolean;objective?:string;candidate?:string;attempt?:string};
+    operation?:{kind:string;review?:boolean;objective?:string;revision?:number;candidate?:string;attempt?:string};
     progress?:{phase?:string|null;step?:string|null;cpu_threads?:number|null;first_text_ms?:number|null;transfer?:{limit:number;used:number;source_files:number;source_bytes:number;last_transfer:number|null}|null;turns:number;response_bytes:number;usage:{tools:number;input:number;output:number;millis:number;peak_mib:number}}|null}[];
   history:{time:number;id:string;author:string;epoch:number;sequence:number;summary:string}[];
   activity:{time:number;project:string;message:string;error:boolean}[];
@@ -475,19 +476,6 @@ export interface Snapshot {
 
 // Jobs span all projects visible on this computer. Claims and peer reports
 // belong to the selected project. Keep activity elsewhere anonymous here.
-export function workerActivity(d:Snapshot,id:string,agent:Agent,claim?:Attempt){
-  const state=d.view?.retired_agents?.[id]?'retired':d.lifecycle?.[id]?.state;
-  if(state==='retired'||state==='paused')return {value:state};
-  const job=d.jobs.find(j=>j.agent===id&&j.project===d.view?.project);
-  const peer=d.peer_work?.find(j=>j.agent===id);
-  if(job||claim||peer)return {value:'running',text:job?.label??peer?.label,
-    task:claim?.task??job?.task??peer?.task,objective:job?.operation?.objective??peer?.objective};
-  if(agent.node===d.device.id&&d.jobs.some(j=>j.agent===id))
-    return {value:'running',text:'Working on another project'};
-  return {value:agent.node!==d.device.id&&!d.peers[agent.node]?.online?'offline':'idle',
-    text:agent.capabilities.length?undefined:'Profile only'};
-}
-
 // Registration and remaining allowance survive changes to project access.
 // These reasons only explain the current snapshot. Dispatch still checks grants.
 export function modelAccessHold(d:Snapshot,b:Snapshot['bindings'][number]){

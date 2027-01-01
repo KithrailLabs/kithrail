@@ -1,4 +1,4 @@
-//! Advisory slots for work that has no signed implementation claim.
+//! Advisory slots and transient progress for signed implementation claims.
 //! Every peer chooses locally. A partition can still produce duplicate work.
 //! A hint can only defer an otherwise eligible job for a bounded time.
 use super::*;
@@ -207,6 +207,51 @@ impl Peers {
                 Some(Priority::Improvement),
             );
         }
+        // A signed Start remains useful history after a peer goes away. A
+        // matching live hint is also required before counting it as working.
+        // These reports never change bidding, leases or reviewer eligibility.
+        let at = now();
+        for a in v.attempts.values().filter(|a| {
+            a.started && a.until > at && !a.suspended && a.failure.is_none() && a.result.is_none()
+        }) {
+            let Some(agent) = v.agents.get(&a.agent) else {
+                continue;
+            };
+            if !self.0.iter().any(|(node, h)| {
+                h.started && h.agent.as_ref() == Some(&a.agent) && *node == agent.node
+            }) {
+                continue;
+            }
+            let Some(task) = v.tasks.get(&a.task) else {
+                continue;
+            };
+            if v.retired_agents.contains_key(&a.agent)
+                || v.active(&a.task, at).is_none_or(|winner| winner.id != a.id)
+                || v.state(task, at) != State::Running
+                || p.execution_grant(&agent.node, at).is_err()
+            {
+                continue;
+            }
+            let op = Operation::Implement {
+                attempt: a.id.clone(),
+                score: a.score,
+            };
+            let step = key(v, &spec, &op);
+            if self.0.iter().any(|(node, h)| {
+                h.started
+                    && h.step == step
+                    && h.agent.as_ref() == Some(&a.agent)
+                    && *node == agent.node
+            }) {
+                activity.reports.push(PeerWork {
+                    node: agent.node.clone(),
+                    agent: Some(a.agent.clone()),
+                    label: op.label(),
+                    task: Some(a.task.clone()),
+                    objective: None,
+                });
+            }
+        }
         activity
     }
 
@@ -380,6 +425,26 @@ impl Drop for Notice<'_> {
 }
 
 impl Runtime {
+    // Implementation arbitration has already concluded. Do not run
+    // coordination again or let an unavailable notice block useful work.
+    pub(super) fn report_implementation(&self, job: &Job, v: &View) -> Option<impl Drop + '_> {
+        let peer = self.peer.as_ref()?;
+        let token = peer.offer_work(
+            &job.project,
+            ActivityHint {
+                step: key(v, &job.spec, &job.op),
+                agent: job.agent.clone(),
+                started: true,
+            },
+        )?;
+        self.bump(&job.project);
+        Some(Notice {
+            runtime: self,
+            project: job.project.clone(),
+            token: Some(token),
+        })
+    }
+
     pub(super) async fn coordinate(&self, job: &Job, v: &View) -> Result<Option<impl Drop + '_>> {
         let Some(peer) = &self.peer else {
             return Ok(None);

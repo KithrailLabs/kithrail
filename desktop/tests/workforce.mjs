@@ -1,0 +1,222 @@
+// Synthetic desktop snapshots. No service, credentials or live devices.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {projectWorkforce,attemptStatus,taskSignal,connectedPeers,sampleStale} from '../src/workforce.ts';
+
+function setup(){
+  const d={time:300,network:true,device:{id:'node0'},policy:{grants:{}},links:{},peers:{},
+    contribution:{enabled:true},spec_hash:'spec1',projects:[{id:'p',pending:0}],
+    view:{project:'p',agents:{},attempts:{},objectives:{},tasks:{},candidates:{},epoch:1,paused:false},
+    lifecycle:{},jobs:[],active_attempts:{},states:{},peer_work:[]};
+  for(let n=0;n<3;n++){
+    const node='node'+n,endpoint='e'+n;
+    d.policy.grants[node]={device:{id:node,endpoint},expires:0};
+    d.peers[node]={online:true,last_sync:d.time};
+    d.links['p/'+endpoint]={project:'p',endpoint,last_sync:d.time-1,online:true};
+    for(let i=0;i<10;i++)d.view.agents['a'+n+i]={node,capabilities:['implement','plan','review']};
+  }
+  const board=signal=>projectWorkforce(d,Object.entries(d.view.agents),signal);
+  const status=id=>board().byAgent.get(id);
+  function claim(agent,started=true){
+    const id='claim-'+agent,task='task-'+agent,objective='goal-'+agent;
+    d.view.objectives[objective]={id:objective,revision:1,planned:true};
+    d.view.tasks[task]={id:task,objective,round:0,revision:1};
+    d.active_attempts[task]=id;
+    d.states[task]=started?'running':'claimed';
+    return d.view.attempts[id]={id,agent,task,round:0,updated:240,started,until:380};
+  }
+  function implement(a){
+    const job={project:'p',task:a.task,agent:a.agent,started:255,label:'Implementing',
+      operation:{kind:'implement',attempt:a.id},progress:{phase:'Reading prompt'}};
+    d.jobs.push(job);
+    return job;
+  }
+  return {d,board,claim,implement,status};
+}
+
+test('three devices with ten profiles each put active agents first, counting each slot once',()=>{
+  const {d,board,claim,implement}=setup();
+  implement(claim('a09'));
+  implement(claim('a08',false));
+  const live=claim('a18');
+  d.peer_work.push({node:'node1',agent:live.agent,task:live.task,label:'Implementing'});
+  claim('a19',false);
+  d.view.objectives.o={id:'o',planned:false,revision:1};
+  d.peer_work.push({node:'node2',agent:'a29',objective:'o',label:'Planning'});
+  const r=board();
+  assert.equal(r.rows.length,30);
+  assert.equal(r.working,3);
+  assert.equal(r.claimed,2);
+  assert.deepEqual(r.rows.slice(0,5).map(a=>a.id),['a09','a18','a29','a08','a19']);
+  for(const id of ['node0','node1','node2']){
+    const {count,working,claimed}=r.devices.get(id);
+    assert.deepEqual([count,working,claimed],[10,1,id==='node2'?0:1],id);
+  }
+  assert.equal(r.byAgent.get('a09').phase,'Reading prompt');
+  assert.equal(r.byAgent.get('a08').value,'claimed');
+  assert.equal(r.byAgent.get('a08').phase,undefined);
+  assert.equal(r.jobs.length,1);
+  assert.equal(r.byAgent.get('a18').text,'Implementing');
+  assert.equal(r.byAgent.get('a19').value,'claimed');
+  assert.equal(r.byAgent.get('a29').text,'Planning');
+  assert.equal(r.byAgent.get('a29').phase,undefined);
+  assert.equal(r.byAgent.get('a20').text,'No activity reported');
+});
+
+test('thirty reported jobs survive simultaneous local phases and peer assignments',()=>{
+  const {d,board,claim,implement}=setup();
+  for(const [id,agent] of Object.entries(d.view.agents)){
+    const a=claim(id);
+    if(agent.node===d.device.id)implement(a);
+    else d.peer_work.push({node:agent.node,agent:id,task:a.task,label:'Implementing'});
+  }
+  const r=board();
+  assert.equal(r.working,30);
+  assert.equal(r.rows.filter(row=>row.status.phase).length,10);
+  assert.equal(new Set(r.rows.map(row=>row.status.task)).size,30);
+  for(const device of r.devices.values())assert.equal(device.working,10);
+  d.links['p/e1'].online=false;
+  assert.equal(board().working,20);
+});
+
+test('only a fresh link on this project supports a peer report or a started claim',()=>{
+  const {d,claim,board,status}=setup();
+  const a=claim('a10');
+  d.links['q/e1']={project:'q',endpoint:'e1',online:true,last_sync:d.time};
+  d.peer_work.push({node:'node1',agent:'a11',label:'Assisting'});
+  const link=d.links['p/e1'];
+  link.last_sync=d.time-34;
+  assert.equal(connectedPeers(d),2);
+  assert.equal(status('a11').value,'running');
+  link.last_sync--;
+  assert.equal(status('a11').value,'unknown');
+  assert.equal(status('a10').value,'unknown');
+  assert.equal(status('a10').text,'Started · awaiting report');
+  assert.equal(taskSignal(d,a.task,board().byAgent).text,'Activity unconfirmed');
+  assert.equal(board().working,0);
+  link.last_sync=d.time-60;
+  assert.equal(connectedPeers(d),1);
+  assert.equal(status('a10').value,'stale');
+  assert.equal(taskSignal(d,a.task,board().byAgent).value,'stale');
+  assert.equal(attemptStatus(d,a,status('a10')),'Started · activity unconfirmed');
+  link.last_sync=d.time+1;
+  assert.equal(status('a10').value,'stale');
+  link.last_sync=d.time;
+  link.online=false;
+  assert.equal(status('a10').value,'offline');
+  assert.deepEqual(board().reports,[]);
+  link.online=true;
+  d.network=false;
+  assert.equal(connectedPeers(d),0);
+  assert.equal(status('a10').value,'offline');
+  d.network=true;
+  d.policy.grants.node1.expires=d.time;
+  assert.equal(status('a10').value,'unknown');
+  assert.equal(board().working,0);
+});
+
+test('a local job must match the current attempt and round, even while an old lease remains',()=>{
+  const {d,claim,implement,board,status}=setup();
+  const a=claim('a04');
+  assert.equal(status('a04').text,'No current job');
+  const job=implement(a);
+  assert.equal(attemptStatus(d,a,status('a04')),'Implementing');
+  assert.equal(taskSignal(d,a.task,board().byAgent),undefined);
+  job.operation.attempt='previous';
+  assert.equal(board().working,0);
+  job.operation.attempt=a.id;
+  d.view.tasks[a.task].round++;
+  assert.equal(board().working,0);
+  assert.equal(attemptStatus(d,a,status('a04')),'Earlier attempt');
+  d.view.tasks[a.task].round--;
+  a.until=d.time;
+  assert.equal(board().working,0);
+  assert.equal(attemptStatus(d,a,status('a04')),'Claim expired');
+  a.until=d.time+180;
+  d.states[a.task]='superseded';
+  assert.equal(board().working,0);
+  assert.equal(attemptStatus(d,a,status('a04')),'Earlier attempt');
+});
+
+test('stage transitions record the last attempt, never a sync or lease renewal timestamp',()=>{
+  const {d,claim,board,status}=setup();
+  const a=claim('a14');
+  a.until=d.time+180;
+  const row=()=>board().rows.find(x=>x.id===a.agent);
+  assert.equal(row().last.at,a.updated);
+  a.checkpoint='saved';
+  a.updated=260;
+  a.suspended=true;
+  assert.equal(attemptStatus(d,a,status(a.agent)),'Suspended');
+  assert.equal(board().working,0);
+  const retry={...a,id:'retry',suspended:false,updated:270,failure:'test'};
+  d.view.attempts.retry=retry;
+  assert.equal(attemptStatus(d,retry,status(a.agent)),'Failed');
+  assert.equal(row().last.at,270);
+  retry.failure=null;
+  retry.result='result';
+  d.view.candidates.result={created:290};
+  assert.deepEqual(row().last,{at:290,text:'Submitted',task:a.task});
+  assert.equal(attemptStatus(d,retry,status(a.agent)),'Submitted');
+  assert.equal(board().working,0);
+});
+
+test('local review progress is current only while the review and project are current',()=>{
+  const {d,claim,board,status}=setup();
+  const {task}=claim('a15');
+  d.states[task]='review';
+  const c=d.view.candidates.result={task,round:0,spec:'spec1',epoch:1,reviews:{}};
+  d.jobs.push({project:'p',task,agent:'a07',label:'Reviewing',operation:{kind:'review',candidate:'result'},
+    progress:{step:'Running check 1 of 2'}});
+  assert.equal(status('a07').phase,'Running check 1 of 2');
+  assert.equal(board().working,1);
+  c.reviews.a07={approve:true};
+  assert.equal(board().working,0);
+  delete c.reviews.a07;
+  c.spec='old';
+  assert.equal(board().working,0);
+  c.spec='spec1';
+  d.view.tasks[task].round++;
+  assert.equal(board().working,0);
+});
+
+test('stale samples, pauses, interrupted synchronization and retirement suppress live labels',()=>{
+  const {d,claim,implement,board,status}=setup();
+  implement(claim('a03'));
+  claim('a15');
+  d.peer_work.push({node:'node2',agent:'a29',label:'Assisting'});
+  assert.equal(sampleStale(50000,64999),false);
+  assert.equal(sampleStale(50000,65000),true);
+  assert.equal(sampleStale(50000,49999),true);
+  for(const reason of ['stale','disconnected']){
+    const r=board(reason);
+    assert.equal(r.byAgent.get('a03').value,reason);
+    assert.equal(r.working,0);
+    assert.equal(r.jobs.length+r.reports.length,0);
+  }
+  d.projects[0].pending=1;
+  assert.equal(board().working,0);
+  d.projects[0].pending=0;
+  d.view.paused=true;
+  assert.equal(board().working,0);
+  assert.equal(status('a15').text,'Project paused');
+  d.view.paused=false;
+  d.lifecycle.a03={state:'paused'};
+  assert.equal(status('a03').value,'paused');
+  d.view.retired_agents={a15:'retired'};
+  assert.equal(status('a15').value,'retired');
+  assert.equal(board().working,1);
+});
+
+test('other projects cannot leak phase, labels or an objective with the same identifier',()=>{
+  const {d,board,status}=setup();
+  d.view.objectives.o={id:'o',planned:false,revision:2};
+  d.jobs.push({project:'q',agent:'a01',operation:{kind:'plan',objective:'o'},label:'private',progress:{phase:'private'}});
+  assert.deepEqual(status('a01'),{value:'elsewhere',text:'Working on another project'});
+  d.jobs.push({project:'p',agent:'a02',operation:{kind:'plan',objective:'o',revision:1},label:'Planning'});
+  d.peer_work.push({node:'node1',agent:'a21',label:'Assisting'});
+  assert.equal(board().working,0);
+  assert.equal(board().reports.length,0);
+  d.jobs[1].operation.revision=2;
+  assert.equal(board().working,1);
+});

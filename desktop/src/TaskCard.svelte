@@ -2,6 +2,7 @@
   import type { Desk } from './workspace.svelte';
   import type { Task } from './client';
   import { elapsed, label, phaseDetails, resumeLabel } from './client';
+  import {taskSignal} from './workforce';
   import Portrait from './Portrait.svelte';
   import Badge from './Badge.svelte';
   import { CircleAlert, CornerDownRight, MessageCircle, CheckCheck, GitMerge, Hourglass } from '@lucide/svelte';
@@ -16,15 +17,16 @@
   // Use the exact claim and integration choice the daemon made. A concurrent
   // attempt and an older result may both be visible in the attempt history.
   const active=$derived(v.attempts[d.active_attempts?.[t.id]]);
+  const signal=$derived(taskSignal(d,t.id,ws.workforce.byAgent));
   const proposal=$derived(v.candidates[d.preferred_candidates?.[t.id]]);
   const gate=$derived(proposal&&d.gates[proposal.id]);
-  const job=$derived(d.jobs.find(j=>j.project===v.project&&j.task===t.id&&
+  const job=$derived(ws.workforce.jobs.find(j=>j.task===t.id&&
     (!j.operation?.candidate||j.operation.candidate===proposal?.id)&&
     (!j.operation?.attempt||j.operation.attempt===active?.id)));
   const author=$derived(proposal&&v.attempts[proposal.attempt]?.agent);
   const agentId=$derived(job?.agent||active?.agent||author||'');
   const agent=$derived(v.agents[agentId]);
-  const role=$derived(job?.agent?job.label:active?(active.started?'Working':'Claimed'):author?'Author':null);
+  const role=$derived(active?(signal?'Last claim':active.started?job?.label??'Started on peer':'Claimed'):job?.agent?job.label:author?'Author':null);
   const queue=$derived(proposal&&d.review_queue[proposal.id]);
   const validation=$derived(proposal&&d.validation_queue?.[proposal.id]);
   const approvals=$derived(proposal?Object.values(proposal.reviews).filter(r=>r.approve).length:0);
@@ -44,7 +46,7 @@
     {:else if t.priority==='critical'}<small class="amber">Critical</small>{:else}<small>{t.work.domain}</small>{/if}
   </div>
   <h3>{heading}</h3>
-  <Badge value={resume?'ready':state} text={resume}/>
+  <Badge value={signal?.value??(resume?'ready':state)} text={signal?.text??resume}/>
   {#if ws.cancelledDependencies.has(t.id)}
     <div class="row amber"><CornerDownRight size={14}/>Prerequisite cancelled · Revise objective</div>
   {:else if needsRevision&&state==='blocked'}

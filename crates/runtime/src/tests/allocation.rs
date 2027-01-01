@@ -438,6 +438,65 @@ async fn coverage_counts_each_active_agent_once_and_expires_with_its_lease() -> 
     }
     let snapshot = rt.dashboard(Some(&id))?;
     assert_eq!(snapshot["project_focus"]["queues"][&id]["active"], 1);
+
+    // A signed lease counts toward allocation even when live status is
+    // unavailable. The display requires a fresh, authorized report as well.
+    let policy = db.charter(&id)?;
+    let report = |v: &View, hints, seen| {
+        let mut link = Link {
+            project: id.clone(),
+            endpoint: db.identity().device().endpoint,
+            online: true,
+            last_sync: now(),
+            ..Default::default()
+        };
+        link.offers.update(seen, hints);
+        coordination::Peers::read(&Map::from([("peer".into(), link)]), v, policy.current())
+            .activity(v, policy.current())
+    };
+    let hint = started(&view, &jobs.values().next().unwrap().op, &agent.id());
+    assert!(
+        report(&view, vec![hint.clone()], Instant::now())
+            .reports
+            .is_empty()
+    );
+    db.append(
+        &id,
+        Action::Start {
+            attempt: "attempt".into(),
+        },
+    )?;
+    let running = db.view(&id)?;
+    let live = report(&running, vec![hint.clone()], Instant::now());
+    assert_eq!(live.reports.len(), 1);
+    assert!(live.agents.is_empty());
+    let shown = serde_json::to_value(live.reports)?;
+    assert_eq!(shown[0]["label"], "Implementing");
+    assert_eq!(shown[0]["agent"], agent.id());
+    assert!(report(&running, vec![], Instant::now()).reports.is_empty());
+    assert!(
+        report(
+            &running,
+            vec![hint.clone()],
+            Instant::now() - Duration::from_secs(36)
+        )
+        .reports
+        .is_empty()
+    );
+    let mut other = hint.clone();
+    other.agent = Some(digest("other"));
+    assert!(
+        report(&running, vec![other], Instant::now())
+            .reports
+            .is_empty()
+    );
+    let mut older = hint;
+    older.step = digest("other attempt");
+    assert!(
+        report(&running, vec![older], Instant::now())
+            .reports
+            .is_empty()
+    );
     Ok(())
 }
 

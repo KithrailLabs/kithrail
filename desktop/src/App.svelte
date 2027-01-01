@@ -71,7 +71,7 @@
       </nav>
       <button class="this-node" title="View local resources" onclick={()=>ws.navigate('Resources')}>
         <span class="device-icon"><Laptop size={19}/><i class:paused={!data.contribution.enabled&&!data.volunteer?.active}></i></span>
-        <span><b>This computer</b><small>{data.volunteer?.active?(data.jobs.length?'Volunteering':'Idle offer open'):data.contribution.enabled?(data.jobs.length?data.jobs.length+' active':'Standby'):'Work paused'}</small></span>
+        <span><b>This computer</b><small>{ws.signal?'Status unavailable':data.volunteer?.active?(data.jobs.length?'Volunteering':'Idle offer open'):data.contribution.enabled?(data.jobs.length?data.jobs.length+' active':'Standby'):'Work paused'}</small></span>
         <ChevronRight size={15}/>
       </button>
     </aside>
@@ -96,10 +96,10 @@
           <button class="bare muted" disabled={ws.switching} onclick={()=>ws.open('identity')}><LockKeyhole size={15}/>Private workspace</button>
         {/if}
         <div class="space"></div>
-        <button class="sync-state bare" onclick={()=>ws.navigate('Resources')} title="Synchronization and connected peers">
-          {#if ws.connectionError || !data.network}<CloudOff size={16}/><span>{ws.connectionError?'Disconnected':ws.page==='Overview'?'Core offline':'Offline'}</span>
+        <button class="sync-state bare" onclick={()=>ws.navigate('Resources')} title="Connected peers on this project">
+          {#if ws.signal || !data.network}<CloudOff size={16}/><span>{ws.connectionError?'Disconnected':ws.signal?'Stale':ws.page==='Overview'?'Core offline':'Offline'}</span>
           {:else if data.loopback_only}<Radio size={17}/><span>Loopback only</span>
-          {:else}<Radio size={17}/><span>{ws.current?.pending?'Syncing':ws.online>1?(ws.online-1)+' connected':'Local only'}</span>{/if}
+          {:else}<Radio size={17}/><span>{ws.current?.pending?'Syncing':ws.onlinePeers?ws.onlinePeers+' connected':'Local only'}</span>{/if}
         </button>
         <button class="find" aria-label="Search workspace" disabled={ws.switching} onclick={()=>ws.open('search')}><Search size={15}/><span>Search</span><kbd>⌘ K</kbd></button>
         <button class="icon" title="Setup guide and installation checks" aria-label="Setup guide" disabled={ws.switching} onclick={()=>ws.open('guide')}><CircleHelp size={18}/></button>
@@ -110,7 +110,8 @@
       <main>
         <div class="wrap">
           {#if ws.connectionError}<div class="warning"><TriangleAlert size={17}/>The dashboard lost its connection. Showing the last snapshot.
-            <button onclick={()=>ws.start()}><RefreshCw size={14}/>Reconnect</button></div>{/if}
+            <button onclick={()=>ws.start()}><RefreshCw size={14}/>Reconnect</button></div>
+          {:else if ws.signal==='stale'}<div class="warning" role="status"><TriangleAlert size={17}/>Waiting for this computer. The last snapshot may be out of date.</div>{/if}
           {#if data.relocation}
             <div class="warning"><TriangleAlert size={17}/>Work paused. This profile still uses a previous installation.
               <button disabled={ws.switching} onclick={()=>ws.open('relocate')}>Review installation change</button>

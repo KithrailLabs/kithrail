@@ -2,7 +2,7 @@
   import WorkSource from './WorkSource.svelte';
   import HeldCall from './HeldCall.svelte';
   import type { Desk } from './workspace.svelte';
-  import { samples, focusLabel, inFocus, elapsed, ratio, label, short, workerActivity, type Objective } from './client';
+  import { samples, focusLabel, inFocus, elapsed, ratio, label, short, type Objective } from './client';
   import Portrait from './Portrait.svelte';
   import TeamCoverage from './TeamCoverage.svelte';
   import Badge from './Badge.svelte';
@@ -14,7 +14,8 @@
   let d=$derived(ws.data!);
   let view=$derived(ws.view);
   let stats=$derived([
-    {title:'Agents',count:ws.agents.length,desc:ws.live.length+(ws.live.length===1?' active claim':' active claims'),icon:UsersRound,color:'lilac',page:'Workforce' as const},
+    {title:'Agents',count:ws.agents.length,desc:ws.signal?'Status unavailable':ws.current?.pending?'Syncing activity':
+      ws.workforce.working+' working · '+ws.workforce.claimed+' claimed',icon:UsersRound,color:'lilac',page:'Workforce' as const},
     {title:'Objectives',count:ws.objectives.length,desc:d.metrics.objectives+' achieved',icon:Flag,color:'blue',page:'Task board' as const},
     {title:'Tasks completed',count:ws.current?.done??0,desc:'of '+(ws.current?.tasks??0)+' current tasks',icon:CheckCheck,color:'mint',page:'Task board' as const},
     {title:'In review',count:ws.reviews.open.filter(c=>['review','visual'].includes(d.gates[c.id])).length,desc:ws.pending+' need attention',icon:ShieldCheck,color:'amber',page:'Reviews' as const}
@@ -202,11 +203,14 @@
     <div class="stack">
       <section class="panel">
         <div class="panel-title"><h2>Workforce</h2><button class="text-btn" onclick={()=>ws.navigate('Workforce')}>See all<ArrowUpRight size={14}/></button></div>
-        {#each ws.agents.slice(0,6) as [id,a]}
-          {@const activity=workerActivity(d,id,a,ws.live.find(c=>c.agent===id))}
-          <button class="list-item bare" onclick={()=>ws.open('agent',id)}>
+        {#each ws.workforce.rows.slice(0,6) as {id,agent:a,status:activity} (id)}
+          {@const task=activity.task&&view.tasks[activity.task]?.work.title}
+          {@const goal=activity.objective&&view.objectives[activity.objective]?.title.split('\n')[0]}
+          <button class="list-item bare agent" onclick={()=>ws.open('agent',id)}>
             <Portrait avatar={a.profile.avatar} size={40} name={ws.name(id)}/>
-            <div class="grow"><strong>{ws.name(id)}</strong><small class="clip">{activity.task?view.tasks[activity.task]?.work.title??a.model:a.model}</small></div>
+            <div class="grow"><strong>{ws.name(id)}</strong><small class="clip">{task||goal||a.model}</small>
+              {#if activity.phase}<small class="mint clip">{activity.phase}</small>{/if}
+            </div>
             <Badge value={activity.value} text={activity.text}/>
           </button>
         {:else}
@@ -222,6 +226,7 @@
 {/if}
 
 <style>
+  .agent :global(.badge){white-space:normal;max-width:48%;flex-shrink:0}
   .focus-strip{width:100%;padding:11px 15px;margin:0 0 17px;gap:10px;background:var(--surface);font-size:13px;border-radius:11px}
   .focus-strip .grow{text-align:right;color:var(--secondary);font-weight:400}
   .focus-strip strong{font-weight:590}

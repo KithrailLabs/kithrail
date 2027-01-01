@@ -14,6 +14,7 @@ import { discoveryFixture } from './discovery.mjs';
 import { farmingFixture } from './farming.mjs';
 import { publicPickupFixture } from './public-pickup.mjs';
 import { supervisionFixture } from './supervision.mjs';
+import { workforceDisplayFixture } from './workforce-display.mjs';
 import { publicationFixture } from './publication.mjs';
 import { overviewFixture } from './overview.mjs';
 
@@ -147,6 +148,7 @@ try{
   }));
   const supervision=process.env.KITHRAIL_TEST_SUPERVISION==='1'?supervisionFixture(rpc):null;
   if(supervision)await page.exposeFunction('supervisionAction',supervision.native);
+  const workforce=process.env.KITHRAIL_TEST_WORKFORCE==='1'?workforceDisplayFixture(rpc):null;
   const providers=process.env.KITHRAIL_TEST_PROVIDERS==='1'?providerFixture(rpc):null;
   if(providers)await page.exposeFunction('providerReview',providers.native);
   const publication=publicationFixture(rpc);
@@ -253,6 +255,7 @@ try{
     if(farming)return farming.respond(request);
     if(pickup)return pickup.respond(request);
     if(supervision)return supervision.respond(request);
+    if(workforce)return workforce.respond(request);
     // A display-only fixture checks independent goal links without VM access.
     if(goalProbe && request.op==='evidence' && request.project===goalProbe.project){
       assert(request.inspect);
@@ -809,6 +812,7 @@ try{
   else if(farming)await farming.check({page,dialog,button,click,save,navigate,capture,fit});
   else if(pickup)await pickup.check({page,dialog,button,click,save,navigate,capture,fit});
   else if(supervision)await supervision.check({page,dialog,button,click,save,navigate,capture,fit});
+  else if(workforce)await workforce.check({page,dialog,click,save,heading,navigate,fit});
   else if(process.env.KITHRAIL_TEST_CONTROL==='1')await projectControls();
   else if(process.env.KITHRAIL_TEST_GOALS==='1')await persistentGoals();
   else if(process.env.KITHRAIL_TEST_RECAP==='1')await projectRecap();

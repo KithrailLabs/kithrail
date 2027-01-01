@@ -5,6 +5,7 @@
   import mark from './mark.svg';
   import kith from './kith.svg';
   import PrivateContribution from './PrivateContribution.svelte';
+  import PrivateWorkforce from './PrivateWorkforce.svelte';
   import WalletStatement from './WalletStatement.svelte';
 
   let {ws, welcome=false}:Desk & {welcome?:boolean}=$props();
@@ -25,6 +26,10 @@
   let grantScope=$derived(JSON.stringify([grants?.project,status.address,status.chain_id,status.since]));
   $effect(()=>{if(grantScope)agent='';});
   let confirm=$state<'disable'|'revoke'|null>(null);
+  let workforceOpen=$state(false);
+  let workforceScope=$derived(JSON.stringify([ws.data?.device.id,status.state,status.chain_id,
+    status.address,status.since,status.contract_wallet,status.expires_at,!!ws.connectionError]));
+  $effect(()=>{if(workforceScope)workforceOpen=false;});
   // A status refresh can recover the wallet or replace a pending request.
   // Never carry a destructive confirmation across that change.
   let session=$derived(JSON.stringify([ws.data?.device.id,status.state,status.chain_id,
@@ -179,9 +184,17 @@
         {/if}
       {/if}
     {/if}
+    {#if active||pending||status.state==='enabled'}
+      <details bind:open={workforceOpen}>
+        <summary>Private workforce</summary>
+        {#if workforceOpen}
+          {#key workforceScope}<PrivateWorkforce {ws}/>{/key}
+        {/if}
+      </details>
+    {/if}
     {#if status.state!=='disabled'}
       {#if confirm}
-        <p class="amber">This clears the wallet link and local reward grants on this computer. Paid assignments stop. Your projects, technical history and past earnings stay intact. Revoke any published permissions separately in the wallet.</p>
+        <p class="amber">This clears the wallet link, local reward grants and private workforce sharing on this computer. Paid assignments stop. Your projects, technical history and past earnings stay intact. Revoke any published permissions separately in the wallet.</p>
         <div class="buttons">
           <button class="danger" disabled={blocked} onclick={()=>confirm&&choose(confirm)}>Confirm {confirm==='disable'?'disable':'unpair'}</button>
           <button disabled={busy} onclick={()=>confirm=null}>Cancel</button>

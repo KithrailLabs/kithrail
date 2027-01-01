@@ -10,7 +10,7 @@ export function sampleStale(sampledAt:number,now:number){
   return age>=15000||age<0;
 }
 export type Activity={
-  value:Contact|'running'|'claimed'|'paused'|'retired'|'idle'|'elsewhere'|'detached';
+  value:Contact|'running'|'claimed'|'paused'|'retired'|'idle'|'elsewhere'|'detached'|'blocked';
   text?:string;
   task?:string|null;
   objective?:string|null;
@@ -102,17 +102,19 @@ export function taskSignal(d:Snapshot,id:string,agents:Map<string,Activity>):Act
 }
 
 export const categories={
-  running:'Working',claimed:'Claimed',waiting:'Idle here',paused:'Paused',unknown:'No current report',retired:'Retired'
+  running:'Working',claimed:'Claimed',blocked:'Blocked',waiting:'Idle here',paused:'Paused',unknown:'No current report',retired:'Retired'
 };
 function category(value:Activity['value']):keyof typeof categories{
-  if(value==='running'||value==='claimed'||value==='paused'||value==='retired')return value;
-  if(value==='idle'||value==='elsewhere'||value==='detached')return 'waiting';
+  if(value==='running'||value==='claimed'||value==='paused'||value==='retired'||value==='blocked')return value;
+  if(value==='detached')return 'blocked';
+  if(value==='idle'||value==='elsewhere')return 'waiting';
   return 'unknown';
 }
 const order=Object.keys(categories);
 
 export function projectWorkforce(d:Snapshot|undefined,agents:[string,Agent][],signal?:Signal){
   const devices=new Map<string,DeviceReport>();
+  const bindings=new Map((d?.bindings??[]).map(b=>[b.agent,b]));
   const claims=new Map<string,Attempt>();
   const last=new Map<string,LastAttempt>();
   const view=d?.view;
@@ -160,6 +162,16 @@ export function projectWorkforce(d:Snapshot|undefined,agents:[string,Agent][],si
       if(!a.capabilities.length)return {value:'idle',text:'Profile only'};
       if(!d!.contribution.enabled)return {value:'paused',text:'Node paused'};
       if(claim?.started)return {value:'unknown',text:'No current job'};
+      const binding=bindings.get(id);
+      if(!claim&&binding){
+        if(binding.disabled||d!.contribution.provider_slots?.[binding.provider]===0)return {value:'paused',text:'Provider paused'};
+        if(binding.personal_blocked)return {value:'blocked',text:'Project access restricted'};
+        if(binding.funding_hold||(binding.directed_budget??binding.budget)===false)return {value:'blocked',text:'Allowance on hold'};
+        if(binding.accelerator_hold)return {value:'blocked',text:'Waiting for GPU'};
+        if((binding.retry_at??0)>d!.time)return {value:'blocked',text:'Waiting to retry'};
+        if(binding.available===false)return {value:'blocked',text:'Provider unavailable'};
+        if(binding.budget===false&&binding.directed_budget)return {value:'idle',text:'Directed work only'};
+      }
     }else{
       if(link.contact!=='online')return {value:link.contact};
       const report=reports.find(r=>r.agent===id);

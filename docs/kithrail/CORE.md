@@ -221,6 +221,38 @@ If the CLI or desktop cannot confirm the result after dispatch, the daemon may a
 
 To remove a single grant, use `kithraild rewards withdraw --project "$PROJECT" --agent "$AGENT"`. `kithraild rewards disable` stops new earning activity. `kithraild rewards revoke` removes the local pairing. Earned proof remains bound to its original activation and recipient. Revoke compromised network authority separately in a trusted wallet.
 
+### See your agents across devices
+
+The regular **Workforce** tab covers the selected project with no wallet requirement. It lists live local jobs and recent work notices from peers authorized for that project. A peer notice counts for at most 35 seconds without refresh. Local dashboard data older than 15 seconds is marked stale. A reservation, a funded permit and a started attempt after a crash each have different meanings from a current job.
+
+**Private workforce** is a separate read-only view of your own approved devices. For example, three computers with ten registered local agents each can report all thirty agents to the same phone. One local identity working on several projects appears once. A device can report working, validating, reviewing, claimed, blocked, paused, waiting, idle, completed or unconfirmed activity. Task counts show accepted tasks in the objective. They do not estimate time remaining. The account view for the last settlement hour is separate.
+
+1. On each desktop, use **Control center → KITH rewards** to pair the same disposable private test account. The workforce signer currently requires an externally owned account. Opening this panel does not start discovery.
+2. Expand **Private workforce**. Use **Save workforce request** and choose an unused JSON filename in a private directory. Compare the full device ID on screen with the one displayed by the separate offline wallet signer.
+3. Approve the matching address, chain and device on that signer. Return the sealed JSON approval to this device within five minutes. Choose **Choose sealed approval** after comparing all three values. A new device needs its own approval even after a wallet restore. Never give a recovery phrase, private key or vault to a node or agent.
+4. Use [direct networking](../operations.md) on the same trusted private IPv4 network. Mobile devices require a workforce-enabled build, local network permission and a foreground session. Keep clocks synchronized. The first exchange discovers approved device keys. Allow another exchange for activity. Look for the device, last report time, agent stage and last activity. If a device is missing, verify local network access and multicast discovery before approving it again.
+
+The headless equivalent below also works with the private test option enabled and no registered reward grants. Use a new private folder and the [profile variables](#start-with-an-isolated-test-profile) above. Choose an independent decimal private chain ID and the public address of the disposable test wallet. Only the command marked for the wallet computer can read its encrypted test vault.
+
+```sh
+# Requesting computer, with the private testnet option enabled
+kithraild fleet status
+kithraild fleet prepare --output "$PRIVATE/workforce.json"
+
+# Separate offline test wallet, after checking the device code
+kithrail-fleet-wallet --chain-id "$CHAIN_ID" --vault "$VAULT" \
+  --request "$PRIVATE/workforce.json" --output "$PRIVATE/approval.json"
+
+# Requesting computer, with the returned file and verified public values
+kithraild fleet enable --chain-id "$CHAIN_ID" --address "$ADDRESS" \
+  --response "$PRIVATE/approval.json"
+kithraild fleet status
+```
+
+The CLI reports `direct: false` during offline and loopback-only operation. Approval survives an ordinary restart but expires after 30 days. Reports expire after two minutes. Only a device name, agent display names, opaque IDs, project aliases, work states, counts and times are shared. The wallet owner can approve more devices, so include only devices trusted to see that information. Nearby computers can observe the existence of the local service and traffic patterns. Project titles, conversations, files and account credentials stay out of these reports. A workforce approval cannot launch work, grant repository access, sign transactions or spend funds.
+
+Use **Block here** or `kithraild fleet block --id "$DEVICE_ID"` on each sender to exclude a specific peer from future reports under its current approval. Use **Turn off sharing here** or `kithraild fleet disable` to clear the local approval and saved reports. Re-enrollment starts a new local block list. These actions cannot erase earlier copies on other devices. Removing the wallet pairing or disabling rewards also clears local sharing. Restore from backup requires a new approval.
+
 ### Share one reviewed outcome privately
 
 Every paid part needs a registration recorded before work starts, current project policy, admissible evidence and an independent roster. To see the role and evidence commitments available from this device, inspect the change first.

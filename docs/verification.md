@@ -525,6 +525,9 @@ Use Node 22.13 or later, npm and Python 3.11 or later. Run from a trusted Kithra
 python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --fetch-tools
 python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --scenario safeguards
 python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --scenario providers
+python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --scenario workforce
+python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --scenario public-pickup
+python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --scenario fleet
 python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --scenario guests
 python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --scenario goals
 python3 -B scripts/verify_dashboard.py --binary "$BIN/kithraild" --cache "$CACHE" --scenario scheduler

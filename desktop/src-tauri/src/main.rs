@@ -5,6 +5,7 @@ mod consent;
 mod cursor_auth;
 mod farm;
 mod files;
+mod fleet;
 mod provider_key;
 mod publication;
 mod study;
@@ -425,6 +426,7 @@ fn main() {
             files::choose_ollama_directory,
             files::save_record,
             files::pair_wallet,
+            fleet::private_workforce,
             files::contract_challenge,
             files::import_statement,
             files::import_pool_statement,

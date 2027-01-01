@@ -26,6 +26,13 @@ class DashboardScope(unittest.TestCase):
         self.assertFalse(set(env) & {"SSH_AUTH_SOCK", "CODEX_HOME", "KITHRAIL_HOME"})
         self.assertEqual([k for k in env if k.startswith("KITHRAIL_TEST_")], ["KITHRAIL_TEST_CPU_BROWSER"])
 
+    def test_progress_cases_are_isolated_and_never_start_live_models(self):
+        with patch.dict(os.environ, {"KITHRAIL_TEST_LOCAL_TEAM":"1", "KITHRAIL_TEST_PUBLIC_PICKUP":"1"}):
+            for case, flag in (("workforce", "WORKFORCE"), ("public-pickup", "PUBLIC_PICKUP"), ("fleet", "FLEET")):
+                env = self.setup_env("--scenario", case)
+                self.assertEqual({k for k in env if k.startswith("KITHRAIL_TEST_")},
+                                 {"KITHRAIL_TEST_CPU_BROWSER", "KITHRAIL_TEST_" + flag})
+
     def test_offline_suite_cannot_inherit_or_request_extra_authority(self):
         conflicts = (("--scenario", "coding"), ("--scenario", "controls"), ("--scenario=controls",),
                      ("--fetch-tools",), ("--while-active",), ("--prepare-registry",),

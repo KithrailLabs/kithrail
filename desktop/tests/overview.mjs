@@ -96,7 +96,7 @@ export function overviewFixture(){
     await panel.getByText(/Wallet settings could not be verified/).waitFor();
     assert.equal(await action('Enable KITH rewards').count(),0);
     await action('Disable rewards').click();
-    await panel.getByText(/clears the wallet link and local reward grants/).waitFor();
+    await panel.getByText(/clears the wallet link, local reward grants and private workforce sharing/).waitFor();
     await action('Cancel').click();
     assert.equal((await reward('status')).state,'enabled');
     await action('Disable rewards').click();

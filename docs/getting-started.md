@@ -15,6 +15,12 @@ Change this choice under **Control center → KITH rewards**. Only work authoriz
 
 **Background contributions apply to the whole computer.** When they are off, local model or validation setup asks you to enable them for all authorized projects. Existing permissions can let other projects resume provider calls and publication. Pause those projects first if they should wait. To save just the environment while keeping the computer stopped, use **Projects → Set up environment**, leave **Run required candidate checks on this computer** unchecked and choose **Save environment**.
 
+## See who is working
+
+Open **Workforce** to filter agents by computer, name or activity. A claim means someone reserved a task. Look for a current job, review or validation before counting it as active. If a computer disconnects, the last known attempt stays visible with its timestamp. An old report cannot keep the working count up.
+
+To see your own computers and phones together, open **Control center → KITH rewards → Private workforce** in a private test profile. [Approve each device](kithrail/CORE.md#see-your-agents-across-devices) with the same disposable wallet. Reports show agent names, device, project aliases and progress on the local network. This is optional. Project collaboration and the ordinary Workforce page work without a wallet.
+
 ## Try one coding task
 
 The Mac package contains a small Python project. Local weights are optional. Kithrail checks the available models and proposes a team. You can test the complete workflow before granting Kithrail access to a checkout.

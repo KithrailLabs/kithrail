@@ -19,6 +19,8 @@ from package import ROOT, frontend, run, sha
 
 OFFLINE_CASES = ("rewards", "discovery", "providers", "farming", "supervision",
                  "recap", "focus", "safeguards", "goals", "controls")
+# Additional isolated display checks. Preserve the v1 receipt's ten cases.
+DISPLAY_CASES = ("workforce", "public-pickup", "fleet")
 
 
 def options(argv=None):
@@ -30,7 +32,7 @@ def options(argv=None):
                         help="Allow locked npm dependencies and the matching Playwright shell to download")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--scenario",
-                      choices=(*OFFLINE_CASES, "guests", "coding", "self", "scheduler", "ollama", "connect"))
+                      choices=(*OFFLINE_CASES, *DISPLAY_CASES, "guests", "coding", "self", "scheduler", "ollama", "connect"))
     mode.add_argument("--offline-suite", action="store_true",
                       help="Run ten dashboard checks with fresh profiles and cached tools. "
                            "No model, guest or login required. The last line is JSON on success.")
@@ -77,7 +79,9 @@ def environment(args, scratch, cache):
                KITHRAILD=str(args.binary), KITHRAIL_TEST_CPU_BROWSER="1")
     if args.offline_suite:
         env.update(UV_THREADPOOL_SIZE="1", RAYON_NUM_THREADS="1", GOMAXPROCS="1")
-    if args.scenario == "safeguards":
+    if args.scenario in DISPLAY_CASES:
+        env["KITHRAIL_TEST_" + args.scenario.upper().replace("-", "_")] = "1"
+    elif args.scenario == "safeguards":
         # Inject these states into the private browser fixture only. The
         # daemon remains offline, with neither accounts nor execution grants.
         for flag in ("LIMITS", "HOST_LIMITS", "UPGRADE", "RELOCATION",

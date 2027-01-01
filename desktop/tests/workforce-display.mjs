@@ -143,7 +143,7 @@ export function workforceDisplayFixture(rpc){
       assert.deepEqual(await options(device),['All devices · 3','This computer · 1 of 10 working',
         'bbbbbbbb · 1 of 10 working','cccccccc · Offline · 10']);
       assert.deepEqual(await options(activity),['All activity · 30','Working · 2','Claimed · 1',
-        'Idle here · 7','Paused · 1','No current report · 19','Retired · 0']);
+        'Blocked · 0','Idle here · 7','Paused · 1','No current report · 19','Retired · 0']);
       for(const [i,text] of [[8,'Implementing'],[18,'Reviewing']]){
         const card=profile(i);
         assert.equal(await badge(card),text);

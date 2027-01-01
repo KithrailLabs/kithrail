@@ -2,6 +2,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {projectWorkforce,attemptStatus,taskSignal,connectedPeers,sampleStale} from '../src/workforce.ts';
+import {currentWorkforce} from '../src/private-workforce.ts';
+
+test('private view counts actual activity and hides work between refreshes',()=>{
+  const view={enabled:true,pending:false,direct:true,local_id:'a',expires_at:1000,
+    nodes:['a','b','c'].map((id,i)=>({id,at:300+i,expires_at:420+i,
+      agents:['claimed','blocked','working','reviewing','validating','completed','paused','idle','unknown','waiting']
+        .map((state,n)=>({id:id+n,name:'Fixture '+n,state,project:'Project aabbccdd',updated_at:240,done:2,total:4}))}))};
+  const live=currentWorkforce(view,419);
+  assert.equal(live.recent,3);
+  assert.equal(live.working,9);
+  assert.equal(live.nodes[0].agents[0].state,'working');
+  assert.equal(live.nodes[0].agents.find(a=>a.state==='unknown').project,undefined);
+  assert.equal(view.nodes[0].agents[0].state,'claimed');
+  const expired=currentWorkforce(view,420);
+  assert.equal(expired.working,6);
+  assert.equal(expired.recent,2);
+  for(const agent of expired.nodes[0].agents){
+    assert.deepEqual(Object.keys(agent).sort(),['id','name','state']);
+    assert.equal(agent.state,'unknown');
+  }
+  assert.equal(currentWorkforce(view,299).recent,0);
+  assert.deepEqual(currentWorkforce(view,1000).nodes,[]);
+  assert.deepEqual(currentWorkforce({...view,enabled:false},419).nodes,[]);
+  assert.equal(currentWorkforce({...view,pending:true,enabled:false},1000).pending,false);
+});
 
 function setup(){
   const d={time:300,network:true,device:{id:'node0'},policy:{grants:{}},links:{},peers:{},
@@ -61,6 +86,25 @@ test('three devices with ten profiles each put active agents first, counting eac
   assert.equal(r.byAgent.get('a29').text,'Planning');
   assert.equal(r.byAgent.get('a29').phase,undefined);
   assert.equal(r.byAgent.get('a20').text,'No activity reported');
+});
+
+test('current limits override an idle badge without hiding an active attempt',()=>{
+  const {d,status,claim,implement}=setup();
+  const agent='a02';
+  for(const [fields,text] of [
+    [{directed_budget:false},'Allowance on hold'],[{funding_hold:'private'},'Allowance on hold'],
+    [{budget:false,directed_budget:true},'Directed work only'],
+    [{accelerator_hold:'private'},'Waiting for GPU'],[{available:false},'Provider unavailable'],
+    [{personal_blocked:true},'Project access restricted'],[{retry_at:d.time+1},'Waiting to retry']
+  ]){
+    d.bindings=[{agent,budget:true,...fields}];
+    assert.equal(status(agent).text,text);
+  }
+  d.bindings=[{agent,provider:'local',budget:true}];
+  d.contribution.provider_slots={local:0};
+  assert.equal(status(agent).value,'paused');
+  implement(claim(agent));
+  assert.equal(status(agent).value,'running');
 });
 
 test('thirty reported jobs survive simultaneous local phases and peer assignments',()=>{

@@ -15,6 +15,7 @@ import { farmingFixture } from './farming.mjs';
 import { publicPickupFixture } from './public-pickup.mjs';
 import { supervisionFixture } from './supervision.mjs';
 import { workforceDisplayFixture } from './workforce-display.mjs';
+import { privateWorkforceFixture } from './private-workforce.mjs';
 import { publicationFixture } from './publication.mjs';
 import { overviewFixture } from './overview.mjs';
 
@@ -149,6 +150,8 @@ try{
   const supervision=process.env.KITHRAIL_TEST_SUPERVISION==='1'?supervisionFixture(rpc):null;
   if(supervision)await page.exposeFunction('supervisionAction',supervision.native);
   const workforce=process.env.KITHRAIL_TEST_WORKFORCE==='1'?workforceDisplayFixture(rpc):null;
+  const fleet=process.env.KITHRAIL_TEST_FLEET==='1'?privateWorkforceFixture(rpc):null;
+  if(fleet)await page.exposeFunction('privateWorkforce',fleet.native);
   const providers=process.env.KITHRAIL_TEST_PROVIDERS==='1'?providerFixture(rpc):null;
   if(providers)await page.exposeFunction('providerReview',providers.native);
   const publication=publicationFixture(rpc);
@@ -236,6 +239,7 @@ try{
       intakePreviews.push(request);
     }
     assert.notEqual(request.op,'public_work','Only the dedicated pickup command may reach public work');
+    assert.notEqual(request.op,'fleet','Private workforce requires the dedicated native command');
     if(request.op==='network_activity')return overview.read(request);
     if(request.op==='rewards'){
       assert(['status','enable','disable','revoke','withdraw','parts','forget_statement','forget_pool_statement'].includes(request.request.action));
@@ -256,6 +260,7 @@ try{
     if(pickup)return pickup.respond(request);
     if(supervision)return supervision.respond(request);
     if(workforce)return workforce.respond(request);
+    if(fleet)return fleet.respond(request);
     // A display-only fixture checks independent goal links without VM access.
     if(goalProbe && request.op==='evidence' && request.project===goalProbe.project){
       assert(request.inspect);
@@ -573,6 +578,7 @@ try{
         });
         if(command==='model_study')return window.studyAction(args.action);
         if(command==='supervise_device')return window.supervisionAction(args.action);
+        if(command==='private_workforce')return window.privateWorkforce(args.action);
         if(command==='public_task_pickup')return window.publicPickup(args);
         if(command==='release_farm_hold')return window.releaseFarmHold(args.hold);
         if(command==='create_farm_hold')return window.createFarmHold(args);
@@ -813,6 +819,7 @@ try{
   else if(pickup)await pickup.check({page,dialog,button,click,save,navigate,capture,fit});
   else if(supervision)await supervision.check({page,dialog,button,click,save,navigate,capture,fit});
   else if(workforce)await workforce.check({page,dialog,click,save,heading,navigate,fit});
+  else if(fleet)await fleet.check({page,heading,navigate,fit});
   else if(process.env.KITHRAIL_TEST_CONTROL==='1')await projectControls();
   else if(process.env.KITHRAIL_TEST_GOALS==='1')await persistentGoals();
   else if(process.env.KITHRAIL_TEST_RECAP==='1')await projectRecap();

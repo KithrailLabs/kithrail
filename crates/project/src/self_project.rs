@@ -123,7 +123,10 @@ pub(crate) fn development() -> Result<ProjectSpec> {
     spec.guest_requirements.memory_mib = 2048;
     spec.guest_requirements.transfer_mib = 192;
     spec.guest_requirements.seconds = 1200;
-    spec.checks[0].argv[3] = include_str!("self_project/check.py").into();
+    let argv = &mut spec.checks[0].argv;
+    argv[3] = include_str!("self_project/check.py").into();
+    // Pin the acceptance test to this installation, independently of the checkout.
+    argv.push(include_str!("self_project/priority_contract.rs").into());
     Ok(spec)
 }
 

@@ -6,7 +6,55 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import verify_install as install
 import verify_local_team as trial
+
+
+class BaselineCapacity(unittest.TestCase):
+    def setUp(self):
+        self.state = dict(
+            contribution=dict(min_free_mib=1024, max_cpu_percent=85),
+            resource_limits=dict(guest=dict(memory_mib=1024)),
+            health=dict(total_mib=4096, free_mib=2048, hot=False, cpu_pct=61),
+            automatic_guest_blocked="Waiting for inactivity", blocked="Waiting for inactivity",
+        )
+
+    def test_manual_check_keeps_guest_and_owner_memory_reservations(self):
+        self.assertIsNone(install.baseline_hold(self.state))
+        self.state["health"]["free_mib"] -= 1
+        self.assertEqual(install.baseline_hold(self.state), "Waiting for memory pressure to clear")
+        self.state["resource_limits"]["guest"]["memory_mib"] = 512
+        self.assertIsNone(install.baseline_hold(self.state))
+        for invalid in (0, None, True, 512.0):
+            self.state["resource_limits"]["guest"]["memory_mib"] = invalid
+            with self.assertRaisesRegex(RuntimeError, "guest memory"):
+                install.baseline_hold(self.state)
+
+    def test_guest_cooldown_unmasks_and_resets_the_full_quiet_interval(self):
+        now = 0
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        def sample(op, *, project):
+            self.assertEqual((op, project), ("status", "offline"))
+            if now == 14:
+                return dict(self.state, automatic_guest_blocked="Waiting for CPU load to settle")
+            return self.state
+
+        with patch.object(install.time, "monotonic", side_effect=lambda: now), \
+                patch.object(install.time, "sleep", side_effect=advance), patch("builtins.print") as report:
+            self.assertIs(install.wait_for_capacity(sample, "offline", timeout=32), self.state)
+        self.assertEqual(now, 30)
+        report.assert_called_once_with("Waiting for CPU load to settle", flush=True)
+
+    def test_existing_local_and_diagnostic_holds_remain_in_force(self):
+        self.assertEqual(install.baseline_hold(dict(self.state, blocked="GPU limit")), "GPU limit")
+        state = dict(diagnostic_wait=dict(guest=None), installation=None)
+        with patch.object(install.time, "sleep") as tick, \
+                patch.object(install.time, "monotonic", side_effect=lambda: tick.call_count):
+            self.assertIs(install.wait_for_capacity(Mock(return_value=state), diagnostic="guest"), state)
+        self.assertEqual(tick.call_count, 15)
 
 
 class SelfProject(unittest.TestCase):

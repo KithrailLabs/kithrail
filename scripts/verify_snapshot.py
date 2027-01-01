@@ -127,7 +127,72 @@ def exercise(node):
                           recovered=True, duplicate_bytes=0)), flush=True)
 
 
-def transfer(root, binary):
+def set_meter(node, limit):
+    earlier = node.rpc("physical_limits")
+    require(earlier["limits"]["power"] is None, "Unexpected energy policy in test profile")
+    limits = dict(power=None, peer_mib_per_minute=limit)
+    updated = node.rpc("physical_limits", expected=earlier["expected"], limits=limits)
+    require(updated["limits"] == limits and updated["expected"] != earlier["expected"],
+            "Transfer settings did not persist a new revision")
+    try:
+        node.rpc("physical_limits", expected=earlier["expected"], limits=earlier["limits"])
+    except RuntimeError as error:
+        require("physical limits changed" in str(error), "Unexpected stale-limit error")
+    else:
+        raise RuntimeError("Stale transfer settings replaced the new allowance")
+    return updated
+
+
+def measured(sample, limit):
+    counter = sample["physical_limits"]
+    used = counter["payload_bytes"]
+    require(counter["limits"]["peer_mib_per_minute"] == limit and 0 <= used <= limit*MIB
+            and counter["payload_remaining"] == limit*MIB-used,
+            "Transfer ledger escaped the configured rolling limit")
+    return used
+
+
+def metered_window(owner, relay, project, state, limits, wait_for, manifest, target):
+    """Exercise a real 60-second receive cap and a forced relay restart."""
+    limit = 10  # one complete encrypted eight MiB chunk plus control traffic
+    set_meter(relay, limit)
+    start = time.monotonic()
+    limits(relay, quota=64)
+    one = wait_for(relay, "first transfer window", lambda size, links:
+        size > manifest and any(link["deferred_bytes"] == target-size for link in links))
+    initial = one["artifact_bytes"]
+    charged = measured(one, limit)
+    require(8*MIB < initial-manifest <= charged, "Expected exactly one metered chunk")
+    relay.stop(crash=True)
+    relay.start()
+    recovered = state(relay)
+    require(recovered["artifact_bytes"] == initial and measured(recovered, limit) >= charged,
+            "Relay restart lost a chunk or reset its bandwidth ledger")
+    relay.rpc("pair", ticket=owner.rpc("ticket", project=project))
+    peak, samples = charged, 0
+    while True:
+        current = state(relay)
+        used = measured(current, limit)
+        samples += 1
+        peak = max(peak,used)
+        size = current["artifact_bytes"]
+        elapsed = time.monotonic()-start
+        require(size >= initial, "Partial snapshot disappeared while waiting")
+        if size > initial:
+            require(elapsed >= 60 and 8*MIB < size-initial <= used,
+                    "A second encrypted chunk bypassed the rolling minute or its durable debit")
+            break
+        if elapsed > 120:
+            raise RuntimeError("Transfer did not resume in the next minute")
+        time.sleep(.5)
+    cleared = set_meter(relay,None)
+    require(cleared["payload_remaining"] is None, "Unexpected continuing transfer cap")
+    return dict(limit_mib=limit,first_bytes=initial-manifest,first_charged=charged,
+                second_bytes=size-initial,second_charged=used,peak_sampled=peak,samples=samples,
+                elapsed=round(elapsed,2),restart_retained=True)
+
+
+def transfer(root, binary, *, meter=False):
     """Send exactly the permitted snapshot, then finish with its owner offline."""
     nodes = []
     try:
@@ -184,6 +249,10 @@ def transfer(root, binary):
         limits(relay, sync=8)
         small = wait_for(relay, "manifest only", lambda size, links:
                          0 < size < MIB and any(l["deferred"] == len(signed["chunks"]) for l in links))
+        extra = {}
+        if meter:
+            extra["meter"] = metered_window(owner, relay, project, state, limits, wait_for,
+                                             small["artifact_bytes"], target)
         limits(relay, quota=64)
         partial = wait_for(relay, "quota", lambda size, links:
                            56*MIB <= size <= 64*MIB and any(l["deferred_bytes"] == target-size for l in links))
@@ -204,7 +273,7 @@ def transfer(root, binary):
         require(final["view"]["snapshot"]["manifest"] == signed["manifest"], "Wrong signed snapshot")
         print(json.dumps(dict(peers=3, floor_blocked=True, disabled_blocked=True, manifest_bytes=small["artifact_bytes"],
                               persisted_bytes=partial["artifact_bytes"], complete_bytes=target,
-                              recovered_without_owner=True)), flush=True)
+                              recovered_without_owner=True, **extra)), flush=True)
     finally:
         for n in reversed(nodes):
             n.stop()
@@ -214,7 +283,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--peers", action="store_true", help="Also test three temporary local QUIC peers")
+    parser.add_argument("--meter", action="store_true", help="With --peers, check the real rolling minute across a crash")
     args = parser.parse_args()
+    if args.meter and not args.peers:
+        parser.error("--meter requires --peers")
     with tempfile.TemporaryDirectory(prefix="kr-share-") as scratch:
         node = Node(Path(scratch).resolve(), args.binary.resolve(strict=True), "local", mode="offline")
         try:
@@ -223,7 +295,7 @@ def main():
             node.stop()
     if args.peers:
         with tempfile.TemporaryDirectory(prefix="kr-peer-share-") as scratch:
-            transfer(Path(scratch).resolve(), args.binary.resolve(strict=True))
+            transfer(Path(scratch).resolve(), args.binary.resolve(strict=True), meter=args.meter)
 
 
 if __name__ == "__main__":

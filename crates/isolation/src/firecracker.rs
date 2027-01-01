@@ -3,10 +3,10 @@
 //! by the privileged process. The operator installs one fixed image.
 use anyhow::{Context, Result, bail, ensure};
 use kithrail_isolation::{Boot, Limits, hash_path};
-use kithrail_protocol::{PORT, frame};
+use kithrail_protocol::frame;
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::Write,
     os::unix::{
         fs::{MetadataExt, PermissionsExt, chown},
         net::UnixStream,
@@ -16,6 +16,9 @@ use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+
+#[path = "firecracker/vsock.rs"]
+mod vsock;
 
 const IMAGE: &str = "/var/lib/kithrail/image";
 const BASE: &str = "/var/lib/kithrail/jails";
@@ -357,31 +360,15 @@ fn launch(boot: Boot) -> Result<()> {
         process: cmd.spawn()?,
         group: Path::new("/sys/fs/cgroup").join(&parent).join(id),
     };
-    let deadline = Instant::now() + Duration::from_secs(35);
-    let mut conn = loop {
-        ensure!(!disconnected(&control, 0), "execution interrupted");
-        if let Some(status) = running.process.try_wait()? {
-            bail!("guest launcher exited before boot ({status})")
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "timed out waiting for Firecracker"
-        );
-        if let Ok(mut c) = UnixStream::connect(jail.join("guest.sock")) {
-            c.set_read_timeout(Some(Duration::from_secs(3)))?;
-            writeln!(c, "CONNECT {PORT}")?;
-            let mut line = Vec::new();
-            let mut byte = [0];
-            while line.len() < 40 && c.read_exact(&mut byte).is_ok() && byte[0] != b'\n' {
-                line.push(byte[0]);
-            }
-            if line.starts_with(b"OK ") {
-                break c;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
     let duration = Duration::from_secs(boot.seconds as u64);
+    let deadline = Instant::now() + duration.min(Duration::from_secs(35));
+    let mut conn = vsock::open(
+        &jail.join("guest.sock"),
+        &control,
+        &mut running.process,
+        deadline,
+    )?;
+    // Never reconnect after handing the socket to the authenticated bridge.
     conn.set_read_timeout(Some(duration))?;
     conn.set_write_timeout(Some(duration))?;
     control.set_read_timeout(Some(duration))?;

@@ -23,6 +23,7 @@ pub use import::*;
 mod draft;
 pub use draft::*;
 mod patch;
+pub use patch::PatchCapacity;
 mod symbols;
 pub use symbols::{Coverage, Symbol, SymbolIndex};
 mod window;

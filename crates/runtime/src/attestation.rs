@@ -1,7 +1,10 @@
 //! Optional private observations of a whole objective. The daemon never
 //! accepts a caller-supplied outcome, beneficiary, budget or signing key.
 use super::*;
+use kithrail_identity::Signed;
 use std::collections::{BTreeMap, BTreeSet};
+mod regression;
+mod roster;
 
 impl Runtime {
     pub(super) fn attestation(
@@ -10,57 +13,37 @@ impl Runtime {
         objective: &str,
         challenge: Option<Id>,
     ) -> Result<Value> {
+        self.attestation_for_listing(project, objective, challenge, None)
+    }
+
+    pub(super) fn attestation_for_listing(
+        &self,
+        project: &str,
+        objective: &str,
+        challenge: Option<Id>,
+        listing: Option<&Signed<PublicTaskListing>>,
+    ) -> Result<Value> {
         let guard = self.db.preserve();
         let before = self.db.record_ids(project)?;
         let v = self.access(project)?;
         let charter = self.db.charter(project)?;
-        let p = charter.current();
         let objective = v.objectives.get(objective).context("unknown objective")?;
         let identity = self.db.identity();
         let signer = identity.id();
-        ensure!(
-            v.epoch == p.epoch && self.db.pending(project)? == 0,
-            "synchronize missing events and policies first"
-        );
-        let roster = p
-            .public_reviews
-            .as_ref()
-            .context("set independent operator groups before requesting objective observations")?;
-        let operators = roster
-            .operators
-            .iter()
-            .filter(|(node, _)| p.evaluator(node, now()).is_some())
-            .map(|(node, operator)| (node.clone(), operator.clone()))
-            .collect::<BTreeMap<_, _>>();
-        ensure!(
-            operators.contains_key(&signer)
-                && operators.contains_key(&p.owner)
-                && operators.len() <= 128
-                && operators.values().collect::<BTreeSet<_>>().len() >= 4,
-            "include the owner and at least four independent trusted operators, up to 128 devices"
-        );
-        let scope = v.contribution_scope();
-        let origin = v
-            .publication_order
-            .first()
-            .and_then(|id| v.candidates.get(id))
-            .map(|c| c.spec.clone())
-            .unwrap_or_else(|| digest(&v.spec));
-        let brief = ObjectiveBrief {
-            owner: p.owner.clone(),
-            objective: digest(&("objective/v1", &scope, &objective.id)),
-            instruction: digest(&(
-                "instruction/v1",
-                &scope,
-                &objective.id,
-                objective.revision,
-                &objective.title,
-                v.goals.get(&objective.id),
-            )),
-            policy: digest(&("policy/v1", &scope, charter.head(), &origin)),
-            scope,
-            operators,
-        };
+        let at = now();
+        let author = listing
+            .map(|signed| {
+                PublicTaskListing::delivery_author(
+                    signed,
+                    &v,
+                    &charter,
+                    objective,
+                    challenge.is_some(),
+                    at,
+                )
+            })
+            .transpose()?;
+        let brief = self.observation_brief(&v, &charter, objective, author.zip(listing), at)?;
         let result = if let Some(challenge) = challenge {
             ensure!(
                 valid_hash(&challenge) && challenge != "0".repeat(64),
@@ -70,14 +53,29 @@ impl Runtime {
                 !v.paused && objective.planned && v.goal_problem(objective).is_none(),
                 "objective paused, incomplete or superseded"
             );
-            Some(self.observed_result(&v, objective, &brief, challenge)?)
+            let result = self.observed_result(&v, objective, &brief, challenge)?;
+            if let Some(author) = author {
+                ensure!(
+                    matches!(result.tasks.as_slice(), [t] if t.status == Delivery::Integrated
+                        && t.authors.as_slice() == std::slice::from_ref(author))
+                        && result
+                            .findings
+                            .iter()
+                            .all(|f| &f.finder != author && &f.witness != author),
+                    "the public operator can attest only their adopted implementation"
+                );
+            }
+            Some(result)
         } else {
             ensure!(
-                signer == p.owner,
+                signer == brief.owner,
                 "the project owner issues the original brief"
             );
             None
         };
+        if let Some(author) = author {
+            charter.current().execution_grant(author, now())?;
+        }
         ensure!(
             before == self.db.record_ids(project)?
                 && self.db.pending(project)? == 0
@@ -99,6 +97,93 @@ impl Runtime {
             "too many tasks for a single private observation"
         );
         Ok(serde_json::to_value(signed)?)
+    }
+
+    pub(crate) fn objective_brief(
+        &self,
+        v: &View,
+        charter: &kithrail_identity::Charter,
+        objective: &Objective,
+    ) -> Result<ObjectiveBrief> {
+        self.observation_brief(v, charter, objective, None, now())
+    }
+
+    fn observation_brief(
+        &self,
+        v: &View,
+        charter: &kithrail_identity::Charter,
+        objective: &Objective,
+        public: Option<(&Id, &Signed<PublicTaskListing>)>,
+        at: u64,
+    ) -> Result<ObjectiveBrief> {
+        let p = charter.current();
+        ensure!(
+            v.epoch == p.epoch && self.db.pending(&v.project)? == 0,
+            "synchronize missing events and policies first"
+        );
+        let roster = p
+            .public_reviews
+            .as_ref()
+            .context("set independent operator groups before requesting objective observations")?;
+        let mut operators = roster
+            .operators
+            .iter()
+            .filter(|(node, _)| p.evaluator(node, at).is_some())
+            .map(|(node, operator)| (node.clone(), operator.clone()))
+            .collect::<BTreeMap<_, _>>();
+        ensure!(
+            operators.contains_key(&p.owner)
+                && operators.len() <= 128
+                && operators.values().collect::<BTreeSet<_>>().len() >= 4,
+            "include the owner and at least four independent trusted operators, up to 128 devices"
+        );
+        // The public author is an additional, non-voting observer. They
+        // cannot satisfy any of the four required trusted operator groups.
+        if let Some((author, _)) = public {
+            let group = roster
+                .operators
+                .get(author)
+                .context("missing public author group")?;
+            ensure!(
+                operators.len() < 128
+                    && !roster.excluded.contains(group)
+                    && !operators.values().any(|trusted| trusted == group)
+                    && !operators.contains_key(author),
+                "public author requires a separate active operator group"
+            );
+            operators.insert(author.clone(), group.clone());
+        }
+        ensure!(
+            operators.contains_key(&self.db.identity().id()),
+            "observer is outside the approved operator roster"
+        );
+        let scope = v.contribution_scope();
+        let origin = v
+            .publication_order
+            .first()
+            .and_then(|id| v.candidates.get(id))
+            .map(|c| c.spec.clone())
+            .unwrap_or_else(|| digest(&v.spec));
+        Ok(ObjectiveBrief {
+            owner: p.owner.clone(),
+            objective: digest(&("objective/v1", &scope, &objective.id)),
+            instruction: digest(&(
+                "instruction/v1",
+                &scope,
+                &objective.id,
+                objective.revision,
+                &objective.title,
+                v.goals.get(&objective.id),
+            )),
+            policy: match public {
+                Some((_, listing)) => {
+                    digest(&("kithrail/public-delivery/v1", &scope, listing.hash()))
+                }
+                None => digest(&("policy/v1", &scope, charter.head(), &origin)),
+            },
+            scope,
+            operators,
+        })
     }
 
     fn observed_result(

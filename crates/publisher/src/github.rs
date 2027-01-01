@@ -210,7 +210,7 @@ fn verify_producers(required: &Value, expected: &Protection) -> Result<()> {
     }
     Ok(())
 }
-fn verify_runs(data: &Value, rules: &Protection, head: &str) -> Result<bool> {
+fn verify_runs(data: &Value, rules: &Protection, head: &str) -> Result<Status> {
     let runs = data["check_runs"]
         .as_array()
         .context("missing remote checks")?;
@@ -218,22 +218,33 @@ fn verify_runs(data: &Value, rules: &Protection, head: &str) -> Result<bool> {
         data["total_count"].as_u64() == Some(runs.len() as u64),
         "incomplete remote check set"
     );
+    let mut status = Status::Ready;
     for (name, app) in &rules.checks {
-        let matching = runs
+        let mut matching = runs
             .iter()
-            .filter(|r| r["name"] == *name && r["app"]["id"] == *app && r["head_sha"] == head)
-            .collect::<Vec<_>>();
-        if matching.is_empty() {
-            return Ok(false);
+            .filter(|r| r["name"] == *name && r["app"]["id"] == *app && r["head_sha"] == head);
+        let Some(run) = matching.next() else {
+            return Ok(Status::Waiting);
+        };
+        if matching.next().is_some() || run["status"] != "completed" {
+            return Ok(Status::Waiting);
         }
-        for r in matching {
-            if r["status"] != "completed" {
-                return Ok(false);
-            }
-            ensure!(r["conclusion"] == "success", "remote check failed");
+        // Only an explicit failure is corrective evidence. Skips, neutral
+        // results and cancelled jobs cannot authorize a merge or a rewrite.
+        if run["conclusion"] == "failure" {
+            let run_id = run["id"]
+                .as_u64()
+                .filter(|id| *id != 0)
+                .context("missing failed check run ID")?;
+            status = Status::CheckFailed(FailedCheck {
+                app_id: *app,
+                run_id,
+            });
+        } else {
+            ensure!(run["conclusion"] == "success", "remote check failed");
         }
     }
-    Ok(true)
+    Ok(status)
 }
 
 impl GitHub {
@@ -266,6 +277,10 @@ impl GitHub {
     }
     pub async fn connect(enrollment: &Enrollment) -> Result<Self> {
         Self::access(enrollment, false).await
+    }
+    /// The receipt watcher has no write token, even for an enrolled publisher.
+    pub async fn receipt_reader(enrollment: &Enrollment) -> Result<Self> {
+        Self::access(enrollment, true).await
     }
     /// Request a separate, read-only installation token. Never pass a token
     /// or the GitHub App private key to the dashboard, guests or peers.
@@ -314,7 +329,7 @@ impl GitHub {
                         self.base(&checked).await?;
                     }
                     // inspect already verifies strict protection and the original base.
-                    Status::Waiting | Status::Ready => unmerged = true,
+                    Status::Waiting | Status::Ready | Status::CheckFailed(_) => unmerged = true,
                 }
             } else {
                 unmerged |= pending.is_some_and(|c| c.changes.contains(&repo.name));
@@ -465,6 +480,31 @@ impl GitHub {
         );
         Ok(())
     }
+    async fn pinned_pull(&self, r: &Repository, c: &Candidate, stage: &Stage) -> Result<Value> {
+        let pr = self.read(r, &format!("/pulls/{}", stage.pr)).await?;
+        ensure!(
+            pr["number"] == stage.pr
+                && pr["base"]["ref"] == r.branch
+                && pr["head"]["ref"] == format!("kithrail/{}", c.id)
+                && pr["head"]["sha"] == stage.head
+                && pr["base"]["repo"]["id"] == self.rules(r)?.repository_id
+                && pr["head"]["repo"]["id"] == self.rules(r)?.repository_id,
+            "pull request identity changed"
+        );
+        Ok(pr)
+    }
+    async fn required_runs(&self, r: &Repository, stage: &Stage) -> Result<Status> {
+        let runs = self
+            .read(
+                r,
+                &format!(
+                    "/commits/{}/check-runs?filter=latest&per_page=100",
+                    stage.head
+                ),
+            )
+            .await?;
+        verify_runs(&runs, self.rules(r)?, &stage.head)
+    }
     async fn confirm_merge(&self, r: &Repository, stage: &Stage, revision: Id) -> Result<Id> {
         let merge = self.read(r, &format!("/git/commits/{revision}")).await?;
         let head = self
@@ -589,17 +629,58 @@ impl Forge for GitHub {
         );
         Ok(())
     }
-    async fn inspect(&self, r: &Repository, c: &Candidate, stage: &Stage) -> Result<Status> {
-        let pr = self.read(r, &format!("/pulls/{}", stage.pr)).await?;
+    async fn confirm_closed(
+        &self,
+        r: &Repository,
+        c: &Candidate,
+        stage: &Stage,
+        failure: &FailedPublication,
+    ) -> Result<bool> {
         ensure!(
-            pr["number"] == stage.pr
-                && pr["base"]["ref"] == r.branch
-                && pr["head"]["ref"] == format!("kithrail/{}", c.id)
-                && pr["head"]["sha"] == stage.head
-                && pr["base"]["repo"]["id"] == self.rules(r)?.repository_id
-                && pr["head"]["repo"]["id"] == self.rules(r)?.repository_id,
-            "pull request identity changed"
+            self.read_only
+                && digest(&self.enrollment) == failure.enrollment
+                && c.id == failure.candidate
+                && c.staged.get(&r.name) == Some(stage)
+                && stage.repo == r.name
+                && stage.base == r.revision
+                && stage.merge.is_none(),
+            "closure inspection requires the original enrollment and unmerged stage"
         );
+        let pr = self.pinned_pull(r, c, stage).await?;
+        if pr["state"] == "open" {
+            return Ok(false);
+        }
+        ensure!(
+            pr["state"] == "closed"
+                && pr["merged"] == false
+                && pr.get("merged_at").is_some_and(Value::is_null)
+                && pr["closed_at"].as_str().is_some_and(|s| !s.is_empty())
+                && pr["base"]["sha"] == stage.base,
+            "pull request was merged or its closure is uncertain"
+        );
+        let reference = self
+            .read(r, &format!("/git/ref/heads/kithrail/{}", c.id))
+            .await?;
+        ensure!(
+            reference["ref"] == format!("refs/heads/kithrail/{}", c.id)
+                && reference["object"]["type"] == "commit"
+                && reference["object"]["sha"] == stage.head,
+            "original stage head changed"
+        );
+        if r.name == failure.repo {
+            let failed = FailedCheck {
+                app_id: failure.app_id,
+                run_id: failure.run_id,
+            };
+            ensure!(
+                self.required_runs(r, stage).await? == Status::CheckFailed(failed),
+                "original required check failure no longer confirmed"
+            );
+        }
+        Ok(true)
+    }
+    async fn inspect(&self, r: &Repository, c: &Candidate, stage: &Stage) -> Result<Status> {
+        let pr = self.pinned_pull(r, c, stage).await?;
         if pr["merged"] == true {
             return Ok(Status::Merged(
                 self.confirm_merge(r, stage, sha(&pr["merge_commit_sha"])?)
@@ -607,27 +688,22 @@ impl Forge for GitHub {
             ));
         }
         ensure!(
-            pr["state"] == "open" && stage.merge.is_none() && pr["base"]["sha"] == stage.base,
+            pr["merged"] == false
+                && pr["state"] == "open"
+                && stage.merge.is_none()
+                && pr["base"]["sha"] == stage.base,
             "closed or stale pull request"
         );
         self.base(r).await?;
-        let runs = self
-            .read(
-                r,
-                &format!(
-                    "/commits/{}/check-runs?filter=latest&per_page=100",
-                    stage.head
-                ),
-            )
-            .await?;
-        if !verify_runs(&runs, self.rules(r)?, &stage.head)?
-            || pr["draft"] != false
-            || pr["mergeable"] != true
-            || pr["mergeable_state"] != "clean"
+        let checks = self.required_runs(r, stage).await?;
+        if pr["draft"] != false {
+            return Ok(Status::Waiting);
+        }
+        if checks == Status::Ready && (pr["mergeable"] != true || pr["mergeable_state"] != "clean")
         {
             return Ok(Status::Waiting);
         }
-        Ok(Status::Ready)
+        Ok(checks)
     }
     async fn merge(&self, r: &Repository, c: &Candidate, stage: &Stage) -> Result<Id> {
         ensure!(valid_hash(&c.id), "invalid candidate ID");
@@ -804,14 +880,57 @@ mod tests {
             verify_protection(&protection, &protection["required_status_checks"], &rules).is_err()
         );
         let mut evidence = json!({"total_count":1,"check_runs":[{"head_sha":"head","name":"ci","app":{"id":10},"status":"completed","conclusion":"success"}]});
-        assert!(verify_runs(&evidence, &rules, "head").unwrap());
-        assert!(!verify_runs(&evidence, &rules, "changed").unwrap());
+        assert_eq!(
+            verify_runs(&evidence, &rules, "head").unwrap(),
+            Status::Ready
+        );
+        assert_eq!(
+            verify_runs(&evidence, &rules, "changed").unwrap(),
+            Status::Waiting
+        );
         evidence["check_runs"][0]["app"]["id"] = json!(22);
-        assert!(!verify_runs(&evidence, &rules, "head").unwrap());
+        assert_eq!(
+            verify_runs(&evidence, &rules, "head").unwrap(),
+            Status::Waiting
+        );
         evidence["check_runs"][0]["app"]["id"] = json!(10);
         for conclusion in ["failure", "skipped", "neutral", "cancelled", "timed_out"] {
             evidence["check_runs"][0]["conclusion"] = json!(conclusion);
             assert!(verify_runs(&evidence, &rules, "head").is_err());
         }
+        let mut failed = json!({"id":21,"head_sha":"head","name":"ci","app":{"id":10},"status":"completed","conclusion":"failure"});
+        let result =
+            |run: &Value| verify_runs(&json!({"total_count":1,"check_runs":[run]}), &rules, "head");
+        assert_eq!(
+            result(&failed).unwrap(),
+            Status::CheckFailed(FailedCheck {
+                app_id: 10,
+                run_id: 21
+            })
+        );
+        for (field, value) in [
+            ("head_sha", json!("other")),
+            ("app", json!({"id":22})),
+            ("status", json!("in_progress")),
+        ] {
+            let mut stale = failed.clone();
+            stale[field] = value;
+            assert_eq!(result(&stale).unwrap(), Status::Waiting);
+        }
+        let duplicate = json!({"total_count":2,"check_runs":[failed,failed]});
+        assert_eq!(
+            verify_runs(&duplicate, &rules, "head").unwrap(),
+            Status::Waiting
+        );
+        failed["id"] = json!(0);
+        assert!(result(&failed).is_err());
+        failed["id"] = json!(21);
+        let mut missing = rules;
+        missing.checks.insert("release".into(), 15);
+        let incomplete = json!({"total_count":1,"check_runs":[failed]});
+        assert_eq!(
+            verify_runs(&incomplete, &missing, "head").unwrap(),
+            Status::Waiting
+        );
     }
 }

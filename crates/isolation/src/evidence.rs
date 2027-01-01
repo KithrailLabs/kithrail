@@ -189,6 +189,40 @@ impl Report {
         self.verify_result(self.bound_check(spec, artifact)?)
     }
 
+    /// An author can inspect its own draft before asking for independent
+    /// validation. Keep the byte budget shared between both streams. In
+    /// particular a long compiler transcript must leave room for a failed
+    /// assertion in stdout. This is untrusted context, never a check result.
+    pub fn draft_excerpt(
+        &self,
+        spec: &ProjectSpec,
+        artifact: &str,
+        limit: usize,
+    ) -> Option<String> {
+        self.bound_check(spec, artifact).ok()?;
+        let (err, out) = (self.stderr.trim(), self.stdout.trim());
+        let separate = !err.is_empty() && !out.is_empty();
+        let room = limit.saturating_sub(usize::from(separate));
+        let first = err
+            .len()
+            .min((room / 2).max(room.saturating_sub(out.len())));
+        let mut text = String::new();
+        for (stream, bytes) in [(err, first), (out, room - first)] {
+            if bytes == 0 || stream.is_empty() {
+                continue;
+            }
+            let part = diagnostic(stream, stream.chars().count(), bytes);
+            let end = part.floor_char_boundary(bytes.min(part.len()));
+            if end > 0 {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&part[..end]);
+            }
+        }
+        Some(text)
+    }
+
     /// A correction should only see diagnostic output from its own failed
     /// check. No passing or out-of-scope receipt can supply that output.
     pub fn failure_excerpt(&self, spec: &ProjectSpec, artifact: &str) -> Option<String> {
@@ -514,6 +548,65 @@ mod tests {
         assert!(report.verify(&spec, "candidate").is_err());
         report.spec = digest(&spec);
         assert!(report.verify(&spec, "candidate").is_err());
+    }
+
+    #[test]
+    fn draft_feedback_shares_a_byte_limit_and_keeps_failure_details() {
+        let mut spec = ProjectSpec::observe("Scheduler", "Preserve priority");
+        spec.checks.push(Check {
+            name: "priority".into(),
+            repo: "scheduler".into(),
+            argv: vec!["check".into()],
+            visual: false,
+            capture_after_stdout: None,
+            expected_stdout: None,
+        });
+        let mut report = Report {
+            version: 1,
+            spec: digest(&spec),
+            artifact: "preview".into(),
+            check: "priority".into(),
+            recipe: digest(&spec.checks[0]),
+            status: 101,
+            stdout: format!(
+                "{}assertion failed: critical > directed\n{}",
+                "test earlier ... ok\n".repeat(150),
+                "test later ... ok\n".repeat(400)
+            ),
+            stderr: format!("{}error: test failed", "Compiling helper\n".repeat(300)),
+            truncated: false,
+            millis: 1,
+            screenshot: None,
+            reviewer: None,
+        };
+        let before = digest(&report);
+        for bytes in [128, 256, 1024] {
+            let preview = report.draft_excerpt(&spec, "preview", bytes).unwrap();
+            assert!(preview.contains("error: test failed"));
+            assert!(preview.contains("assertion failed: critical > directed"));
+            assert!(preview.len() <= bytes);
+        }
+        assert_eq!(before, digest(&report));
+        assert!(report.verify(&spec, "preview").is_err());
+        assert!(report.draft_excerpt(&spec, "other", 1024).is_none());
+        report.stdout = "列".repeat(2300);
+        report.stderr = "🚉".repeat(2048);
+        for bytes in [0, 1, 4, 63, 64, 65, 1023] {
+            let preview = report.draft_excerpt(&spec, "preview", bytes).unwrap();
+            assert!(preview.len() <= bytes);
+            if bytes >= 64 {
+                assert!(preview.contains('🚉') && preview.contains('列'));
+            }
+        }
+        report.stdout = "ok\n".into();
+        report.stderr.clear();
+        report.status = 0;
+        assert_eq!(
+            report.draft_excerpt(&spec, "preview", 64).as_deref(),
+            Some("ok")
+        );
+        report.recipe = digest(&"changed command");
+        assert!(report.draft_excerpt(&spec, "preview", 64).is_none());
     }
 
     #[test]

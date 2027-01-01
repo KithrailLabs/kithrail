@@ -479,7 +479,15 @@ async fn draft_pages_and_complete_review_hunks() -> Result<()> {
     for s in ["-echo previous", "+echo downtown", "-obsolete instructions"] {
         assert!(patch.contains(s), "{s} missing from {patch}");
     }
-    assert!(change.review_parts(&tree, 256, 1).await.is_err());
+    for (bytes, turns) in [(256, 1), (384, 1), (128, 5), (4096, 0)] {
+        let err = change.review_parts(&tree, bytes, turns).await.unwrap_err();
+        assert!(err.is::<PatchCapacity>(), "{err}");
+    }
+    // A broken source reference must not hold this reviewer permanently.
+    let mut invalid = change.clone();
+    invalid.changes[0].before = Some("0".repeat(64));
+    let err = invalid.review_parts(&tree, 384, 5).await.unwrap_err();
+    assert!(!err.is::<PatchCapacity>(), "{err}");
     assert_eq!(fs::read_to_string(dir.join("src/line.sh"))?, body);
     Ok(())
 }
@@ -911,6 +919,12 @@ fn connected_scopes_are_local_and_bound_to_reviewable_changes() -> Result<()> {
     let scoped = &engine.repos[0];
     for spec in [&dev, &engine] {
         let repository = &spec.repos[0];
+        let contract = "crates/project/src/self_project/priority_contract.rs";
+        assert!(!editable(spec, repository, contract));
+        assert_eq!(
+            spec.checks[0].argv[4],
+            include_str!("../src/self_project/priority_contract.rs")
+        );
         assert!(repository.inputs.iter().any(|p| p == "crates/windows"));
         assert!(
             spec.protected_paths

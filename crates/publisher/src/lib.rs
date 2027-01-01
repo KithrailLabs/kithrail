@@ -20,7 +20,7 @@ pub enum Visibility {
     Public,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Protection {
     pub repository_id: u64,
@@ -32,7 +32,7 @@ pub struct Protection {
     /// different producer is not evidence.
     pub checks: Map<u64>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Enrollment {
     pub app_id: u64,
@@ -186,15 +186,29 @@ pub fn authorize<'a>(
     Ok(c)
 }
 
+/// Only identifiers from an enrolled, completed check at the exact staged
+/// head. Never copy a check's title, output or log into project guidance.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct FailedCheck {
+    pub app_id: u64,
+    pub run_id: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Waiting,
     Ready,
+    CheckFailed(FailedCheck),
     Merged(Id),
 }
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub enum Outcome {
     Pending,
+    /// Every changed repository was inspected and none has merged.
+    CheckFailed {
+        stage: Stage,
+        check: FailedCheck,
+    },
     Complete(Vec<Receipt>),
 }
 
@@ -211,6 +225,17 @@ pub trait Forge: Sync {
         changes: &ChangeSet,
     ) -> Result<()>;
     async fn inspect(&self, repo: &Repository, c: &Candidate, stage: &Stage) -> Result<Status>;
+    /// Independent, read-only proof of a previously failed pull's closure.
+    /// A transport without an explicit closure check must retain the hold.
+    async fn confirm_closed(
+        &self,
+        _repo: &Repository,
+        _candidate: &Candidate,
+        _stage: &Stage,
+        _failure: &FailedPublication,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     async fn merge(&self, repo: &Repository, c: &Candidate, stage: &Stage) -> Result<Id>;
 }
 /// Invoked synchronously against the local durable state, both before staging
@@ -226,6 +251,78 @@ pub async fn publish(
     v: &View,
     c: &Candidate,
     changes: &ChangeSet,
+) -> Result<Outcome> {
+    advance(forge, guard, v, c, changes, Mode::Publish).await
+}
+
+/// Reconcile only the exact stages in the durable journal. Never create a
+/// branch, stage a change or issue a merge request, even if the forge
+/// reports that every pending pull is ready. Use a read-only credential.
+pub async fn read_receipts(
+    forge: &impl Forge,
+    guard: &impl Journal,
+    v: &View,
+    c: &Candidate,
+    changes: &ChangeSet,
+) -> Result<Outcome> {
+    advance(forge, guard, v, c, changes, Mode::Observe).await
+}
+
+/// Inspect the entire original stage set, including unchanged dependencies.
+/// Only the calling publisher may attest to this observation after a fresh
+/// check of its local grant, the project policy and the replacement's votes.
+pub async fn verify_closed_set(
+    forge: &impl Forge,
+    spec: &ProjectSpec,
+    old: &Candidate,
+    changes: &ChangeSet,
+    failure: &FailedPublication,
+) -> Result<bool> {
+    changes.validate(spec, &old.task)?;
+    ensure!(
+        old.id == failure.candidate
+            && old.spec == digest(spec)
+            && old.artifact == digest(changes)
+            && old.changes == changes.repositories()
+            && old.staged.len() == old.changes.len()
+            && old.staged.contains_key(&failure.repo)
+            && digest(&old.staged) == failure.journal
+            && old.staged.values().all(|stage| stage.merge.is_none()),
+        "incomplete or changed failed publication"
+    );
+    for repo in spec.repos.iter().filter(|r| old.changes.contains(&r.name)) {
+        let stage = old
+            .staged
+            .get(&repo.name)
+            .context("missing original stage")?;
+        ensure!(
+            stage.repo == repo.name && stage.base == repo.revision,
+            "changed staging basis"
+        );
+        if !forge.confirm_closed(repo, old, stage, failure).await? {
+            return Ok(false);
+        }
+        forge.verify_staged(repo, stage, changes).await?;
+    }
+    for repo in &spec.repos {
+        forge.verify_base(repo).await?;
+    }
+    Ok(true)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Publish,
+    Observe,
+}
+
+async fn advance(
+    forge: &impl Forge,
+    guard: &impl Journal,
+    v: &View,
+    c: &Candidate,
+    changes: &ChangeSet,
+    mode: Mode,
 ) -> Result<Outcome> {
     guard.confirm()?;
     ensure!(
@@ -248,6 +345,9 @@ pub async fn publish(
         v.publishing().is_none_or(|current| current.id == c.id),
         "another publication is outstanding"
     );
+    if mode == Mode::Observe && !c.changes.iter().all(|name| c.staged.contains_key(name)) {
+        return Ok(Outcome::Pending);
+    }
     for repo in v.spec.repos.iter().filter(|r| !c.changes.contains(&r.name)) {
         forge.verify_base(repo).await?;
     }
@@ -263,6 +363,7 @@ pub async fn publish(
             forge.verify_staged(repo, s, changes).await?;
             s.clone()
         } else {
+            ensure!(mode == Mode::Publish, "no authority to stage a change");
             guard.confirm()?;
             let s = forge.stage(repo, c, changes).await?;
             ensure!(
@@ -276,6 +377,7 @@ pub async fn publish(
     }
     let mut waiting = false;
     let mut pending_predecessor = false;
+    let mut failed = None;
     for (repo, stage) in &mut order {
         match forge.inspect(repo, c, stage).await? {
             Status::Waiting => {
@@ -284,6 +386,14 @@ pub async fn publish(
             }
             Status::Ready => {
                 ensure!(stage.merge.is_none(), "recorded merge is missing");
+                if mode == Mode::Observe {
+                    waiting = true;
+                }
+                pending_predecessor = true;
+            }
+            Status::CheckFailed(check) => {
+                ensure!(stage.merge.is_none(), "recorded merge is missing");
+                failed.get_or_insert_with(|| (stage.clone(), check));
                 pending_predecessor = true;
             }
             Status::Merged(sha) => {
@@ -291,21 +401,33 @@ pub async fn publish(
                     git_hash(&sha) && stage.merge.as_ref().is_none_or(|m| m == &sha),
                     "remote merge does not match publication history"
                 );
-                if stage.merge.is_none() {
-                    // Persist a previously lost response immediately, even
-                    // when a downstream check is waiting or has failed.
-                    stage.merge = Some(sha);
-                    guard.record(stage)?;
-                }
                 ensure!(
                     !pending_predecessor,
                     "downstream repository merged out of order"
                 );
+                if stage.merge.is_none() {
+                    // Persist a previously lost response immediately, even
+                    // when a downstream check is waiting or has failed.
+                    stage.merge = Some(sha);
+                    if mode == Mode::Observe {
+                        guard.confirm()?;
+                    }
+                    guard.record(stage)?;
+                }
             }
         }
     }
     if waiting {
         return Ok(Outcome::Pending);
+    }
+    if let Some((stage, check)) = failed {
+        // Receipt recovery is read-only. A partially published change must
+        // keep its original journal and cannot start a new task generation.
+        if mode == Mode::Observe || order.iter().any(|(_, s)| s.merge.is_some()) {
+            return Ok(Outcome::Pending);
+        }
+        guard.confirm()?;
+        return Ok(Outcome::CheckFailed { stage, check });
     }
     let mut receipts: Vec<Receipt> = vec![];
     for (repo, mut stage) in order {
@@ -326,9 +448,14 @@ pub async fn publish(
             forge.verify_base(&expected).await?;
         }
         let merge = match forge.inspect(repo, c, &stage).await? {
-            Status::Waiting => return Ok(Outcome::Pending),
+            // A change during the merge pass needs a fresh inspection of
+            // the entire journal, including any just-merged predecessors.
+            Status::Waiting | Status::CheckFailed(_) => return Ok(Outcome::Pending),
             Status::Merged(sha) => sha,
             Status::Ready => {
+                if mode == Mode::Observe {
+                    return Ok(Outcome::Pending);
+                }
                 ensure!(
                     stage.merge.is_none(),
                     "previously merged pull request became unmerged"

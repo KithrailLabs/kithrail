@@ -195,6 +195,9 @@ pub(super) async fn prepare(node: &Runtime, project: &str, index: usize) -> Resu
         ensure!(
             !report.truncated
                 && report.status != 0
+                && report
+                    .stdout
+                    .contains("Scheduler priority contract rejected the order")
                 && report.stdout.contains(&format!("{TEST} ... FAILED")),
             "expected a specific regression before the repair, received {excerpt}"
         );
@@ -212,6 +215,7 @@ pub(super) async fn prepare(node: &Runtime, project: &str, index: usize) -> Resu
 pub(super) fn verify_run(stdout: &str) -> Result<()> {
     ensure!(
         stdout.contains("Kithrail development 6 crates")
+            && stdout.contains("Verified scheduler priority contract")
             && stdout.contains(&format!("{TEST} ... ok"))
             && stdout.contains("older_work_gets_a_turn_even_after_the_age_cap ... ok")
             && stdout.contains("Passed workspace checks for"),

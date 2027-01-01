@@ -12,6 +12,19 @@ mod text;
 
 const PATCH_LIMIT: usize = 10 * 1024 * 1024;
 
+/// A deterministic size or section limit. Callers can distinguish an
+/// unsuitable reviewer from an interrupted read or failed Git invocation.
+#[derive(Debug)]
+pub struct PatchCapacity(&'static str);
+
+impl std::fmt::Display for PatchCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PatchCapacity {}
+
 fn path_name(prefix: char, path: &str) -> String {
     let mut out = format!("\"{prefix}/");
     for b in path.bytes() {
@@ -35,7 +48,10 @@ async fn diff(change: &Change, old: Option<Vec<u8>>, budget: usize) -> Result<St
         old.as_deref(),
         new.as_deref(),
     ) {
-        ensure!(patch.len() <= budget, "patch exceeds preview limit");
+        ensure!(
+            patch.len() <= budget,
+            PatchCapacity("patch exceeds preview limit")
+        );
         return Ok(patch);
     }
     // Only the in-process text renderer is available without a verified Git executable.
@@ -104,7 +120,7 @@ async fn git_diff(
         .await?;
     ensure!(
         raw.len() <= budget,
-        "patch too large for preview. Export the artifact instead"
+        PatchCapacity("patch too large for preview. Export the artifact instead")
     );
     ensure!(
         child.wait().await?.code() == Some(1),
@@ -165,7 +181,10 @@ impl ChangeSet {
             let body =
                 tokio::time::timeout(Duration::from_secs(10), diff(change, previous, remaining))
                     .await??;
-            ensure!(body.len() <= remaining, "patch exceeds preview limit");
+            ensure!(
+                body.len() <= remaining,
+                PatchCapacity("patch exceeds preview limit")
+            );
             patch.push_str(&body);
         }
         ensure!(!patch.is_empty(), "this repository has no changes");
@@ -183,7 +202,10 @@ impl ChangeSet {
         budget: usize,
         limit: usize,
     ) -> Result<Vec<String>> {
-        ensure!(budget >= 256 && limit > 0, "insufficient review capacity");
+        ensure!(
+            budget >= 256 && limit > 0,
+            PatchCapacity("insufficient review capacity")
+        );
         self.validate(&tree.spec, &self.task)?;
         self.validate_sources(tree).await?;
         let mut parts = vec![String::new()];
@@ -198,7 +220,9 @@ impl ChangeSet {
                 if !last.is_empty() && entry.len() <= budget {
                     ensure!(
                         parts.len() < limit,
-                        "complete review requires a larger context or a smaller change"
+                        PatchCapacity(
+                            "complete review requires a larger context or a smaller change"
+                        )
                     );
                     parts.push(entry.to_owned());
                     break;
@@ -211,9 +235,15 @@ impl ChangeSet {
                     .unwrap_or(max);
                 last.push_str(&entry[..take]);
                 entry = &entry[take..];
-                ensure!(parts.len() < limit, "review exceeds authorized model turns");
+                ensure!(
+                    parts.len() < limit,
+                    PatchCapacity("review exceeds authorized model turns")
+                );
                 let next = format!("Continued {path}\n");
-                ensure!(next.len() < budget / 2, "path exceeds review context");
+                ensure!(
+                    next.len() < budget / 2,
+                    PatchCapacity("path exceeds review context")
+                );
                 parts.push(next);
             }
             Ok(())

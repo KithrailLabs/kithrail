@@ -211,11 +211,12 @@ def boot(command,tmp,marker,seconds,verbose=False):
                         if b"Kithrail game test failed" in data:
                             raise RuntimeError("Game checks failed "+data[-2048:].decode(errors="replace"))
                         if marker in data:
-                            print(marker.decode(),flush=True)
+                            if not verbose:
+                                print(marker.decode(),flush=True)
                             return
                 finally:
                     process.kill()
-            raise RuntimeError("x86 guest did not emit expected marker within " + str(seconds) +
+            raise RuntimeError(Path(command[0]).name+" guest did not emit expected marker within " + str(seconds) +
                                " seconds. Console tail " + data[-8192:].decode(errors="replace"))
 
 if __name__ == "__main__":

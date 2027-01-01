@@ -36,6 +36,7 @@ pub(super) struct Observation {
     brief: ObjectiveBrief,
     challenge: Id,
     directory: Option<PathBuf>,
+    enrollment: Option<Enrollment>,
 }
 
 fn verify(data: &Value, peer: &Runtime) -> Result<ObjectiveObservation> {
@@ -50,7 +51,12 @@ fn verify(data: &Value, peer: &Runtime) -> Result<ObjectiveObservation> {
 }
 
 impl Observation {
-    pub(super) async fn begin(rt: &Runtime, project: &str, external: bool) -> Result<Self> {
+    pub(super) async fn begin(
+        rt: &Runtime,
+        project: &str,
+        external: bool,
+        enrollment: Option<Enrollment>,
+    ) -> Result<Self> {
         let view = rt.db.view(project)?;
         ensure!(
             view.objectives.len() == 1 && view.tasks.is_empty(),
@@ -64,7 +70,12 @@ impl Observation {
             "invalid brief"
         );
         let directory = external.then(exchange::directory).transpose()?;
-        let challenge = if let Some(dir) = &directory {
+        ensure!(!(external && enrollment.is_some()), "ambiguous exchange");
+        let challenge = if let Some(enrolled) = &enrollment {
+            enrolled.wallet.write("farm-brief.json", &request)?;
+            enrolled.wallet.commission(rt, project, &objective)?;
+            enrolled.wallet.challenge()?
+        } else if let Some(dir) = &directory {
             exchange::write(dir, "brief.json", &request)?;
             exchange::signal(dir, "request").await?
         } else {
@@ -84,6 +95,7 @@ impl Observation {
             brief: initial.brief,
             challenge,
             directory,
+            enrollment,
         })
     }
 
@@ -166,6 +178,16 @@ impl Observation {
             );
             claims.push(claim);
         }
+        if let Some(enrolled) = &self.enrollment {
+            for (index, claim) in claims[1..].iter().enumerate() {
+                enrolled
+                    .wallet
+                    .write(&format!("farm-{prefix}peer-{index}.json"), claim)?;
+            }
+            enrolled
+                .wallet
+                .write(&format!("farm-{prefix}owner.json"), &claims[0])?;
+        }
         if let Some(dir) = &self.directory {
             // The owner file is the ready signal. Write it last.
             for (index, claim) in claims[1..].iter().enumerate() {
@@ -176,6 +198,142 @@ impl Observation {
         println!(
             "Four simulated operators signed the same {status:?} result against the original issue brief."
         );
+        Ok(())
+    }
+}
+
+/// Only a role-scoped signed observation crosses to the private farm trial.
+/// The test has no wallet key, RPC endpoint, financial balance or network client.
+pub(super) struct Enrollment {
+    wallet: crate::rewards::tests::WalletFixture,
+    author: Id,
+}
+impl Enrollment {
+    pub(super) async fn prepare(rt: &Arc<Runtime>, project: &str, model: &str) -> Result<Self> {
+        let wallet = crate::rewards::tests::WalletFixture::pair(rt)?;
+        let settings = rt.settings();
+        let b = settings
+            .bindings
+            .get(model)
+            .context("missing local author")?;
+        let author = workflow::identity(&rt.db.identity().id(), b);
+        let monitor = tokio::spawn(rt.clone().monitor());
+        // Drive the normal connection scheduler while there are no objectives.
+        // Starting the continuous loop now would race the grant and issue.
+        let introductions = tokio::time::timeout(Duration::from_secs(1800), async {
+            let start = std::time::Instant::now();
+            let mut next = 0;
+            loop {
+                let v = rt.db.view(project)?;
+                ensure!(
+                    v.tasks.is_empty() && v.objectives.is_empty(),
+                    "premature assignment"
+                );
+                if v.agents.get(&author).is_some_and(|agent| {
+                    agent.model == model
+                        && agent.capabilities.contains("implement")
+                        && crate::prompts::full_name(&agent.profile.name)
+                }) && rt.state.lock().jobs.is_empty()
+                {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                rt.dispatch()?;
+                let elapsed = start.elapsed().as_secs();
+                if elapsed >= next {
+                    let status = rt
+                        .control(Control::Status {
+                            project: Some(project.into()),
+                            focus: None,
+                        })
+                        .await?;
+                    let jobs = status["jobs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|j| j["label"].as_str())
+                        .collect::<Vec<_>>();
+                    println!(
+                        "Onboarding at {elapsed}s, {} profiles, jobs {jobs:?}, hold {}.",
+                        v.agents.len(),
+                        status["blocked"]
+                    );
+                    let state=rt.state.lock();
+                    let failures=state.feed.iter().filter(|item|item.error).count();
+                    if failures>0 {println!("Retained {failures} local onboarding failures.");}
+                    if failures>=5 {
+                        // This controlled fixture supplies no personal accounts
+                        // or private projects. Keep prompts out of diagnostics.
+                        bail!("repeated local onboarding failures, inspect isolated profile and worker preconditions");
+                    }
+                    next = elapsed + 30;
+                }
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+        })
+        .await;
+        monitor.abort();
+        let _ = monitor.await;
+        introductions.context("model did not introduce itself before the test deadline")??;
+        let registration = rt.rewards(RewardRequest::Registration {
+            project: project.to_owned(),
+            agent: author.clone(),
+        })?;
+        ensure!(
+            registration["value"]["worker"] == "agent",
+            "identity is not a persistent model"
+        );
+        wallet.write("farm-registration.json", &registration)?;
+        println!(
+            "Real local model introduced. Prospective author consent established before the issue."
+        );
+        Ok(Self { wallet, author })
+    }
+}
+impl Observation {
+    pub(super) async fn finish_farming(
+        &self,
+        rt: &Arc<Runtime>,
+        project: &str,
+        c: &Candidate,
+        proofs: &BTreeSet<&Id>,
+    ) -> Result<()> {
+        let Some(Enrollment { wallet, author }) = &self.enrollment else {
+            return Ok(());
+        };
+        ensure!(
+            c.integrated() && proofs.len() == 3,
+            "incomplete integration"
+        );
+        let handoff = rt.rewards(RewardRequest::Handoff {
+            project: project.to_owned(),
+            candidate: c.id.clone(),
+            agent: author.clone(),
+            kind: Some(ContributionKind::Authored),
+            contribution: None,
+            acknowledge_private: true,
+        })?;
+        let verified: WorkHandoff = serde_json::from_value(handoff.clone())?;
+        verified.verify(&rt.db.identity().id())?;
+        // Only this synthetic pilot exports its controlled mutation reports.
+        // The farm panel independently checks each report before voting.
+        let mut checks = Vec::new();
+        for object in proofs {
+            let evidence = rt
+                .control(Control::Evidence {
+                    project: project.to_owned(),
+                    object: (*object).clone(),
+                    inspect: true,
+                })
+                .await?;
+            let report = &evidence["report"];
+            checks
+                .push(json!({"proof":object,"stdout":report["stdout"],"status":report["status"]}));
+        }
+        wallet.write(
+            "guest-checks.json",
+            &json!({"checks":checks,"merge":c.receipts[0].merge}),
+        )?;
+        wallet.write("handoff.json", &handoff)?;
         Ok(())
     }
 }

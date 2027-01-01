@@ -3,6 +3,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use kithrail_project::Change;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -14,6 +15,29 @@ struct Call {
     status: u16,
     response: Value,
 }
+
+async fn fixture_listener() -> std::io::Result<TcpListener> {
+    // An available port on one loopback family does not imply one on the other.
+    let addresses = [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+    ];
+    TcpListener::bind(addresses.as_slice()).await
+}
+
+fn fixture_client(listener: &TcpListener) -> Result<Transport> {
+    let address = listener.local_addr()?;
+    ensure!(address.ip().is_loopback());
+    Ok(Transport {
+        http: Client::builder()
+            .local_address(address.ip())
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()?,
+        fixture: Some(address),
+    })
+}
+
 fn get(path: &str, response: Value) -> Call {
     Call {
         route: format!("GET /repos/fixture/app{path}"),
@@ -180,6 +204,8 @@ async fn github_checks_identity_branch_and_receipts_over_http() -> Result<()> {
         published: false,
         reopened: false,
         invalidated_by: None,
+        repeated_ci: None,
+        confirmed_correction: None,
     };
     let mut invalid = c.clone();
     invalid.checks[0].proof = "unreviewed text".into();
@@ -220,14 +246,8 @@ async fn github_checks_identity_branch_and_receipts_over_http() -> Result<()> {
         ),
     }];
     read_steps.extend(prerequisites());
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let client = Transport {
-        http: Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()?,
-        fixture: Some(listener.local_addr()?),
-    };
+    let listener = fixture_listener().await?;
+    let client = fixture_client(&listener)?;
     let mock = tokio::spawn(serve(listener, read_steps));
     let reader = GitHub::issue(
         &enrollment,
@@ -300,7 +320,7 @@ async fn github_checks_identity_branch_and_receipts_over_http() -> Result<()> {
         steps.push(get("/pulls/9", pr.clone()));
         steps.extend(prerequisites());
         steps.push(get(&format!("/commits/{head}/check-runs?filter=latest&per_page=100"),json!({
-            "total_count":1,"check_runs":[{"name":"rail","app":{"id":id},"status":"completed","conclusion":result,"head_sha":head}]
+            "total_count":1,"check_runs":[{"id":8244,"name":"rail","app":{"id":id},"status":"completed","conclusion":result,"head_sha":head}]
         })));
     }
     // A visibility change after CI also prevents the final write.
@@ -322,20 +342,14 @@ async fn github_checks_identity_branch_and_receipts_over_http() -> Result<()> {
         ]
     };
     steps.extend(receipts());
-    let mut completed = pr;
+    let mut completed = pr.clone();
     completed["merged"] = json!(true);
     completed["merge_commit_sha"] = json!(merge);
     completed["state"] = json!("closed");
     steps.push(get("/pulls/9", completed.clone()));
     steps.extend(receipts());
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let client = Transport {
-        http: Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()?,
-        fixture: Some(listener.local_addr()?),
-    };
+    let listener = fixture_listener().await?;
+    let client = fixture_client(&listener)?;
     let mock = tokio::spawn(serve(listener, steps));
     let mut gh = GitHub::issue(
         &enrollment,
@@ -387,7 +401,13 @@ async fn github_checks_identity_branch_and_receipts_over_http() -> Result<()> {
     assert!(gh.inspect(&repo, &c, &stage).await.is_err());
     assert!(gh.inspect(&repo, &c, &stage).await.is_err());
     assert_eq!(gh.inspect(&repo, &c, &stage).await?, Status::Waiting);
-    assert!(gh.inspect(&repo, &c, &stage).await.is_err());
+    assert_eq!(
+        gh.inspect(&repo, &c, &stage).await?,
+        Status::CheckFailed(FailedCheck {
+            app_id: 871,
+            run_id: 8244
+        })
+    );
     assert_eq!(gh.inspect(&repo, &c, &stage).await?, Status::Ready);
     assert!(
         gh.merge(&repo, &c, &stage)
@@ -418,6 +438,51 @@ async fn github_checks_identity_branch_and_receipts_over_http() -> Result<()> {
             "checks":"read","administration":"read","statuses":"read"}}),
         ),
     }];
+    let failure = FailedPublication {
+        candidate: c.id.clone(),
+        repo: repo.name.clone(),
+        app_id: 871,
+        run_id: 8244,
+        enrollment: digest(&enrollment),
+        journal: digest(&pending.staged),
+    };
+    let mut closed = pr.clone();
+    closed["state"] = json!("closed");
+    closed["closed_at"] = json!("2026-12-29T00:00:00Z");
+    closed["merged_at"] = Value::Null;
+    recovery.push(get("/pulls/9", pr));
+    recovery.push(get("/pulls/9", completed.clone()));
+    for path in [
+        "/merged",
+        "/base/sha",
+        "/head/sha",
+        "/head/repo/id",
+        "/number",
+        "/closed_at",
+    ] {
+        let mut ambiguous = closed.clone();
+        *ambiguous.pointer_mut(path).unwrap() = Value::Null;
+        recovery.push(get("/pulls/9", ambiguous));
+    }
+    for (tip, app, run) in [
+        ("moved", 871, 8244),
+        (head.as_str(), 872, 8244),
+        (head.as_str(), 871, 8245),
+        (head.as_str(), 871, 8244),
+    ] {
+        recovery.push(get("/pulls/9", closed.clone()));
+        recovery.push(get(
+            &format!("/git/ref/heads/{branch}"),
+            json!({
+                "ref":format!("refs/heads/{branch}"), "object":{"type":"commit","sha":tip}
+            }),
+        ));
+        if tip == head {
+            recovery.push(get(&format!("/commits/{head}/check-runs?filter=latest&per_page=100"), json!({
+                "total_count":1, "check_runs":[{"id":run,"name":"rail","app":{"id":app},"status":"completed","conclusion":"failure","head_sha":head}]
+            })));
+        }
+    }
     for tip in [
         Some(merge.clone()),
         Some(merge.clone()),
@@ -432,14 +497,8 @@ async fn github_checks_identity_branch_and_receipts_over_http() -> Result<()> {
             recovery.extend(base);
         }
     }
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let client = Transport {
-        http: Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()?,
-        fixture: Some(listener.local_addr()?),
-    };
+    let listener = fixture_listener().await?;
+    let client = fixture_client(&listener)?;
     let mock = tokio::spawn(serve(listener, recovery));
     let reader = GitHub::issue(
         &enrollment,
@@ -448,6 +507,30 @@ async fn github_checks_identity_branch_and_receipts_over_http() -> Result<()> {
         true,
     )
     .await?;
+    assert!(
+        gh.confirm_closed(&repo, &pending, &stage, &failure)
+            .await
+            .is_err(),
+        "reader required"
+    );
+    assert!(
+        !reader
+            .confirm_closed(&repo, &pending, &stage, &failure)
+            .await?
+    );
+    for _ in 0..10 {
+        assert!(
+            reader
+                .confirm_closed(&repo, &pending, &stage, &failure)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        reader
+            .confirm_closed(&repo, &pending, &stage, &failure)
+            .await?
+    );
     assert_eq!(
         reader.inspect_branches(&spec, Some(&pending)).await?[&repo.name],
         merge
@@ -548,14 +631,8 @@ async fn discovery_uses_only_project_names_and_only_read_access() -> Result<()> 
             }
             steps.push(call);
         }
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let client = Transport {
-            http: Client::builder()
-                .timeout(Duration::from_secs(5))
-                .no_proxy()
-                .build()?,
-            fixture: Some(listener.local_addr()?),
-        };
+        let listener = fixture_listener().await?;
+        let client = fixture_client(&listener)?;
         let mock = tokio::spawn(serve(listener, steps));
         let inspected = discovery::resolve(
             &client,

@@ -40,10 +40,50 @@ def workspace_packages(runtime):
     return packages
 
 
+def priority_check(suite, env, contract):
+    # A fresh target keeps any existing integration tests intact. Drop it
+    # before running the normal suite, including when the assertion fails.
+    tests = suite / "crates/scheduler/tests"
+    tests.mkdir(exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=tests,
+                                     prefix="kithrail_priority_", suffix=".rs",
+                                     delete=False) as file:
+        file.write(contract)
+        target = Path(file.name)
+    try:
+        command = ["cargo", "test", "--offline", "--frozen", "-p", "kithrail-scheduler",
+                   "--test", target.stem, "--", "--format=pretty", "--test-threads=1"]
+        with tempfile.TemporaryFile(dir=suite) as log:
+            run = subprocess.run(command, cwd=suite, env=env, stdout=log, stderr=subprocess.STDOUT)
+            log.seek(max(0, log.tell() - 8192))
+            tail = log.read(8192)
+        test = b"test required_scheduler_priority_order ... "
+        if run.returncode and test + b"FAILED" in tail.splitlines():
+            print("Scheduler priority contract rejected the order", flush=True)
+        if run.returncode or test + b"ok" not in tail.splitlines():
+            return tail.decode("utf-8", errors="replace")
+        print("Verified scheduler priority contract", flush=True)
+        return None
+    finally:
+        target.unlink()
+
+
+def verify_workspace(suite, env, contract, runtime):
+    failure = priority_check(suite, env, contract)
+    command = ["cargo", "test", "--workspace", "--offline", "--frozen", "--tests"]
+    if runtime:
+        command.extend(["--quiet", "--no-fail-fast"])
+    # Preserve the original tests' diagnostics for a broken checkout.
+    subprocess.run([*command, "--", "--test-threads=1"], cwd=suite, env=env, check=True)
+    if failure is not None:
+        print(failure, file=sys.stderr)
+        raise ValueError("Required scheduler priority test failed or did not run")
+
+
 def check():
     root = Path.cwd()
-    runtime = sys.argv[1:] == ["runtime"]
-    if sys.argv[1:] and not runtime:
+    runtime = sys.argv[2:] == ["runtime"]
+    if len(sys.argv) < 2 or not sys.argv[1].strip() or (sys.argv[2:] and not runtime):
         raise ValueError("Unexpected development scope")
     packages = workspace_packages(runtime)
     targets = ["crates/" + name for name in packages]
@@ -78,11 +118,8 @@ def check():
         if not selected <= inventory(root / "Cargo.lock"):
             raise ValueError("A dependency differs from the approved lock")
         print("Kithrail development", len(targets), "crates,", len(selected), "locked packages", flush=True)
-        command = ["cargo", "test", "--workspace", "--offline", "--frozen", "--tests"]
-        if runtime:
-            command.extend(["--quiet", "--no-fail-fast"])
         try:
-            subprocess.run([*command, "--", "--test-threads=1"], cwd=suite, env=env, check=True)
+            verify_workspace(suite, env, sys.argv[1], runtime)
         finally:
             print("Guest disk remaining after tests:", shutil.disk_usage(suite).free // (1 << 20), "MiB",
                   flush=True)

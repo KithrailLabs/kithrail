@@ -46,6 +46,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 struct Local<'a> {
     dir: &'a Path,
     offline: AtomicBool,
+    consumer_failed: bool,
+    closed: Vec<&'static str>,
     log: Mutex<Vec<String>>,
     drift: Option<&'a Path>,
 }
@@ -117,6 +119,12 @@ impl Forge for Local<'_> {
         );
         let base = git(&path, &["rev-parse", "main"])?;
         if base == stage.base {
+            if self.consumer_failed && r.name == "game" {
+                return Ok(Status::CheckFailed(FailedCheck {
+                    app_id: 17,
+                    run_id: 492,
+                }));
+            }
             return Ok(Status::Ready);
         }
         ensure!(
@@ -124,6 +132,27 @@ impl Forge for Local<'_> {
             "unexpected merge"
         );
         Ok(Status::Merged(base))
+    }
+    async fn confirm_closed(
+        &self,
+        r: &Repository,
+        c: &Candidate,
+        stage: &Stage,
+        failure: &FailedPublication,
+    ) -> Result<bool> {
+        let expected = if r.name == failure.repo {
+            Status::CheckFailed(FailedCheck {
+                app_id: failure.app_id,
+                run_id: failure.run_id,
+            })
+        } else {
+            Status::Ready
+        };
+        ensure!(
+            self.inspect(r, c, stage).await? == expected,
+            "unexpected stage state"
+        );
+        Ok(self.closed.contains(&r.name.as_str()))
     }
     async fn merge(&self, r: &Repository, _: &Candidate, stage: &Stage) -> Result<Id> {
         let path = self.dir.join(&r.name);
@@ -243,12 +272,14 @@ async fn validated_multi_repo_feature_lands_once_after_response_loss() -> Result
     let mut agents = vec![];
     for name in ["A", "B", "C", "D"] {
         let agent = Agent {
+            generation: None,
             weight_license: None,
             node: db.identity().id(),
             provider: "local".into(),
             model: name.into(),
             family: name.into(),
             profile: Profile {
+                personality: None,
                 name: name.into(),
                 presentation: "neutral".into(),
                 avatar: Avatar::default(),
@@ -377,10 +408,49 @@ async fn validated_multi_repo_feature_lands_once_after_response_loss() -> Result
     let mut forge = Local {
         dir,
         offline: AtomicBool::new(true),
+        consumer_failed: false,
+        closed: vec![],
         log: Mutex::default(),
         drift: None,
     };
     let view = db.view(&p)?;
+    assert_eq!(
+        kithrail_publisher::read_receipts(&forge, &guard, &view, &view.candidates[&id], &changes)
+            .await?,
+        Outcome::Pending
+    );
+    assert!(forge.log.lock().unwrap().is_empty());
+    // Observe each possible closure set against the same two private stages.
+    // No inspection can merge or retire a partially closed publication.
+    forge.consumer_failed = true;
+    let Outcome::CheckFailed { stage, check } =
+        publish(&forge, &guard, &view, &view.candidates[&id], &changes).await?
+    else {
+        bail!("missing failed consumer")
+    };
+    let view = db.view(&p)?;
+    let old = &view.candidates[&id];
+    let failure = FailedPublication {
+        candidate: id.clone(),
+        repo: stage.repo,
+        app_id: check.app_id,
+        run_id: check.run_id,
+        journal: digest(&old.staged),
+        enrollment: digest(&enrollment),
+    };
+    for closed in [vec![], vec!["source"], vec!["game"], vec!["source", "game"]] {
+        forge.closed = closed;
+        assert_eq!(
+            verify_closed_set(&forge, &view.spec, old, &changes, &failure).await?,
+            forge.closed.len() == 2
+        );
+    }
+    assert_eq!(
+        *forge.log.lock().unwrap(),
+        vec!["stage-source", "stage-game"]
+    );
+    forge.closed.clear();
+    forge.consumer_failed = false;
     let error = publish(&forge, &guard, &view, &view.candidates[&id], &changes)
         .await
         .unwrap_err();
@@ -388,6 +458,43 @@ async fn validated_multi_repo_feature_lands_once_after_response_loss() -> Result
     let view = db.view(&p)?;
     assert_eq!(view.candidates[&id].staged.len(), 2);
     assert_eq!(view.publishing().unwrap().id, id);
+    let before = forge.log.lock().unwrap().clone();
+    assert_eq!(
+        kithrail_publisher::read_receipts(&forge, &guard, &view, &view.candidates[&id], &changes)
+            .await?,
+        Outcome::Pending
+    );
+    assert_eq!(
+        *forge.log.lock().unwrap(),
+        before,
+        "a receipt reader must never merge the ready consumer"
+    );
+    let view = db.view(&p)?;
+    assert!(view.candidates[&id].staged["source"].merge.is_some());
+    assert!(
+        verify_closed_set(
+            &forge,
+            &view.spec,
+            &view.candidates[&id],
+            &changes,
+            &failure
+        )
+        .await
+        .is_err()
+    );
+    // The failure is genuine, but after a source merge an ordinary
+    // correction would describe the wrong base. Keep the partial receipt.
+    forge.consumer_failed = true;
+    assert_eq!(
+        publish(&forge, &guard, &view, &view.candidates[&id], &changes).await?,
+        Outcome::Pending
+    );
+    assert_eq!(
+        db.view(&p)?.candidates[&id].staged,
+        view.candidates[&id].staged
+    );
+    assert_eq!(*forge.log.lock().unwrap(), before);
+    forge.consumer_failed = false;
     let mut competing = view.clone();
     let mut other = competing.candidates[&id].clone();
     other.id = digest(&"other");
@@ -404,6 +511,11 @@ async fn validated_multi_repo_feature_lands_once_after_response_loss() -> Result
     .unwrap_err();
     assert!(blocked.to_string().contains("outstanding"));
     emit(Action::Pause { paused: true })?;
+    assert!(
+        kithrail_publisher::read_receipts(&forge, &guard, &view, &view.candidates[&id], &changes)
+            .await
+            .is_err()
+    );
     assert!(
         publish(&forge, &guard, &view, &view.candidates[&id], &changes)
             .await

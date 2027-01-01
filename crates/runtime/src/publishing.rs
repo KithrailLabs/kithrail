@@ -3,6 +3,31 @@
 use super::*;
 use kithrail_publisher::{Enrollment, GitHub};
 
+pub(super) struct LocalPublisher<'a> {
+    enrolled: bool,
+    local: Option<&'a Enrollment>,
+    pub(super) valid: bool,
+}
+
+/// Check only this device's local authority. A signed designation does not
+/// tell other peers whether its publisher still has a usable grant.
+pub(super) fn local_publisher<'a>(
+    node: &str,
+    view: &View,
+    policy: &Policy,
+    settings: &'a Settings,
+) -> LocalPublisher<'a> {
+    let assignment = settings.projects.get(&view.project);
+    let enrolled = assignment.is_some_and(|a| a.covers(view));
+    LocalPublisher {
+        enrolled,
+        local: assignment.and_then(|a| a.publication.as_ref()),
+        valid: assignment
+            .and_then(|a| a.publisher(view))
+            .is_some_and(|e| enrolled && e.check(node, view, policy).is_ok()),
+    }
+}
+
 impl Runtime {
     pub(crate) fn publication_info(
         &self,
@@ -12,17 +37,23 @@ impl Runtime {
     ) -> Value {
         let node = self.db.identity().id();
         let here = policy.publisher == node;
-        let assignment = settings.projects.get(&view.project);
-        let enrolled = assignment.is_some_and(|a| a.covers(view));
-        let local = assignment.and_then(|a| a.publication.as_ref());
-        let valid = assignment
-            .and_then(|a| a.publisher(view))
-            .is_some_and(|e| enrolled && e.check(&node, view, policy).is_ok());
+        let LocalPublisher {
+            enrolled,
+            local,
+            valid,
+        } = local_publisher(&node, view, policy, settings);
         let outstanding = view.publishing().map(|c| {
+            // A cancellation or a revised objective can leave the old votes
+            // intact. Match the publisher's task gate even if those votes
+            // still rank this candidate first. Keep the journal for recovery.
+            let current = view.tasks.get(&c.task).is_some_and(|task| {
+                view.state(task, now()) == State::Integration
+                    && view.winner(&c.task).is_some_and(|w| w.id == c.id)
+            });
             json!({
                 "id":c.id,"merged":c.staged.values().filter(|s|s.merge.is_some()).count(),
                 "repositories":c.changes.len(),"staged":c.staged.len(),
-                "stale":c.epoch!=view.epoch || !view.winner(&c.task).is_some_and(|w|w.id==c.id)
+                "stale":c.epoch!=view.epoch || !current
             })
         });
         // Distinguish an approved policy from a usable publication route.
@@ -327,7 +358,7 @@ impl Runtime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -369,28 +400,14 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn local_publisher_opt_in_never_survives_redesignation() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let who = kithrail_identity::Identity::generate();
-        let db = Store::open(root.path().join("data"), who.clone())?;
-        let rt = Runtime::new(db.clone(), root.path().into(), None)?;
-        let mut spec = kithrail_project::example()?.0;
-        spec.publish = true;
-        let p = db.create(spec.clone())?;
-        let sign = |enabled| -> Result<()> {
-            let state = db.view(&p)?.publisher_state(db.charter(&p)?.current());
-            db.designate_publisher(&p, &state, who.id(), enabled)?;
-            Ok(())
-        };
-        sign(true)?;
-        let mut a = Assignment::new(spec);
+    pub(crate) fn enrolled(view: &View, node: Id) -> Assignment {
+        let mut a = Assignment::new(view.spec.clone());
         a.replicated_input = true;
         a.publication = Some(Enrollment {
             app_id: 2,
             installation_id: 3,
-            project: p.clone(),
-            node: who.id(),
+            project: view.project.clone(),
+            node,
             expires: now() + 600,
             repositories: Map::from([(
                 "demo".into(),
@@ -403,9 +420,314 @@ mod tests {
                 },
             )]),
         });
-        a.publication_epoch = Some(db.view(&p)?.epoch);
+        a.publication_epoch = Some(view.epoch);
+        a
+    }
+
+    // Drive the signed projection up to an open pull request. This test
+    // needs no provider, GitHub client, running dispatcher or real grant.
+    fn stage_reviewed_change(db: &Store, project: &str) -> Result<(Id, Id)> {
+        let emit = |action| db.append(project, action);
+        let spec = db.view(project)?.spec;
+        let title = "Keep the destination visible while boarding";
+        let objective = id();
+        emit(Action::Goal {
+            id: objective.clone(),
+            revision: 1,
+            title: title.into(),
+            priority: Priority::Directed,
+            goal: Goal {
+                persistent: true,
+                target: None,
+            },
+        })?;
+        let tasks = prompts::issue_plan(title, &prompts::rules(title), &spec)?;
+        let task = task_id(&objective, 1, &tasks[0].key);
+        emit(Action::Plan {
+            objective,
+            revision: 1,
+            tasks,
+        })?;
+        let mut agents = Vec::new();
+        for n in 0..3 {
+            let agent = Agent {
+                node: db.identity().id(),
+                generation: None,
+                provider: "local".into(),
+                model: format!("fixture-{n}"),
+                family: "fixture".into(),
+                weight_license: None,
+                context: 8192,
+                capabilities: ["implement".into(), "review".into()].into(),
+                profile: Profile {
+                    personality: None,
+                    name: "Fixture Worker".into(),
+                    presentation: "neutral".into(),
+                    avatar: Avatar::default(),
+                },
+            };
+            agents.push(agent.id());
+            emit(Action::Profile { agent })?;
+        }
+        let attempt = id();
+        emit(Action::Claim {
+            task: task.clone(),
+            agent: agents[0].clone(),
+            attempt: attempt.clone(),
+            score: 10_000,
+            until: now() + 300,
+            basis: None,
+        })?;
+        emit(Action::Start {
+            attempt: attempt.clone(),
+        })?;
+        emit(Action::Submit {
+            attempt: attempt.clone(),
+            artifact: digest("boarding edit"),
+            changes: ["demo".into()].into(),
+            coauthors: Default::default(),
+            usage: Usage::default(),
+            rebased_from: None,
+        })?;
+        let candidate = db.view(project)?.attempts[&attempt].result.clone().unwrap();
+        let checks = |who: &str| {
+            vec![Finding {
+                check: "boarding".into(),
+                passed: true,
+                proof: digest(&("check", who)),
+                failure: None,
+            }]
+        };
+        emit(Action::Validate {
+            candidate: candidate.clone(),
+            checks: checks("validator"),
+        })?;
+        for reviewer in &agents[1..] {
+            emit(Action::Review {
+                candidate: candidate.clone(),
+                reviewer: reviewer.clone(),
+                approve: true,
+                blocking: false,
+                evidence: "The boarding display retained the destination on arrival.".into(),
+                reruns: checks(reviewer),
+                suggestion: None,
+            })?;
+        }
+        emit(Action::Publication {
+            candidate: candidate.clone(),
+            stage: Stage {
+                repo: "demo".into(),
+                base: spec.repos[0].revision.clone(),
+                head: "e".repeat(40),
+                pr: 17,
+                merge: None,
+            },
+        })?;
+        Ok((task, candidate))
+    }
+
+    #[test]
+    fn recap_reopens_on_publisher_withdrawal_or_expiry_until_reenrollment() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = |name| {
+            Store::open(
+                root.path().join(name),
+                kithrail_identity::Identity::generate(),
+            )
+        };
+        let db = store("publisher")?;
+        let peer = store("peer")?;
+        let mut spec = kithrail_project::example()?.0;
+        spec.publish = true;
+        let project = db.create(spec)?;
+        db.change_policy(&project, |policy| policy.allow_publish = true)?;
+        let grant = Grant {
+            device: peer.identity().device(),
+            role: Role::Contributor,
+            trusted: false,
+            expires: 0,
+        };
+        peer.join(&db.identity().id(), &db.invite(&project, grant, 600)?)?;
+        let (_, candidate) = stage_reviewed_change(&db, &project)?;
+        let records = db.record_ids(&project)?;
+        let rt = Runtime::new(db.clone(), root.path().join("owner"), None)?;
+        let enroll = || -> Result<()> {
+            let mut config = rt.settings();
+            config.contribution.enabled = true;
+            config.projects.insert(
+                project.clone(),
+                enrolled(&db.view(&project)?, db.identity().id()),
+            );
+            rt.apply_settings(config, None)
+        };
+        let acknowledge = |route: &str, phase: &str, attention: bool| -> Result<()> {
+            let status = rt.publication_info(
+                &db.view(&project)?,
+                db.charter(&project)?.current(),
+                &rt.settings(),
+            );
+            assert_eq!(status["route"]["mode"], route);
+            let page = rt.recap(None, false, None, None)?;
+            assert_eq!(page["changed"], 1);
+            let row = &page["items"][0];
+            assert_eq!(row["candidate"], candidate);
+            assert_eq!(row["phase"], phase);
+            assert_eq!(row["attention"], attention);
+            rt.recap(None, false, None, page["revision"].as_str())?;
+            assert_eq!(rt.recap(None, false, None, None)?["changed"], 0);
+            Ok(())
+        };
+        acknowledge("scope", "publisher_hold", true)?;
+        enroll()?;
+        acknowledge("enrolled", "integrating", false)?;
+        rt.withdraw_publisher(&project)?;
+        acknowledge("grant", "publisher_hold", true)?;
+        enroll()?;
+        acknowledge("enrolled", "integrating", false)?;
+        // Model the passage of time without a signed event or a dashboard bump.
+        {
+            let mut state = rt.state.lock();
+            let a = state.settings.projects.get_mut(&project).unwrap();
+            a.publication.as_mut().unwrap().expires = now() - 1;
+        }
+        acknowledge("grant", "publisher_hold", true)?;
+        peer.ingest(&project, &db.records(&project, &records)?)?;
+        let other = Runtime::new(peer, root.path().join("observer"), None)?;
+        let page = other.recap(None, false, None, None)?;
+        assert_eq!(page["items"][0]["phase"], "integrating");
+        assert_eq!(page["attention"], 0);
+        enroll()?;
+        acknowledge("enrolled", "integrating", false)?;
+        assert_eq!(db.record_ids(&project)?, records);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_superseded_stages_require_reconciliation_after_replay() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Store::open(
+            root.path().join("data"),
+            kithrail_identity::Identity::generate(),
+        )?;
+        let rt = Runtime::new(db.clone(), root.path().into(), None)?;
+        for stopped in [State::Cancelled, State::Superseded] {
+            let mut spec = kithrail_project::example()?.0;
+            spec.publish = true;
+            let project = db.create(spec)?;
+            db.change_policy(&project, |policy| policy.allow_publish = true)?;
+            let (task, candidate) = stage_reviewed_change(&db, &project)?;
+            let staged = db.view(&project)?;
+            assert_eq!(
+                staged.state(&staged.tasks[&task], now()),
+                State::Integration
+            );
+            {
+                let mut state = rt.state.lock();
+                state.settings.contribution.enabled = true;
+                state
+                    .settings
+                    .projects
+                    .insert(project.clone(), enrolled(&staged, db.identity().id()));
+            }
+            let status = || Control::Publisher {
+                project: project.clone(),
+            };
+            let before = rt.control(status()).await?;
+            assert_eq!(before["route"]["mode"], "enrolled");
+            assert_eq!(before["outstanding"]["id"], candidate);
+            assert_eq!(before["outstanding"]["stale"], false);
+            let interrupt = if stopped == State::Cancelled {
+                Control::Cancel {
+                    project: project.clone(),
+                    task: task.clone(),
+                    round: 0,
+                }
+            } else {
+                Control::Steer {
+                    project: project.clone(),
+                    objective: staged.tasks[&task].objective.clone(),
+                    revision: 1,
+                    title: "Also show the final platform during boarding".into(),
+                    goal: None,
+                }
+            };
+            rt.control(interrupt).await?;
+            db.rebuild(&project)?;
+            let after = rt.control(status()).await?;
+            assert_eq!(after["route"]["mode"], "reconcile");
+            assert_eq!(after["outstanding"]["stale"], true);
+            assert_eq!(after["outstanding"]["id"], candidate);
+            assert_eq!(after["local_valid"], true);
+            assert_eq!(after["local"], before["local"]);
+            let replay = db.view(&project)?;
+            assert_eq!(replay.state(&replay.tasks[&task], now()), stopped);
+            let held = replay.publishing().unwrap();
+            assert_eq!(held.id, candidate);
+            assert_eq!(digest(held), digest(&staged.candidates[&candidate]));
+            assert!(held.receipts.is_empty() && replay.publication_order.is_empty());
+
+            // Withdrawal stops writes. Saving an identical spec cannot clear
+            // the hold. Only an explicit owner edit after checking the branch
+            // tips moves the project on, without recording an invented merge.
+            rt.control(Control::Pause {
+                project: Some(project.clone()),
+                paused: true,
+            })
+            .await?;
+            rt.control(Control::WithdrawPublisher {
+                project: project.clone(),
+            })
+            .await?;
+            let update = |spec| Control::UpdateProject {
+                project: project.clone(),
+                expected: digest(&replay.spec),
+                spec,
+            };
+            let records = db.record_ids(&project)?;
+            rt.control(update(replay.spec.clone())).await?;
+            assert_eq!(db.record_ids(&project)?, records);
+            db.rebuild(&project)?;
+            let paused = rt.control(status()).await?;
+            assert_eq!(paused["route"]["mode"], "reconcile");
+            assert_eq!(paused["outstanding"], after["outstanding"]);
+            let mut revised = replay.spec.clone();
+            if stopped == State::Cancelled {
+                revised
+                    .vision
+                    .push_str(" The original display change was withdrawn.");
+            } else {
+                revised.repos[0].revision = "d".repeat(40);
+            }
+            rt.control(update(revised)).await?;
+            db.rebuild(&project)?;
+            let cleared = rt.control(status()).await?;
+            assert!(cleared["outstanding"].is_null() && cleared["local"].is_null());
+            assert_eq!(cleared["route"]["mode"], "paused");
+            assert_eq!(cleared["enrolled"], false);
+            let current = db.view(&project)?;
+            assert_eq!(digest(&current.candidates[&candidate]), digest(held));
+            assert!(current.publication_order.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_publisher_opt_in_never_survives_redesignation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let who = kithrail_identity::Identity::generate();
+        let db = Store::open(root.path().join("data"), who.clone())?;
+        let rt = Runtime::new(db.clone(), root.path().into(), None)?;
+        let mut spec = kithrail_project::example()?.0;
+        spec.publish = true;
+        let p = db.create(spec)?;
+        let sign = |enabled| -> Result<()> {
+            let state = db.view(&p)?.publisher_state(db.charter(&p)?.current());
+            db.designate_publisher(&p, &state, who.id(), enabled)?;
+            Ok(())
+        };
+        sign(true)?;
         let config = Settings {
-            projects: Map::from([(p.clone(), a.clone())]),
+            projects: Map::from([(p.clone(), enrolled(&db.view(&p)?, who.id()))]),
             ..Default::default()
         };
         assert!(

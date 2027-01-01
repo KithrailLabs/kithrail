@@ -20,12 +20,16 @@ fn main() -> io::Result<()> {
     let source = fs::read_to_string(SOURCE)?;
     let test = fs::read_to_string(TEST)?;
     compile(TEST)?;
-    let original = Command::new("./thread-tests").arg("--quiet").output()?;
+    // The module brings its own unit tests. Their count may change independently
+    // of this proposal. Require the requested test to run and the full suite to pass.
+    let original = Command::new("./thread-tests")
+        .args(["--format", "pretty", "--color", "never", "--test-threads=1"])
+        .output()?;
+    let expected = format!("test {NAME} ... ok");
+    let output = String::from_utf8_lossy(&original.stdout);
     assert!(
-        original.status.success()
-            && String::from_utf8_lossy(&original.stdout).contains("2 passed; 0 failed"),
-        "both the new and existing tests must pass against Kithrail\n{}",
-        String::from_utf8_lossy(&original.stdout)
+        original.status.success() && output.lines().any(|line| line == expected),
+        "both the new and existing tests must pass against Kithrail\n{output}"
     );
     fs::create_dir_all("mutant/tests")?;
     fs::create_dir_all("mutant/src")?;

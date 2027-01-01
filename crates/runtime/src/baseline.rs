@@ -200,6 +200,30 @@ impl Baseline {
     }
 }
 
+impl BaselineSource {
+    pub(super) fn verify(&self, state: &Inner, v: &View, report: &Baseline) -> Result<()> {
+        ensure!(
+            !state.jobs.contains_key(&format!("{}/baseline", v.project)),
+            "a new baseline is running"
+        );
+        let assignment = state
+            .settings
+            .projects
+            .get(&v.project)
+            .context("project no longer enrolled")?;
+        ensure!(
+            assignment.covers(v)
+                && report.draft_key(v).as_ref() == Some(&self.expected)
+                && report
+                    .checks
+                    .iter()
+                    .any(|c| c.name == self.check && !c.passed),
+            "baseline or project changed. Reopen the failed check to draft an objective"
+        );
+        Ok(())
+    }
+}
+
 impl Runtime {
     pub(crate) fn baseline_objective(
         &self,
@@ -215,31 +239,11 @@ impl Runtime {
             "expected a new objective"
         );
         let state = self.state.lock();
-        ensure!(
-            !state.jobs.contains_key(&format!("{project}/baseline")),
-            "a new baseline is running"
-        );
-        let assignment = state
-            .settings
-            .projects
-            .get(project)
-            .context("project no longer enrolled")?;
         self.db.append_from_local(
             project,
             &format!("baseline/{project}"),
             action,
-            |v, report: Baseline| {
-                ensure!(
-                    assignment.covers(v)
-                        && report.draft_key(v).as_ref() == Some(&source.expected)
-                        && report
-                            .checks
-                            .iter()
-                            .any(|c| c.name == source.check && !c.passed),
-                    "baseline or project changed. Reopen the failed check to draft an objective"
-                );
-                Ok(())
-            },
+            |v, report: Baseline| source.verify(&state, v, &report),
         )?;
         drop(state);
         self.bump(project);
@@ -348,6 +352,8 @@ impl Runtime {
         );
         // Replace any prior successful result before dispatch. A crash can
         // leave an incomplete transcript but never a stale green status.
+        ensure!(state.fresh_reading(now()), physical::WAITING_FOR_READING);
+        self.db.prepay_compute()?;
         Baseline::begin(&job).checkpoint(self, &job)?;
         state.jobs.insert(job.key.clone(), job.clone());
         drop(state);
@@ -372,6 +378,7 @@ impl Runtime {
         self.progress_label(job, "Reading pinned commits", false);
         let tree = self.tree(v).await?;
         self.permitted(job, &self.db.view(&job.project)?)?;
+        self.preflight_cargo(v, &tree)?;
         self.progress_label(job, "Starting private VM", false);
         let mut session = Session::for_tree(&vm, job.token.clone(), &tree).await?;
         self.track_guest(job, &session);
@@ -495,31 +502,58 @@ mod tests {
         b.finish(&v.spec)?;
         b.checkpoint(&rt, &job)?;
         let expected = b.draft_key(&v).unwrap();
-        let request = |name: &str| -> Control {
+        let draft = |name: &str, expected: &str| -> Control {
             serde_json::from_value(json!({
                 "op":"objective","project":p,"title":"Reproduce this on the pinned revision",
                 "from_baseline":{"check": name, "expected":expected}
             }))
             .unwrap()
         };
+        let request = |name: &str| draft(name, &expected);
         for check in ["first", "unknown"] {
             assert!(rt.control(request(check)).await.is_err());
         }
         rt.state.lock().jobs.insert(job.key.clone(), job.clone());
         assert!(rt.control(request("second")).await.is_err());
         rt.state.lock().jobs.clear();
+        // Isolate each cause of staleness. A live checkpoint updates the
+        // completion timestamp and can cross a second even on a quiet host.
+        let key = format!("baseline/{p}");
+        let held = |approval: Option<&str>| -> Control {
+            serde_json::from_value(json!({
+                "op":"farm","request":{"action":"create_held","approval":approval,"draft":{
+                    "project":p,"title":"Check the second failure","mode":"funded",
+                    "goal":{"persistent":true,"expected":digest(&v.spec),"target":null},
+                    "from_baseline":{"check":"second","expected":expected}
+                }}
+            }))
+            .unwrap()
+        };
+        let reserved = rt.control(held(None)).await?;
         let run = b.run.replace(id());
-        b.checkpoint(&rt, &job)?;
+        rt.db.set_local(&key, &b)?;
+        assert!(
+            rt.control(held(reserved["approval"].as_str()))
+                .await
+                .is_err()
+        );
+        assert_eq!(rt.farm_request(FarmRequest::Status)?["holds"], json!([]));
+        assert!(rt.db.view(p)?.objectives.is_empty());
         assert!(rt.control(request("second")).await.is_err());
         b.run = run;
         b.checks[1].output.push('!');
-        b.checkpoint(&rt, &job)?;
+        rt.db.set_local(&key, &b)?;
         assert!(rt.control(request("second")).await.is_err());
         b.checks[1].output.pop();
-        b.checkpoint(&rt, &job)?;
+        assert_eq!(b.draft_key(&v).as_ref(), Some(&expected));
+        b.finished += 1;
+        rt.db.set_local(&key, &b)?;
+        assert!(rt.control(request("second")).await.is_err());
         assert!(rt.db.view(p)?.objectives.is_empty());
 
-        let reply = rt.control(request("second")).await?;
+        let current = rt.baseline(&v)?.unwrap().draft_key(&v).unwrap();
+        assert_ne!(current, expected);
+        let reply = rt.control(draft("second", &current)).await?;
         let saved = rt.db.view(p)?;
         assert_eq!(
             saved.objectives[reply["objective"].as_str().unwrap()].title,
@@ -527,10 +561,31 @@ mod tests {
         );
         assert!(saved.candidates.is_empty());
         let history = serde_json::to_string(&rt.db.records(p, &rt.db.record_ids(p)?)?)?;
-        for local in ["secret.log", "private-error", &expected] {
+        for local in ["secret.log", "private-error", &expected, &current] {
             assert!(!history.contains(local));
         }
         assert!(rt.baseline(&saved)?.unwrap().draft_key(&saved).is_some());
+        // A stale invitation can never authorize a later run. Preview the
+        // original pinned failure again before creating the held goal.
+        b.finished -= 1;
+        rt.db.set_local(&key, &b)?;
+        let reserved = rt.control(held(None)).await?;
+        let created = rt.control(held(reserved["approval"].as_str())).await?;
+        let objective = created["objective"].as_str().unwrap();
+        assert!(rt.db.view(p)?.goals[objective].persistent);
+        assert_eq!(
+            rt.farm_request(FarmRequest::Status)?["holds"][0]["objective"],
+            objective
+        );
+        let history = serde_json::to_string(&rt.db.records(p, &rt.db.record_ids(p)?)?)?;
+        for local in [
+            "secret.log",
+            "private-error",
+            &expected,
+            reserved["approval"].as_str().unwrap(),
+        ] {
+            assert!(!history.contains(local));
+        }
         Ok(())
     }
 

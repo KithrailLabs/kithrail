@@ -435,6 +435,76 @@ fn public_operators_cannot_share_validator_author_or_review_seats() {
 }
 
 #[test]
+fn public_validation_preserves_both_routine_reviewers_without_inventing_a_vote() {
+    let (mut v, mut p, agents) = project(4);
+    let nodes = agents
+        .iter()
+        .map(|(a, _)| a.node.clone())
+        .collect::<Vec<_>>();
+    let mut c = v.candidates["c"].clone();
+    c.validator = None;
+    c.checks.clear();
+    let spare = &nodes[3];
+    v.agents
+        .get_mut(&agents[3].0.id())
+        .unwrap()
+        .capabilities
+        .remove("review");
+    assert!(validation_preferences(&v, &p, &c, 101).is_empty());
+    p.public_reviews = Some(ReviewRoster {
+        operators: nodes.iter().map(|id| (id.clone(), digest(id))).collect(),
+        excluded: Default::default(),
+    });
+    let rank = validation_preferences(&v, &p, &c, 101);
+    assert_eq!(rank.len(), 3);
+    assert!(!rank.contains_key(&nodes[0]));
+    for reviewer in &nodes[1..3] {
+        assert!(rank[spare] > rank[reviewer]);
+        c.validator = Some(reviewer.clone());
+        assert!(!remaining_reviewers(&v, &p, &c, 101, |_, _| true).feasible());
+    }
+    c.validator = Some(spare.clone());
+    assert!(remaining_reviewers(&v, &p, &c, 101, |_, _| true).feasible());
+    assert!(c.reviews.is_empty() && validation_preferences(&v, &p, &c, 101).is_empty());
+
+    c.validator = None;
+    p.public_reviews
+        .as_mut()
+        .unwrap()
+        .operators
+        .insert(spare.clone(), digest(&nodes[1]));
+    let linked = validation_preferences(&v, &p, &c, 101);
+    assert_eq!(linked[spare], linked[&nodes[1]]);
+    p.grants.get_mut(spare).unwrap().expires = 101;
+    assert!(!validation_preferences(&v, &p, &c, 101).contains_key(spare));
+}
+
+#[test]
+fn higher_risk_validation_preserves_the_only_second_family() {
+    let (v, mut p, agents) = project(5);
+    let nodes = agents
+        .iter()
+        .map(|(a, _)| a.node.clone())
+        .collect::<Vec<_>>();
+    p.public_reviews = Some(ReviewRoster {
+        operators: nodes.iter().map(|id| (id.clone(), digest(id))).collect(),
+        excluded: Default::default(),
+    });
+    let mut c = v.candidates["c"].clone();
+    c.validator = None;
+    c.checks.clear();
+    c.risk = Risk::High;
+    let rank = validation_preferences(&v, &p, &c, 101);
+    for node in &nodes[2..] {
+        assert!(rank[node] > rank[&nodes[1]]);
+        c.validator = Some(node.clone());
+        assert!(remaining_reviewers(&v, &p, &c, 101, |_, _| true).feasible());
+    }
+    c.validator = Some(nodes[1].clone());
+    assert!(!remaining_reviewers(&v, &p, &c, 101, |_, _| true).families);
+}
+
+#[test]
 fn reranking_cannot_promote_a_metered_provider() {
     let (v, p, a) = project(3);
     let mut q = bids(&v, &a);

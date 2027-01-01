@@ -327,6 +327,22 @@ struct Seat {
     identity: Id,
 }
 
+fn order_offers(offers: &mut [Seat], validation: &Map<u32>) {
+    if validation.is_empty() {
+        offers.sort_unstable();
+        return;
+    }
+    offers.sort_unstable_by(|a, b| {
+        let rank = |s: &Seat| {
+            (
+                s.waiting,
+                Reverse(validation.get(&s.identity).copied().unwrap_or_default()),
+            )
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+    });
+}
+
 fn seat(v: &View, p: &Policy, op: &Operation, node: &str, hint: &ActivityHint) -> Option<Seat> {
     let g = p.execution_grant(node, now()).ok()?;
     if matches!(op, Operation::Assist { .. } | Operation::Implement { .. })
@@ -508,7 +524,17 @@ impl Runtime {
             .filter(|(_, h)| h.step == step)
             .filter_map(|(n, h)| seat(&current, policy, &job.op, n, h))
             .collect::<Vec<_>>();
-        offered.sort_unstable();
+        let preferences = if offered.len() > 1
+            && let Operation::Validate { candidate } = &job.op
+            && let Some(c) = current.candidates.get(candidate)
+        {
+            // Only break ties between actual offers. No extra wait for an
+            // offline validator. A peer already checking still wins.
+            kithrail_scheduler::validation_preferences(&current, policy, c, now())
+        } else {
+            Map::new()
+        };
+        order_offers(&mut offered, &preferences);
         let mut distinct = BTreeSet::new();
         let own = seat(&current, policy, &job.op, &node, &hint);
         let chosen = offered
@@ -533,6 +559,28 @@ impl Runtime {
 mod tests {
     use super::*;
     use kithrail_identity::Identity;
+
+    #[test]
+    fn a_validation_offer_spares_reviewers_without_preempting_work_or_waiting_for_a_peer() {
+        let offer = |node: &str, waiting| Seat {
+            waiting,
+            merit: Reverse(0),
+            tiebreak: node.into(),
+            identity: node.into(),
+        };
+        let rank = Map::from([("first".into(), 1), ("spare".into(), 2)]);
+        let mut at_rest = [offer("first", true), offer("spare", true)];
+        order_offers(&mut at_rest, &rank);
+        assert_eq!(at_rest[0].identity, "spare");
+        order_offers(&mut at_rest, &Map::new());
+        assert_eq!(at_rest[0].identity, "first");
+        let mut active = [offer("spare", true), offer("first", false)];
+        order_offers(&mut active, &rank);
+        assert_eq!(active[0].identity, "first");
+        let mut alone = [offer("first", true)];
+        order_offers(&mut alone, &rank);
+        assert_eq!(alone[0].identity, "first");
+    }
 
     #[test]
     fn expire_hints_on_local_time_and_ignore_out_of_order_pulls() {

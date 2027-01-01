@@ -88,6 +88,90 @@ pub fn remaining_reviewers(
     }
 }
 
+// Leave-one-out counts shared by authorship, assistance and validation.
+// Multiple profiles in one public operator group still occupy one seat.
+struct Reviewers<'a> {
+    seats: BTreeSet<&'a str>,
+    families: usize,
+    sole_source: BTreeMap<&'a str, usize>,
+}
+
+impl<'a> Reviewers<'a> {
+    fn count(profiles: impl Iterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut seats = BTreeSet::new();
+        let mut family = BTreeMap::new();
+        for (seat, model) in profiles {
+            seats.insert(seat);
+            let entry = family.entry(model).or_insert(Some(seat));
+            if *entry != Some(seat) {
+                *entry = None;
+            }
+        }
+        let mut sole_source = BTreeMap::new();
+        for owner in family.values().flatten() {
+            *sole_source.entry(*owner).or_default() += 1;
+        }
+        Self {
+            seats,
+            families: family.len(),
+            sole_source,
+        }
+    }
+
+    fn diverse_without(&self, seat: Option<&str>) -> bool {
+        let removed = seat
+            .and_then(|s| self.sole_source.get(s))
+            .copied()
+            .unwrap_or_default();
+        self.families - removed >= 2
+    }
+}
+
+/// On a public project the group that runs the checks cannot also review.
+/// Rank simultaneous offers by the reviewer groups and families they leave
+/// available. This is advisory and never creates a new validation seat.
+pub fn validation_preferences(
+    view: &View,
+    policy: &Policy,
+    candidate: &Candidate,
+    at: u64,
+) -> Map<u32> {
+    if policy.public_reviews.is_none()
+        || candidate.validator.is_some()
+        || !candidate.reviews.is_empty()
+    {
+        return Map::new();
+    }
+    let reviewers = Reviewers::count(view.agents.iter().filter_map(|(id, agent)| {
+        if !qualified_reviewer(view, policy, candidate, id, agent, at) {
+            return None;
+        }
+        Some((group(policy, &agent.node)?, agent.family.as_str()))
+    }));
+    policy
+        .grants
+        .keys()
+        .filter_map(|node| {
+            let operator = policy.evaluator(node, at)?;
+            if !candidate.independent(policy, &view.agents, node)
+                || !candidate.allows_validation_on(&view.agents, node)
+            {
+                return None;
+            }
+            let priority = if !reviewers.seats.contains(operator) {
+                // Leave every potential reviewer available, including a third
+                // operator who could resolve a split routine vote.
+                2
+            } else if candidate.risk == Risk::Routine || reviewers.diverse_without(Some(operator)) {
+                1
+            } else {
+                0
+            };
+            Some((node.clone(), priority))
+        })
+        .collect()
+}
+
 // Compute the initial seat and family counts once per task. Adding a proposed
 // author then needs only lookups, even on a project with many model profiles.
 struct Pool<'a> {
@@ -95,9 +179,7 @@ struct Pool<'a> {
     high: bool,
     identified: bool,
     validators: BTreeSet<&'a str>,
-    seats: BTreeSet<&'a str>,
-    families: usize,
-    sole_source: BTreeMap<&'a str, usize>,
+    reviewers: Reviewers<'a>,
 }
 
 impl<'a> Pool<'a> {
@@ -146,35 +228,20 @@ impl<'a> Pool<'a> {
             .filter_map(|id| group(policy, id))
             .filter(|g| !excluded.contains(*g))
             .collect();
-        let mut seats = BTreeSet::new();
-        let mut family = BTreeMap::new();
-        for &(id, agent) in reviewers {
-            let Some(g) = group(policy, &agent.node) else {
-                continue;
-            };
+        let reviewers = Reviewers::count(reviewers.iter().filter_map(|&(id, agent)| {
+            let g = group(policy, &agent.node)?;
             if authors.contains(id) || (grouped && excluded.contains(g)) {
-                continue;
+                return None;
             }
             let seat = if grouped { g } else { id };
-            seats.insert(seat);
-            let entry = family.entry(agent.family.as_str()).or_insert(Some(seat));
-            if *entry != Some(seat) {
-                *entry = None;
-            }
-        }
-        let families = family.len();
-        let mut sole_source = BTreeMap::new();
-        for owner in family.values().flatten() {
-            *sole_source.entry(*owner).or_default() += 1;
-        }
+            Some((seat, agent.family.as_str()))
+        }));
         Self {
             grouped,
             high,
             identified,
             validators,
-            seats,
-            families,
-            sole_source,
+            reviewers,
         }
     }
 
@@ -186,8 +253,8 @@ impl<'a> Pool<'a> {
             - usize::from(
                 (self.high || self.grouped) && g.is_some_and(|g| self.validators.contains(g)),
             );
-        let mut eligible =
-            self.seats.len() - usize::from(seat.is_some_and(|s| self.seats.contains(s)));
+        let mut eligible = self.reviewers.seats.len()
+            - usize::from(seat.is_some_and(|s| self.reviewers.seats.contains(s)));
         if self.grouped {
             // Every reviewing group is also a potential validator. The
             // validator must remain separate even for routine work.
@@ -196,16 +263,12 @@ impl<'a> Pool<'a> {
                 eligible = 0;
             }
         }
-        let removed = seat
-            .and_then(|s| self.sole_source.get(s))
-            .copied()
-            .unwrap_or_default();
         ReviewPath {
             eligible,
             required: if self.high { 3 } else { 2 },
             groups: self.grouped,
             validator: identified && validators > 0,
-            families: !self.high || self.families - removed >= 2,
+            families: !self.high || self.reviewers.diverse_without(seat),
             adjusted: false,
         }
     }

@@ -125,6 +125,10 @@ To revoke the current grant, read `window.revision` from the status and run `kit
 
 The **Assigned** column and project focus counts include reservations. To see who is actually working, check **Workforce**. A peer may be validating a proposal while this computer waits for a suitable environment. Open the proposal to see the reporting device. When two agents submit different changes for one task, each proposal shows its own activity and reviews.
 
+If **Validator needed** appears, choose **Open proposal**. Check whether a trusted device has permission to run the tests on this revision. A higher-risk proposal needs a device that didn’t contribute to it. Public projects also need an operator independent of the authors. A trusted peer that has gone offline can still have the right permission. Its last sync appears on the proposal.
+
+For example, a public project has one computer offering validation and two independent reviewers who can also run tests. When they offer at the same time, Kithrail prefers the first computer so both reviewers can vote. If only a reviewer offers, checks can proceed. That operator then sits out the review, so another independent operator may need to join.
+
 In **Organization**, open **Catch up across projects** under **Recent activity**. The recap shows what changed on this computer since you last marked each item seen, with requests for direction first. Use **Include updates already seen** to find an unresolved decision you have acknowledged. A project filter narrows the list to one authorized project.
 
 - Use **Open question** to answer a blocked task. For **Attempt limit reached**, inspect **Open task** and the recorded checks. Answer the pending question or use **Reopen task** with a specific correction. A new round preserves earlier evidence and starts with fresh checks. Use **Revise** if the objective changed.

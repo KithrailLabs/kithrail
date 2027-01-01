@@ -8,7 +8,7 @@ pub use matching::{EditEvidence, EditScores, Fit, Rating};
 mod review_path;
 pub use review_path::{
     ReviewPath, assistance_preferences, funded_local_agents, preserve_reviewers,
-    qualified_reviewer, remaining_reviewers,
+    qualified_reviewer, remaining_reviewers, validation_preferences,
 };
 mod priority;
 use priority::bid_urgency;

@@ -48,7 +48,9 @@ fn component(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn approved(repo: &str, publishers: &BTreeSet<String>) -> bool {
+/// Match the exact publisher and repository syntax before considering a
+/// referral. Downloading still requires independent metadata and terms checks.
+pub fn approved(repo: &str, publishers: &BTreeSet<String>) -> bool {
     repo.split_once('/').is_some_and(|(owner, name)| {
         publisher(owner) && publishers.contains(owner) && component(name)
     })
@@ -124,6 +126,17 @@ pub struct Proof {
 }
 
 impl Proof {
+    /// Inspect the tensor descriptors of either a staged trial or an
+    /// existing signed import. Worker launch separately verifies the digest.
+    pub fn tensor_kinds(&self, path: &Path) -> Result<BTreeSet<u32>> {
+        let metadata = path.symlink_metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.len() == self.bytes,
+            "invalid weight file"
+        );
+        Ok(gguf::inspect_trial(&std::fs::File::open(path)?, self.bytes)?.tensor_kinds)
+    }
+
     /// A signed import binds all of the text and every pinned revision,
     /// including the links between the quantization and its declared bases.
     pub fn verify(&self, candidate: &Candidate) -> Result<()> {
@@ -406,7 +419,7 @@ impl Trial {
     /// GGML ordinals from validated tensor descriptors. A name such as
     /// "Q4" alone cannot describe mixed quantization accurately.
     pub fn tensor_kinds(&self) -> Result<BTreeSet<u32>> {
-        Ok(gguf::inspect_trial(&std::fs::File::open(&self.path)?, self.proof.bytes)?.tensor_kinds)
+        self.proof.tensor_kinds(&self.path)
     }
 }
 impl Offer {

@@ -86,12 +86,11 @@ impl Runtime {
         };
         let state = self.state.lock();
         let current = state.adapters.get(&worker.binding().id);
-        state.focus.policy.projects.includes(&job.project)
+        state.fresh_reading(now())
+            && state.focus.policy.projects.includes(&job.project)
             && current.is_some_and(|w| Arc::ptr_eq(w, worker))
-            && state
-                .settings
-                .contribution
-                .blocked(&state.health, now(), true)
+            && job
+                .blocked(&state.settings.contribution, &state.health, now())
                 .is_none()
     }
     pub(crate) async fn finish_local(&self, job: &Job, success: bool) {

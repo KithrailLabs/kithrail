@@ -155,10 +155,28 @@ fn store(dir: &Path, device: &Device, receipt: &Receipt) -> Result<()> {
     Ok(())
 }
 
+fn introduction_slot(contribution: &Value, provider: &str) -> Result<()> {
+    // Older nodes had no per-provider limits. If limits are present they
+    // must decode, and zero stops even an explicitly approved batch.
+    if let Some(value) = contribution.get("provider_slots") {
+        let slots: kithrail_inference::ProviderSlots = serde_json::from_value(value.clone())?;
+        ensure!(!slots.paused(provider), "{}", workflow::PROVIDER_PAUSED);
+    }
+    Ok(())
+}
+
 // A private filesystem lock serializes the interactive command even when
 // the dashboard is closed. Background execution must remain paused.
-fn paused(home: &Path, project: &str, provider: &str) -> Result<(Device, Id, u64, BTreeSet<Id>)> {
+fn paused(
+    home: &Path,
+    project: &str,
+    provider: &str,
+    generating: bool,
+) -> Result<(Device, Id, u64, BTreeSet<Id>)> {
     let s = rpc(home, &json!({"op":"status","project":project}))?;
+    if generating {
+        introduction_slot(&s["contribution"], provider)?;
+    }
     let node: Device = serde_json::from_value(s["device"].clone())?;
     ensure!(
         s["view"]["project"] == project
@@ -209,6 +227,24 @@ fn paused(home: &Path, project: &str, provider: &str) -> Result<(Device, Id, u64
     ))
 }
 
+// This foreground batch has no worker grant and cannot write the ledger.
+// Even if a valid answer arrived before a warning, don't start another
+// affected introduction against the same approval.
+#[derive(Default)]
+struct BatchLimits(Mutex<BTreeSet<kithrail_providers::LimitScope>>);
+
+impl BatchLimits {
+    fn observe(&self, signal: kithrail_providers::RateSignal, at: u64) {
+        if !kithrail_providers::WindowPolicy::default().allows_claude(signal, at) {
+            self.0.lock().insert(signal.scope);
+        }
+    }
+
+    fn blocks(&self, model: &str) -> bool {
+        self.0.lock().iter().any(|scope| scope.applies_to(model))
+    }
+}
+
 pub async fn introduce(
     home: &Path,
     project: &str,
@@ -233,7 +269,7 @@ pub async fn introduce(
         .open(dir.join("lock"))?;
     lock.try_lock()
         .context("another introduction is in progress")?;
-    let (node, spec, epoch, mut known) = paused(home, project, provider)?;
+    let (node, spec, epoch, mut known) = paused(home, project, provider, expected.is_some())?;
     let endpoint = if provider == "claude" {
         Endpoint::ClaudeCode {
             home: home.to_owned(),
@@ -250,6 +286,7 @@ pub async fn introduce(
     // local eligibility list without fetching any other project's content.
     // An older running node can still stage the first project during upgrade.
     let state = rpc(home, &json!({"op":"status","project":project}))?;
+    let mut reenroll = BTreeSet::<String>::new();
     let catalog: kithrail_providers::Catalog = if state["personal_providers"]
         .as_array()
         .is_some_and(|providers| providers.iter().any(|kind| kind == provider))
@@ -264,6 +301,9 @@ pub async fn introduce(
         let eligible: BTreeSet<String> =
             serde_json::from_value(response["offer"]["eligible"].clone())?;
         let missing: BTreeSet<String> = serde_json::from_value(response["introductions"].clone())?;
+        if let Some(models) = response.get("requires_enrollment") {
+            reenroll = serde_json::from_value(models.clone())?;
+        }
         for m in &list.models {
             if !eligible.contains(&m.id) || !missing.contains(&m.id) {
                 known.insert(Agent::identity(&node.id, provider, &m.id));
@@ -293,6 +333,13 @@ pub async fn introduce(
     );
     for m in catalog.models {
         if model.is_some_and(|id| id != m.id) {
+            continue;
+        }
+        if reenroll.contains(&m.id) {
+            ensure!(
+                model.is_none(),
+                "this model needs a new identity. Use provider setup for a fresh enrollment"
+            );
             continue;
         }
         let id = Agent::identity(&node.id, provider, &m.id);
@@ -330,6 +377,7 @@ pub async fn introduce(
         return Ok(
             json!({"provider":provider,"expected":approval,"calls":selected.len(),"models":selected,
             "registered":existing,"pending_import":pending,"pending_full_names":names,"unresolved":unresolved,
+            "requires_enrollment":reenroll,
             "rename_pending":rename_pending,"spending_micros":0,"project_work":false}),
         );
     };
@@ -339,8 +387,15 @@ pub async fn introduce(
     );
     let mut results = Vec::new();
     let expires = now() + 900;
+    let limits = Arc::new(BatchLimits::default());
+    let mut deferred = Vec::new();
     for m in selected {
-        let (current, current_spec, current_epoch, registered) = paused(home, project, provider)?;
+        if limits.blocks(&m.id) {
+            deferred.push(m.id);
+            continue;
+        }
+        let (current, current_spec, current_epoch, registered) =
+            paused(home, project, provider, true)?;
         let id = Agent::identity(&node.id, provider, &m.id);
         ensure!(
             node == current
@@ -361,10 +416,11 @@ pub async fn introduce(
         };
         let sent = Arc::new(AtomicBool::new(false));
         let marker = sent.clone();
-        let stream: Stream = Arc::new(move |update| {
-            if matches!(update, Update::Dispatched) {
-                marker.store(true, Ordering::Release);
-            }
+        let current = limits.clone();
+        let stream: Stream = Arc::new(move |update| match update {
+            Update::Dispatched => marker.store(true, Ordering::Release),
+            Update::ClaudeWindow { signal } => current.observe(signal, now()),
+            _ => {}
         });
         let hold = dir
             .join(&id)
@@ -384,6 +440,7 @@ pub async fn introduce(
                 }
                 Endpoint::ClaudeCode { .. } => {
                     let b = Binding {
+                        generation: None,
                         id: id.clone(),
                         endpoint: endpoint.clone(),
                         model: m.id.clone(),
@@ -452,7 +509,7 @@ pub async fn introduce(
     }
     let saved = rpc(home, &json!({"op":"import_introductions"})).ok();
     Ok(
-        json!({"provider":provider,"created":results,"imported":saved,"spending_micros":0,"project_work":false}),
+        json!({"provider":provider,"created":results,"deferred_for_quota":deferred,"imported":saved,"spending_micros":0,"project_work":false}),
     )
 }
 
@@ -544,6 +601,7 @@ impl Runtime {
             "profile scope changed or receipt invalid"
         );
         let mut a = Agent {
+            generation: None,
             node,
             provider: r.provider.clone(),
             model: r.model.clone(),
@@ -555,9 +613,21 @@ impl Runtime {
         };
         a.check()?;
         ensure!(a.id() == id, "profile for another device or connection");
+        // Account withdrawal and profile import must not race each other.
+        let state = self.state.lock();
+        let mut registry = incarnation::Registry::load(&self.db)?;
+        ensure!(
+            registry
+                .account_agent(who, &a.provider, &a.model, alias)
+                .as_deref()
+                == Some(id)
+                && !v.retired_agents.contains_key(id),
+            "the pending introduction belongs to a retired connection"
+        );
         if v.agents.contains_key(id) {
             return Ok(());
         }
+        registry.stage_personal(who, &self.machine.lock(), &a, alias)?;
         let stats = kithrail_store::ModelUsage {
             agent: id.into(),
             provider: r.provider,
@@ -571,7 +641,7 @@ impl Runtime {
             ..Default::default()
         };
         self.db
-            .record_introduction(&r.project, stats, alias, &a.profile)?;
+            .record_introduction(&r.project, stats, alias, &a.profile, &json!(registry))?;
         a.profile = self
             .db
             .local(&workflow::profile_key(id))?
@@ -581,6 +651,7 @@ impl Runtime {
             "saved profile needs a full name"
         );
         self.event(&r.project, Action::Profile { agent: a })?;
+        drop(state);
         Ok(())
     }
 }
@@ -589,6 +660,41 @@ impl Runtime {
 mod tests {
     use super::*;
     use kithrail_identity::Identity;
+
+    #[test]
+    fn foreground_introductions_obey_the_selected_providers_current_limit() -> Result<()> {
+        let settings = json!({"provider_slots":{"codex":0,"claude":1}});
+        assert!(introduction_slot(&settings, "codex").is_err());
+        introduction_slot(&settings, "claude")?;
+        introduction_slot(&json!({}), "codex")?;
+        assert!(introduction_slot(&json!({"provider_slots":null}), "claude").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn introductions_defer_only_affected_models_when_the_last_answer_reports_a_limit() {
+        use kithrail_providers::{LimitScope, LimitState, RateSignal};
+        let limits = BatchLimits::default();
+        let signal = RateSignal {
+            scope: LimitScope::SevenDaySonnet,
+            state: LimitState::Warning,
+            used: Some(82),
+            resets_at: None,
+        };
+        limits.observe(signal, 10);
+        assert!(limits.blocks("claude-sonnet-4-6"));
+        assert!(!limits.blocks("claude-opus-4-6"));
+        limits.observe(
+            RateSignal {
+                scope: LimitScope::FiveHour,
+                used: None,
+                ..signal
+            },
+            11,
+        );
+        assert!(limits.blocks("claude-opus-4-6"));
+        assert!(limits.blocks("claude-haiku-4-5"));
+    }
 
     fn fixture(home: &Path) -> Result<(Arc<Runtime>, Receipt)> {
         let db = Store::open(home.join("state.db"), Identity::generate())?;
@@ -649,6 +755,90 @@ mod tests {
         let usage = db.account_usage(CLAUDE_PERSONAL)?.tokens;
         assert_eq!((usage.calls, usage.input, usage.output), (1, 72, 49));
         assert_eq!(db.generation_stats(&receipt.project)?[0].calls, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_personal_profile_is_bound_before_its_first_assignment() -> Result<()> {
+        for legacy in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let (rt, r) = fixture(tmp.path())?;
+            let db = rt.db.clone();
+            let owner = db.identity().device();
+            let dir = inbox(tmp.path())?;
+            let base = Agent::identity(&owner.id, &r.provider, &r.model);
+            store(&dir, &owner, &r)?;
+            assert_eq!(rt.import_introductions()?, 1);
+            assert!(rt.settings().bindings.is_empty());
+            if legacy {
+                // Old profiles included encrypted usage but no generation slot.
+                db.remove_local(incarnation::KEY)?;
+            }
+            drop(rt);
+            let rt = Runtime::new(db.clone(), tmp.path().into(), None)?;
+            let mut registry = incarnation::Registry::load(&db)?;
+            assert!(
+                registry
+                    .account_agent(db.identity(), &r.provider, &r.model, "different-account")
+                    .is_none()
+            );
+            let mut binding = crate::tests::local(&r.project, &["draft"]);
+            binding.endpoint = Endpoint::ClaudeCode {
+                home: tmp.path().join("unused"),
+            };
+            binding.family = providers::family(&r.provider, &r.model);
+            binding.model = r.model.clone();
+            binding.payment = Payment::Included {
+                account: CLAUDE_PERSONAL.into(),
+                overages_disabled: true,
+                expires: now() + 60,
+            };
+            registry.install(db.identity(), &rt.machine.lock(), &mut binding)?;
+            assert_eq!(workflow::identity(&owner.id, &binding), base);
+            // The real runtime still has no binding or grant. Withdrawal
+            // must retire this dormant profile and deny a replayed receipt.
+            rt.withdraw_account(CLAUDE_PERSONAL)?;
+            assert!(db.view(&r.project)?.retired_agents.contains_key(&base));
+            store(&dir, &owner, &r)?;
+            assert_eq!(rt.import_introductions()?, 0);
+            let mut cleared = incarnation::Registry::load(&db)?;
+            cleared.install(db.identity(), &rt.machine.lock(), &mut binding)?;
+            let fresh = workflow::identity(&owner.id, &binding);
+            assert_ne!(fresh, base);
+            assert!(
+                db.local::<Profile>(&workflow::profile_key(&fresh))?
+                    .is_none()
+            );
+            assert_eq!(db.account_usage(CLAUDE_PERSONAL)?.tokens.calls, 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unreadable_wallet_data_cannot_block_retirement_in_other_projects() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (rt, r) = fixture(tmp.path())?;
+        let db = &rt.db;
+        let device = db.identity().device();
+        let id = Agent::identity(&device.id, &r.provider, &r.model);
+        store(&inbox(tmp.path())?, &device, &r)?;
+        assert_eq!(rt.import_introductions()?, 1);
+        let view = db.view(&r.project)?;
+        let other = db.create(view.spec.clone())?;
+        rt.event(
+            &other,
+            Action::Profile {
+                agent: view.agents[&id].clone(),
+            },
+        )?;
+        db.set_local(
+            "private-rewards/session/v1",
+            &json!("unsupported test wallet format"),
+        )?;
+        rt.withdraw_account(CLAUDE_PERSONAL)?;
+        for project in [r.project, other] {
+            assert!(db.view(&project)?.retired_agents.contains_key(&id));
+        }
         Ok(())
     }
 

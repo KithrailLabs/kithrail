@@ -21,9 +21,23 @@ An identifier alone cannot establish provenance, commercial rights or what terms
 
 Open **Workforce → Find models for my team**. Review the proposed downloads, license identifiers, memory estimates and reasons for the selections. Approve the project inputs and choose **Enable local team**. Use **One model** to pick a particular model instead.
 
+The picker checks RAM for one model at a time after setting aside your free memory reserve and the task guest. Among teams that can fill the same number of seats, it prefers one that fits the latest reading. If every team of that size needs more memory, you can still save one for later. The warning shows how much more free RAM its largest model needs to run alongside the guest. A new reading can clear the warning. The proposed downloads stay fixed until you reopen the list. The scheduler checks resources again before it starts work.
+
+For routine changes on a private project, Kithrail first checks whether an author and two reviewers fit. It ranks combinations that can fill those seats before considering smaller teams. A cached file costs no extra download space. Two copies of the same weights only fill one suggested local seat. If a smaller team is all that fits, the dialog shows how many additional reviewers the proposed models and online peers would need. A connected provider can cover a gap. When disk space alone could close it, the dialog also shows how much to free before downloading. Reopen the picker to recalculate the mix. Public projects still require independent operators.
+
 The recommendation starts with the signed catalog and verified imports on this device. It reserves room for a private guest, applies both license lists and considers available disk space. It checks recent connections to trusted peers, their existing reviewer coverage and relevant project outcomes. An offline peer's history can inform a recommendation, but that peer stops counting toward current coverage. A peer that has fallen behind on synchronization or lost its grant cannot fill a gap.
 
+**Intelligence → Capability gaps** uses the same selections. It only offers a setup card when the model can help with a missing role. Retired agents keep their history and stop counting toward current coverage. Local roles require an active registration, an allowed route and available capacity for directed work. Remote roles are based on recently synchronized, authorized agents on trusted peers. Their current budgets remain private. The presence of a reviewer does not guarantee enough independent votes for a particular change.
+
+If a report is missing, a review test flags an unsafe approval or a comparison scan is incomplete, the corresponding model can disappear from both recommendation lists. Check **Model reports** and **Resources → Local model discovery**. A restriction on automatic recommendations does not change a previously approved execution grant. Use the [review rule](#retest-an-installed-model-privately) to require current local evidence before dispatching reviews.
+
 A fresh model can start with a small preference for a type of work. Successful assignments, validated outputs and regression history gradually matter more. A specialty never locks an agent into a job. Project access, provider terms, available resources, independent review and guest compatibility still decide eligibility. Existing restricted grants stay scoped until you explicitly update them. Proposing improvements while idle is a separate choice from looking for new models.
+
+## Recover a local installation
+
+If a download or import stops in the middle, restart the node or retry the install. Kithrail can reclaim an abandoned copy when its private journal and file identity match and no process holds the lease. It leaves active transfers, completed weights, unrelated files and ambiguous leftovers alone. A retry starts a new copy. Signed discovery trials have their own recovery records.
+
+The dashboard checks file type and size to show availability. Setup verifies the approved digest before it uses a file. If a catalog copy is damaged, setup can use another verified copy of exactly those weights, including the copy bundled with the app. A missing or corrupt import requires the approved weights in the private cache. The app keeps the suspect file intact and reports a verification failure if no matching copy is available. Recheck the original source and license before importing again.
 
 ## Check a local benchmark
 
@@ -45,9 +59,11 @@ Open **Inspect six sample edits** for the individual outcomes. The node keeps ve
 
 An eligible bid for Rust work uses the first-edit result when starting fresh and the correction result when revisiting a rejected candidate on the same inputs. Other checkpoints receive neither adjustment. A task qualifies when its domain is Rust or its title names a Rust source file. Each group can change the bid multiplier by at most 0.0288 before the scheduler accounts for project experience. Open **Eligible local bids** to see which result applied. This test cannot change task priority, grants, spending limits, required checks or votes.
 
-The node only applies a report under matching conditions. Moving identical weights to a different cache keeps the match. Changing the file, terms, formatter, active test suite, thread count, CPU or GPU setting, system architecture or effective output limit requires a fresh test to inform that ranking. Prior name-only results stay private and no longer count. No test starts automatically because a measurement is missing.
+The node only applies a report under matching conditions. Moving identical weights to a different cache keeps the match. Changing the file, terms, formatter, active test suite, thread count, CPU or GPU setting, system architecture or effective output limit requires a fresh test to inform that ranking. Prior name-only results stay private and no longer count. Filling missing scores automatically requires a separate opt-in.
 
 ### Fill missing scores during spare time
+
+Local skill scores apply to the tested weights, evaluation suite, Core version, operating system and CPU architecture. A recorded hardware change also retires the previous measurements. An old score with unknown conditions cannot qualify a reviewer. A previous unsafe approval still blocks that reviewer until a fresh review test clears the warning. The model can keep using separately approved skills.
 
 In **Control center → Edit limits**, set **Automatic tests per 24 hours**. Start with **1** if you want to measure how long a suite takes on this computer. Zero disables new automatic tests. You can also run `kithraild concurrency --idle-benchmarks 1` on a headless node. This changes only the test limit. The node still needs active contributions and a connected local agent with current project access.
 
@@ -78,13 +94,55 @@ Once one local model is connected, open **Resources → Local model discovery**.
 
 Project work comes first. Desktop trials require ten minutes of inactivity and AC power, even when ordinary work is allowed while active. Headless nodes follow their configured activity policy and still require AC power. The node checks focus, schedule, resource reserves and current consent, interrupts comparisons when work needs the slot, and spaces public scans by at least six hours. Project or license changes can require renewed approval. **Turn off trials** stops further comparisons. Withdraw previously connected models separately through local access settings.
 
+If a model comparison is using the memory a project needs, the scheduler can interrupt that comparison. It estimates the recoverable amount from the drop in free memory since testing began, capped at the model’s memory estimate. A download contributes no memory to that estimate. The job waits for the comparison to stop and for a new capacity check before starting.
+
 Kithrail measures the strongest eligible local alternative before trying a challenger. A weak track record on multiple real assignments has priority over a cold start. Six fixed questions screen each skill. A new model must solve at least five, strictly improve the local result and avoid unsafe review approvals. These checks give a small scheduling preference and never count as completed tasks or independent reviews. The geometry test checks numeric coordinates and surface normals. It cannot assess the quality of artwork, topology, animation or rendering.
 
 **Project reports** shows recent results from trusted devices running the same test suite. Kithrail checks the signature, project, age and test conditions. It counts one result per device or verified operator for a file, source history, suite and skill. Tied or negative results cannot trigger a referral. A report cannot choose a download URL, grant permission or skip a local test.
 
+If an independent report names a base model publisher outside your list, Kithrail skips that comparison before scheduling a retest. Other eligible comparisons can still run. Open **Model and test details** to review the reported sources. Older reports may lack these details. Kithrail checks the full declared source chain and license terms again before downloading any weights.
+
+Automatic discovery skips weights already in this computer’s signed catalog or authorized imports, even if a different project imported them under another name. A catalog match alone does not mean the file is installed. For an eligible model already connected to this project, use [Private test](#retest-an-installed-model-privately) to check it locally.
+
 An unsafe approval suspends automatic recommendations for the same weight digest in this project, including cached copies under other names. A missing signed report pauses selection of the matching weights until the evidence arrives. An incomplete evidence scan suspends recommendations while it is incomplete. Team setup checks again before enrollment, including after downloads. Existing assignments stay in place. Review the warning and its evidence in **Resources → Project reports** before choosing a model manually.
 
 Withdrawing a report leaves its warning visible. To resolve it, record two fresh, independent comparisons on the same inputs and have the authorized maintainer sign the resolution. Replaying older results cannot clear the warning.
+
+### Retest an installed model privately
+
+Open **Resources → Test an installed model**. Select an eligible local model connected to this project and a skill, review the details and queue one test. The daemon saves the request locally for up to 24 hours. This action works without permission to download other models, publish reports or connect providers. It uses one or two CPU threads within the connected worker's limit. It sends six synthetic questions to a restricted inference process. No project files, model code, account credentials or review grants go to the worker.
+
+The panel shows the current wait and expiration time. Contributions must be enabled. A desktop needs at least ten idle minutes or the configured inactivity interval if longer. Headless Linux can omit inactivity with the explicit headless option. AC power, focus, memory, storage and thermal limits still apply. The daemon checks about every 30 seconds. A project assignment takes priority. The owner can cancel either a queued or a running test. A pending request can survive a restart. A test interrupted after it started requires a new request. The automatic daily benchmark allowance is separate.
+
+The local team picker uses these results as initial evidence. A private unsafe approval suspends automatic recommendations and automatic adoption on this computer for matching weights under any file name. The warning survives a retag, a different skill and a weak review retest. A fresh review with at least five of six correct and no unsafe approvals can lift the private hold. The latest unsafe sample remains visible with its test conditions when available. Shared project warnings still require the independent process above. Existing assignments and manually granted capabilities remain unchanged. Use the agent controls to pause a model immediately.
+
+For headless use, read `retest.expected` and a local `retest.models[].binding` from the project status. Get a fresh revision before cancelling. Requests with stale revisions are rejected.
+
+```sh
+kithraild model-trials show "$PROJECT"
+kithraild model-trials retest "$PROJECT" --binding "$LOCAL" --skill review --expected "$REVISION"
+kithraild model-trials show "$PROJECT"
+kithraild model-trials cancel-retest "$PROJECT" --expected "$CURRENT_REVISION"
+```
+
+### Require passing local review tests on a project
+
+Open **Resources → Local model discovery → Private test**. The panel distinguishes permission to implement a change from permission to review one. For each installed, eligible model it shows the latest review result, the next step and how the local rule affects its grants. The count covers review grants on this computer. It does not count independent operator groups or promise that a reviewer is available now.
+
+Existing teams keep their current manual grants by default. Choose **Require a passing review test** and confirm **Apply review rule** to restrict local review on this computer for the selected project. Kithrail stops unqualified reviews in progress and excludes those agents from its estimate of local review capacity. Their other authorized work remains eligible. Existing votes, permission to implement changes, guest validation and other computers are unchanged. Every review still needs the project's independent authority, evidence and resource checks.
+
+The rule requires a complete private CPU review test on the same weights with at least five correct answers, no unsafe approvals and matching recorded hardware, runtime, license, test suite and CPU test thread count. A passing score without its original conditions requires a new test. A project warning or missing comparison evidence also blocks review. Open the comparison to request independent retests when a shared warning remains. The CPU test cannot certify a different inference backend or prove that all future answers will be correct.
+
+For stricter screening, run **Intelligence → Local benchmarks → Test review accuracy** or **Retest reviewer** for each reviewer. A pass requires six correct decisions across seven code changes, including clear rejection of all four defects. Return to **Private test**, choose **Require both review tests** and confirm **Apply review rule**. Enabling this rule starts neither test.
+
+On a headless node, use `retest.expected` from `model-trials show` as `REVISION`. To require the private CPU test alone, run the following commands.
+
+```sh
+kithraild model-trials show "$PROJECT"
+kithraild model-trials review-policy "$PROJECT" --require-pass true --expected "$REVISION"
+```
+
+To require both tests, use `kithraild model-trials require-both-review-tests "$PROJECT" --expected "$REVISION"` instead. To return to the existing manual grants, use `review-policy` with `--require-pass false`. Get a fresh revision before each change. Changing this rule cannot clear warning history or enable automatic selection of unsafe weights.
 
 ### What stays on this computer
 
@@ -101,6 +159,8 @@ The weight allowance is cumulative across restarts, edits and disabling discover
 5. Open **Connect to project** and review the repository access and machine limits before enrolling the model. You can also import from **Find models for my team → One model**. Import and testing alone grant no project permissions.
 
 Ollama can stay closed. Kithrail uses the existing GGUF format directly in its restricted [mistral.rs worker](../workers/inference). It copies weights into its own cache. It does not run an Ollama service, use an account, execute a Modelfile, carry over system prompts, install model-supplied programs or change your Ollama library. If the original library moves, a verified copy can still run. Re-import missing local weights from a trusted copy.
+
+On macOS, offline and Ollama imports of 256 MiB or more can use an independent [copy-on-write clone](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/clonefile.2) on the same volume. Kithrail uses [Apple’s clone options](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/clonefile.h) to leave source ownership and access lists behind. Unsupported volumes, file flags or extended attributes other than `com.apple.provenance` trigger a regular byte copy. Both paths check the full SHA-256 digest and count the full model size against your limits. Later writes can require additional disk space.
 
 The device signs a local receipt for the selected weight digest, metadata, license evidence and manifest. A different tag for the same bytes reuses the weight identity. Exact matches to the bundled catalog keep their original capabilities. For other imports the shared model identifier uses the architecture and a digest prefix. Local aliases, manifest paths, receipts and license files stay on the importing device. Shared agent records include the model identifier, family and declared weight license. Each peer needs its own permitted copy.
 
@@ -125,7 +185,7 @@ A local model has up to ten minutes after loading to start answering. When it se
 
 ## Headless setup
 
-With the node running, inspect the current settings. For each change, use the `expected` value for that scope. Each set command replaces the whole list.
+With the node running, inspect the current settings. For each change, use the `expected` value for that scope. Each set command replaces the whole list. This example deliberately restricts the project to MIT. It excludes all four current signed catalog models, which use Apache-2.0.
 
 ```sh
 kithraild licenses show
@@ -134,7 +194,9 @@ kithraild licenses show --project "$PROJECT"
 kithraild licenses set --project "$PROJECT" --expected "$PROJECT_REV" --allow MIT
 ```
 
-Use `--deny-all` in place of the `--allow` options to exclude all open weights. For a local tag, use the exact `reference` and `expected` from the scan. The import approval fingerprint includes more than the file digest. Run the import only if the reviewed terms permit your intended use.
+To use those catalog models, include `--allow Apache-2.0` in both lists only if your license requirements permit it. Use `--deny-all` in place of the `--allow` options to exclude all open weights. A project license change creates a signed revision. Review the new scope and [re-enroll each device](operations.md#headless-enrollment).
+
+For a local tag, use the exact `reference` and `expected` from the scan. The import approval fingerprint includes more than the file digest. Run the import only if the reviewed terms permit your intended use.
 
 ```sh
 kithraild ollama list --library "$LIBRARY"
@@ -146,7 +208,7 @@ kithraild ollama test "$MODEL_ID"
 
 The optional `--quota-mib` adds a size ceiling to one import. The node also checks the owner’s free-space reserve. There is a limit of 128 imported model identities per profile. See [project enrollment](operations.md#headless-enrollment) for automatic task matching and [project focus](focus.md) to divide starts across projects.
 
-Use the `expected` value from **model-trials show** for each change. This example permits an occasional sample and independent retests. It leaves automatic connection and report publication off.
+For background discovery, first check `workers` in `kithraild scope "$PROJECT"`. Comparisons need a connected local model eligible for the skill being tested. The following example permits occasional samples from Qwen and independent retests. Both license lists still apply. It leaves automatic connection and report publication off. Use the current `expected` value from `model-trials show` for each change.
 
 ```sh
 kithraild model-trials show "$PROJECT"

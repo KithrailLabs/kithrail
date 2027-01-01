@@ -26,7 +26,7 @@ test -x /usr/bin/bwrap
 echo 'Kithrail Bubblewrap isolation passed'
 if [ -e /weights.gguf ]; then
     test -r /weights.gguf
-    echo 'Starting the x86-64 offline model benchmark'
+    echo "Starting the $(uname -m) offline model benchmark"
     /sbin/kithraild benchmark /sbin/kithrail-model /weights.gguf --threads 2 > /tmp/benchmark.json
     cat /tmp/benchmark.json
     grep -q '"generated": [1-9]' /tmp/benchmark.json

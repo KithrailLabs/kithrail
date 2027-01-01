@@ -1,5 +1,10 @@
 use super::*;
 
+// Exercise the installed guest fixture against the real public API in ordinary CI.
+mod priority_contract {
+    include!("../../../project/src/self_project/priority_contract.rs");
+}
+
 fn scheduler() -> Result<ProjectSpec> {
     let mut spec: ProjectSpec =
         serde_json::from_str(include_str!("../../../../examples/kithrail-scheduler.json"))?;
@@ -32,6 +37,165 @@ async fn selected_workspace_packages_block_checks_until_prepared_on_this_node() 
     assert!(rt.state.lock().jobs.is_empty());
     let other = db.create(ProjectSpec::observe("Draft", "Write a proposal"))?;
     assert!(rt.cargo_problem(&db.view(&other)?)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_registry_suspends_before_boot_and_recovers_without_a_download() -> Result<()> {
+    for required in [true, false] {
+        stale_registry(required).await?;
+    }
+    Ok(())
+}
+
+async fn stale_registry(required: bool) -> Result<()> {
+    use std::fs;
+    use workflow::setup::Hold;
+
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source");
+    fs::create_dir(&source)?;
+    git(&source, &["init", "-qb", "main"])?;
+    fs::write(
+        source.join("boarding.py"),
+        "def board(seats): return True\n",
+    )?;
+    fs::write(
+        source.join("check_boarding.py"),
+        "from boarding import board\nassert not board(0)\n",
+    )?;
+    // One locally cached fixture. Both registry approvals have zero download allowance.
+    let checksum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let lock = format!(
+        r#"version = 4
+[[package]]
+name = "demo"
+version = "0.1.0"
+dependencies = ["route"]
+[[package]]
+name = "route"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{checksum}"
+"#
+    );
+    let commit = || -> Result<Id> {
+        git(&source, &["add", "."])?;
+        git(&source, &["commit", "-qm", "Pinned project"])?;
+        git(&source, &["rev-parse", "HEAD"])
+    };
+    fs::write(source.join("Cargo.lock"), &lock)?;
+    let mut spec = kithrail_project::example()?.0;
+    spec.repos[0].revision = commit()?;
+    spec.repos[0].inputs.push("Cargo.lock".into());
+    spec.dependencies.push("demo/Cargo.lock".into());
+    if required {
+        spec.cargo_roots
+            .insert("demo/Cargo.lock".into(), vec!["demo".into()]);
+    }
+    let db = Store::open(dir.path().join("db"), Identity::generate())?;
+    let rt = Runtime::new(db.clone(), dir.path().into(), None)?;
+    let p = db.create(spec.clone())?;
+    let other = db.create(project())?;
+    let binding = local(&p, &["implement"]);
+    let configure = |spec: &ProjectSpec| {
+        let mut a = Assignment::new(spec.clone());
+        a.roots.insert("demo".into(), source.clone());
+        rt.configure(Settings {
+            contribution: enabled(),
+            projects: Map::from([(p.clone(), a), (other.clone(), Assignment::new(project()))]),
+            bindings: Map::from([("local".into(), binding.clone())]),
+            ..Default::default()
+        })
+    };
+    configure(&spec)?;
+    let index = json!({"name":"route","vers":"1.0.0","cksum":checksum,"yanked":false,"deps":[],"features":{}});
+    db.cache_package(checksum, &serde_json::to_vec(&index)?, b"abc")?;
+    let original = db.view(&p)?;
+    let locks = &spec.dependencies;
+    let plan = rt.inspect_cargo(&original, locks).await?;
+    let old = plan["id"].as_str().unwrap();
+    assert_eq!(
+        rt.prepare_cargo(&original, locks, old, 0).await?["downloaded"],
+        0
+    );
+
+    // The checkout moves ahead. The old pinned tree is still usable even
+    // with a different lockfile in HEAD. Only repinning changes eligibility.
+    fs::write(source.join("Cargo.lock"), format!("{lock}# new lock\n"))?;
+    let mut updated = spec.clone();
+    updated.repos[0].revision = commit()?;
+    rt.preflight_cargo(&original, &rt.tree(&original).await?)?;
+    db.append(
+        &p,
+        Action::Project {
+            previous: Some(digest(&spec)),
+            spec: Box::new(updated.clone()),
+        },
+    )?;
+    configure(&updated)?;
+    fs::write(source.join("Cargo.lock"), &lock)?;
+    rt.state.lock().health = volunteers::reading(600);
+    let agent = persistence::profile(&db, &p, &binding)?;
+    db.append(
+        &p,
+        Action::Objective {
+            id: "route".into(),
+            title: "Check the boarding station".into(),
+            priority: Priority::Directed,
+            revision: 1,
+        },
+    )?;
+    let task = persistence::plan(&db, &p, "route", false)?;
+    let v = db.view(&p)?;
+    let job = Job {
+        key: format!("{p}/work/{task}"),
+        project: p.clone(),
+        task: Some(task.clone()),
+        agent: Some(agent),
+        start: now(),
+        spec: digest(&v.spec),
+        epoch: v.epoch,
+        op: Operation::Implement {
+            attempt: "stale".into(),
+            score: 100_000,
+        },
+        provider: Some(Arc::new(Scripted {
+            binding,
+            name: "Fixture Worker".into(),
+        })),
+        token: CancellationToken::new(),
+    };
+    // No VM is configured. The coordinator must identify the exact setup
+    // hold before attempting to boot one or calling the provider.
+    let error = rt.perform(&job).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Hold>(),
+        Some(&Hold::CargoStale),
+        "{error:?}"
+    );
+    rt.interrupted(&job, "stale", &error, false);
+    let v = db.view(&p)?;
+    assert!(v.attempts["stale"].suspended);
+    assert_eq!(v.attempts_used(&v.tasks[&task]), 0);
+    assert_eq!(
+        rt.dashboard(Some(&p))?["cargo_problem"],
+        Hold::CargoStale.message()
+    );
+    assert!(rt.cargo_problem(&db.view(&other)?)?.is_none());
+    assert!(rt.cargo_problem(&original)?.is_none());
+    assert!(rt.prepare_cargo(&v, locks, old, 0).await.is_err());
+    assert_eq!(rt.cargo_problem(&v)?, Some(Hold::CargoStale.message()));
+    if required {
+        let preview = rt.inspect_cargo(&v, locks).await?;
+        let new = preview["id"].as_str().unwrap();
+        assert_ne!(old, new);
+        assert_eq!(rt.prepare_cargo(&v, locks, new, 0).await?["downloaded"], 0);
+    } else {
+        rt.remove_cargo(&p, old)?;
+    }
+    assert!(rt.cargo_problem(&v)?.is_none());
+    rt.preflight_cargo(&v, &rt.tree(&v).await?)?;
     Ok(())
 }
 
@@ -197,6 +361,12 @@ async fn development_suite(runtime: bool) -> Result<()> {
     guest.finish().await?;
     report.verify(&spec, "development")?;
     assert_eq!(report.status, 0);
+    ensure!(
+        report
+            .stdout
+            .contains("Verified scheduler priority contract"),
+        "the independent scheduler priority check did not complete"
+    );
     if runtime {
         for proof in [
             "Kithrail development 16 crates",

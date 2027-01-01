@@ -73,11 +73,7 @@ impl Runtime {
         allowed: ModelLicenses,
     ) -> Result<Value> {
         if let Some(p) = project {
-            let mut spec = self.access(p)?.spec;
-            ensure!(
-                digest(&spec) == expected,
-                "The project changed. Review the latest model license policy."
-            );
+            let mut spec = self.editable_spec(p, &expected)?;
             if spec.allowed_model_licenses.as_ref() != Some(&allowed) {
                 spec.allowed_model_licenses = Some(allowed);
                 // Goes through the same signed publisher check and previous-spec

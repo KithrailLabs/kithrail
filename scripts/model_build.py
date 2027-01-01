@@ -107,6 +107,43 @@ def install_lookup(worker, build, archive):
     return folder
 
 
+APPLE_DOT = 'all(target_os = "macos", target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "dotprod")'
+NEON_CHECKSUM = "2a46cd5cf8f296c3673f61380bac49fd98232472ae5db60dc7babc788fdd0be7"
+
+
+def install_dots(neon):
+    """Only replace the reviewed signed dot products in this exact archive."""
+    raw = neon.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != NEON_CHECKSUM:
+        raise ValueError("locked NEON source differs from the supported version")
+    code = raw.decode("utf-8")
+    for name, count, function in (
+        ("vec_dot_q4k_q8k", 4, "folded"),
+        ("vec_dot_q5k_q8k", 4, "folded"),
+        ("vec_dot_q6k_q8k", 8, "folded"),
+        # Q8_0 accumulates scaled lanes in f32. Preserve their exact order.
+        ("vec_dot_q8_0_q8_0", 2, "ordered"),
+    ):
+        header = "pub(crate) fn " + name + "("
+        if code.count(header) != 1:
+            raise ValueError("unexpected NEON function")
+        start = code.index(header)
+        end = code.index("\n}", start)
+        region = code[start:end]
+        if region.count("vdotq_s32(") != count:
+            raise ValueError("unexpected NEON dot product count")
+        code = code[:start] + region.replace("vdotq_s32(", function + "(") + code[end:]
+    imports = (
+        f"#[cfg({APPLE_DOT})]\n"
+        "use super::gguf_file::kithrail_pages::arm::{folded, ordered};\n"
+        f"#[cfg(not({APPLE_DOT}))]\n"
+        "use self::vdotq_s32 as folded;\n"
+        f"#[cfg(not({APPLE_DOT}))]\n"
+        "use self::vdotq_s32 as ordered;\n"
+    )
+    neon.write_text(imports + code, encoding="utf-8")
+
+
 def install_pages(worker, build, archive, *, pages=True):
     folder = unpack_verified(build, archive, CANDLE_PACKAGE, CANDLE_CHECKSUM)
     edit_verified(folder / "Cargo.toml", (
@@ -130,7 +167,7 @@ def install_pages(worker, build, archive, *, pages=True):
     edit_verified(folder_gguf / "gguf_file.rs", (
         ("use super::{GgmlDType, QTensor};",
          'use super::{GgmlDType, QTensor};\n#[cfg(target_os = "macos")]\n'
-         '#[path = "kithrail_pages.rs"]\nmod kithrail_pages;'),
+         '#[path = "kithrail_pages.rs"]\npub(super) mod kithrail_pages;'),
         ("        let tensor_elems = self.shape.elem_count();",
          """        #[cfg(target_os = "macos")]
         if device.is_cpu() {
@@ -141,6 +178,9 @@ def install_pages(worker, build, archive, *, pages=True):
         let tensor_elems = self.shape.elem_count();"""),
     ))
     shutil.copyfile(worker / "pages.rs", folder_gguf / "kithrail_pages.rs")
+    for source in ("arm.rs", "arm_k.rs"):
+        shutil.copyfile(worker / source, folder_gguf / source)
+    install_dots(folder_gguf / "neon.rs")
     return folder
 
 
@@ -162,7 +202,7 @@ def main():
     """Run a locked worker build or test with the same graph as packaging."""
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stock", action="store_true", help="Disable CPU lookup and mmap optimizations")
+    parser.add_argument("--stock", action="store_true", help="Disable CPU lookup, mapping and dot product optimizations")
     parser.add_argument("command", choices=["build", "check", "test", "fetch", "tree", "clippy"])
     parser.add_argument("options", nargs=argparse.REMAINDER)
     args = parser.parse_args()

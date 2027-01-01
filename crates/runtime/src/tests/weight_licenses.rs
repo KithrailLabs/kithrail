@@ -4,6 +4,62 @@ fn only(id: ModelLicense) -> ModelLicenses {
     ModelLicenses([id].into())
 }
 
+#[tokio::test]
+async fn sealed_examples_keep_their_original_inputs_and_provider_scope() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Store::open(tmp.path().join("node.db"), Identity::generate())?;
+    let rt = Runtime::new(db.clone(), tmp.path().into(), None)?;
+    for create in [
+        Control::CreateExample,
+        Control::CreateTeamExample {
+            providers: ["claude".to_owned()].into(),
+        },
+    ] {
+        let result = rt.control(create).await?;
+        let p = result["project"].as_str().unwrap();
+        let original = db.view(p)?;
+        let expected = digest(&original.spec);
+        let mut changed = original.spec.clone();
+        changed.allowed_providers.insert("codex".into());
+        let records = db.record_ids(p)?;
+        for operation in [
+            Control::UpdateProject {
+                project: p.into(),
+                expected: expected.clone(),
+                spec: changed.clone(),
+            },
+            Control::SetModelLicenses {
+                project: Some(p.into()),
+                expected: expected.clone(),
+                allowed: only(ModelLicense::Mit),
+            },
+        ] {
+            let error = rt.control(operation).await.unwrap_err();
+            assert!(error.to_string().contains("original snapshot"), "{error}");
+        }
+        rt.detach(p, None)?;
+        let state = rt.dashboard(Some(p))?;
+        assert_eq!(state["sealed_example"], true);
+        assert_eq!(state["example"], false);
+        assert!(rt.editable_spec(p, &expected).is_err());
+        db.rebuild(p)?;
+        assert_eq!(records, db.record_ids(p)?);
+        assert_eq!(digest(&original), digest(&db.view(p)?));
+
+        // A matching repository name and revision alone must never lock an
+        // ordinary project. Only the complete signed exercise is fixed.
+        let ordinary = db.create(original.spec)?;
+        rt.control(Control::UpdateProject {
+            project: ordinary.clone(),
+            expected,
+            spec: changed.clone(),
+        })
+        .await?;
+        assert_eq!(db.view(&ordinary)?.spec, changed);
+    }
+    Ok(())
+}
+
 fn model_job(rt: &Runtime, p: &str) -> Result<Job> {
     let binding = local(p, &["classify"]);
     let spec = rt.db.view(p)?.spec;
@@ -118,6 +174,7 @@ async fn shared_model_licenses_are_signed_and_intersect_with_node_authority() ->
         b,
         &db.identity().id(),
         Profile {
+            personality: None,
             name: "Fixture Worker".into(),
             presentation: "neutral".into(),
             avatar: Avatar::default(),

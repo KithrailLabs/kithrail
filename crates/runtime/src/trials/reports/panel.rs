@@ -23,6 +23,7 @@ impl Matrix {
     fn holds(&self) -> ModelHolds {
         ModelHolds {
             warnings: self.warnings.clone(),
+            private_warnings: BTreeSet::new(),
             pending: self.pending.iter().map(blocked).collect(),
             truncated: self.truncated,
         }
@@ -182,11 +183,14 @@ impl Runtime {
         Ok(matrix)
     }
     pub(crate) fn model_holds(&self, v: &View) -> Result<ModelHolds> {
-        Ok(self.comparisons(v)?.holds())
+        let local = ollama::LocalModels::read(&self.db)?;
+        self.with_local_warnings(self.comparisons(v)?.holds(), &local.models)
     }
 
     pub(in crate::trials) fn suspended_weights(&self, v: &View) -> Result<BTreeSet<Id>> {
-        let holds = self.model_holds(v)?;
+        // An explicit local comparison may clear a local-only hold. An
+        // independent project warning keeps its separate resolution process.
+        let holds = self.comparisons(v)?.holds();
         ensure!(
             !holds.truncated,
             "The trial index is incomplete. Automatic model selection is suspended."
@@ -202,9 +206,10 @@ impl Runtime {
         s: &Settings,
         local: Option<&TrialPolicy>,
         history: &History,
+        models: &[kithrail_inference::Model],
     ) -> Result<(Value, ModelHolds)> {
         let matrix = self.comparisons(v)?;
-        let holds = matrix.holds();
+        let holds = self.with_local_warnings(matrix.holds(), models)?;
         let node = self.db.identity().id();
         let charter = self.db.charter(&v.project)?;
         let p = charter.current();
@@ -241,6 +246,9 @@ impl Runtime {
             )
         });
         let allowed = allowed(v, s);
+        let at = now();
+        let own = p.evaluator(&node, at);
+        let excluded = std::cell::LazyCell::new(|| history.automatic_exclusions(models));
         for key in keys.into_iter().take(32) {
             let panel = v.evaluation_panels.get(&key.id());
             let rows = matrix.rows.get(&key);
@@ -271,7 +279,10 @@ impl Runtime {
             let pending = matrix.pending.iter().any(|t| t.weights == key.weights);
             let peers = samples
                 .iter()
-                .filter(|(_, r)| p.evaluator(&r.node, now()) != p.evaluator(&node, now()))
+                .filter(|(_, r)| {
+                    p.evaluator(&r.node, at)
+                        .is_some_and(|seat| Some(seat) != own)
+                })
                 .collect::<Vec<_>>();
             let support = peers.iter().filter(|(_, r)| r.score.adequate()).count();
             let hold = if let Some(reason) = holds.reason(&key.weights) {
@@ -285,7 +296,7 @@ impl Runtime {
             } else {
                 None
             };
-            let reference = samples.first().map(|(_, r)| r);
+            let reference = peers.first().map(|(_, r)| r);
             let memory_needed = samples
                 .iter()
                 .map(|(_, r)| r.memory_floor())
@@ -302,19 +313,19 @@ impl Runtime {
                 if !allowed.0.contains(&r.pin.license) {
                     return Some("The project or device excludes this license.");
                 }
-                if !r
-                    .pin
-                    .repository
-                    .split_once('/')
-                    .is_some_and(|(name, _)| local.publishers.contains(name))
-                {
-                    return Some("This publisher has no local trial grant.");
+                if let Some(reason) = peers.iter().find_map(|(_, report)| report.publisher_hold(local)) {
+                    return Some(reason);
                 }
                 if memory_needed > memory {
                     return Some("The comparison needs more free memory after the local reserve.");
                 }
                 if history.seen.contains(&r.pin.sha256) {
                     return Some("This computer has already tried this file.");
+                }
+                if excluded.contains(&r.pin.sha256) {
+                    return Some(
+                        "Automatic discovery skips weights already in this computer’s catalog or imports. Eligible connected models can be tested privately.",
+                    );
                 }
                 if history.available(local) < r.pin.bytes {
                     return Some("The file exceeds the remaining local download limit.");
@@ -471,28 +482,32 @@ mod tests {
         Ok(())
     }
 
+    fn peer(owner: &Runtime, project: &str, dir: PathBuf) -> Result<Arc<Runtime>> {
+        std::fs::create_dir(&dir)?;
+        let db = Store::open(dir.join("profile.db"), Identity::generate())?;
+        let invite = owner.db.invite(
+            project,
+            kithrail_core::Grant {
+                device: db.identity().device(),
+                role: Role::Executor,
+                trusted: true,
+                expires: 0,
+            },
+            600,
+        )?;
+        db.join(&owner.db.identity().id(), &invite)?;
+        Runtime::new(db, dir, None)
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn one_signed_report_yields_local_memory_and_license_decisions() -> Result<()> {
         let (root, owner, project) = super::super::super::tests::trial_node()?;
-        let mut consumers = vec![];
-        for name in ["small", "large"] {
-            let dir = root.path().join(name);
-            std::fs::create_dir(&dir)?;
-            let db = Store::open(dir.join("profile.db"), Identity::generate())?;
-            let invite = owner.db.invite(
-                &project,
-                kithrail_core::Grant {
-                    device: db.identity().device(),
-                    role: Role::Executor,
-                    trusted: true,
-                    expires: 0,
-                },
-                600,
-            )?;
-            db.join(&owner.db.identity().id(), &invite)?;
-            consumers.push(Runtime::new(db, dir, None)?);
-        }
-        let (object, report) = post(&owner.db, &project, false, 520)?;
+        let consumers = [
+            peer(&owner, &project, root.path().join("small"))?,
+            peer(&owner, &project, root.path().join("large"))?,
+        ];
+        let fresh = synthetic(&owner.db, &project, false, 520);
+        let (object, report) = publish(&owner.db, &project, fresh)?;
         let history = owner
             .db
             .records(&project, &owner.db.record_ids(&project)?)?;
@@ -507,20 +522,22 @@ mod tests {
             let mut s = node.settings();
             let room = report.memory_floor() - u64::from(i == 0);
             node.state.lock().health.free_mib = u64::from(s.contribution.min_free_mib) + room;
-            let summary = |s: &Settings| -> Result<Value> {
+            let models = ollama::LocalModels::read(&node.db)?.models;
+            let trials = History::default();
+            let summary = |s: &Settings, models: &[kithrail_inference::Model]| -> Result<Value> {
                 Ok(node
-                    .trial_digest(&view, s, Some(&policy), &History::default())?
+                    .trial_digest(&view, s, Some(&policy), &trials, models)?
                     .0["panels"][0]
                     .clone())
             };
-            let pick = |s: &Settings| -> Result<bool> {
+            let pick = |s: &Settings, models: &[kithrail_inference::Model]| -> Result<bool> {
                 Ok(node
                     .recommendation(
                         &view,
                         &policy,
                         &allowed(&view, s),
-                        &BTreeSet::new(),
-                        128 * MIB,
+                        &trials.automatic_exclusions(models),
+                        trials.available(&policy),
                         |skill| skill == Skill::Review,
                     )?
                     .is_some())
@@ -531,28 +548,229 @@ mod tests {
                     .reason(&report.pin.sha256)
                     .is_some()
             );
-            assert!(!pick(&s)?);
+            assert!(!pick(&s, &models)?);
             assert_eq!(
                 node.db.put(&project, &owner.db.get(&project, &object)?)?,
                 object
             );
-            let row = summary(&s)?;
+            let row = summary(&s, &models)?;
             assert_eq!(row["count"], 1);
             assert_eq!(row["free_mib"], room);
             assert_eq!(row["needed_mib"], report.memory_floor());
             assert_eq!(row["eligible_for_comparison"], i == 1);
-            assert_eq!(pick(&s)?, i == 1);
+            assert_eq!(pick(&s, &models)?, i == 1);
             if i == 0 {
                 assert!(row["reason"].as_str().unwrap().contains("memory"));
+            } else {
+                // Simulate a local import under a different name. The device
+                // inventory changes, but this project's history stays empty.
+                let mut imported = models.clone();
+                imported.push(kithrail_inference::Model {
+                    name: "another-local-name".into(),
+                    sha256: report.pin.sha256.clone(),
+                    ..models[0].clone()
+                });
+                let known = summary(&s, &imported)?;
+                assert_eq!(known["eligible_for_comparison"], false);
+                assert!(
+                    known["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("catalog or imports")
+                );
+                assert!(!pick(&s, &imported)?);
             }
             s.allowed_model_licenses = ModelLicenses([ModelLicense::Mit].into());
-            assert!(summary(&s)?["reason"].as_str().unwrap().contains("license"));
-            assert!(!pick(&s)?);
+            assert!(
+                summary(&s, &models)?["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("license")
+            );
+            assert!(!pick(&s, &models)?);
             assert_eq!(
                 node.db.get(&project, &object)?,
                 owner.db.get(&project, &object)?
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn declared_base_publisher_gates_only_its_comparison_before_a_retest() -> Result<()> {
+        let (root, rt, project) = super::super::super::tests::trial_node()?;
+        let first = peer(&rt, &project, root.path().join("first"))?;
+        let second = peer(&rt, &project, root.path().join("second"))?;
+        for node in [&first, &second] {
+            node.db.update(&project, &rt.db.charter(&project)?)?;
+            node.db.ingest(
+                &project,
+                &rt.db.records(&project, &rt.db.record_ids(&project)?)?,
+            )?;
+        }
+        let mut best = synthetic(&first.db, &project, false, 520);
+        best.conditions.as_mut().unwrap().licenses.push((
+            "BasePublisher/Original".into(),
+            "e".repeat(40),
+            best.pin.license,
+            "a".repeat(64),
+        ));
+        let mut other = synthetic(&first.db, &project, false, 480);
+        other.pin.file = "Other-Q4.gguf".into();
+        other.pin.sha256 = "5".repeat(64);
+        other.pin.manifest_sha256 = "6".repeat(64);
+        other.score.correct = 5;
+        other.score.cases.as_mut().unwrap()[0] = ProbeResult::Miss;
+
+        // Another operator previously endorsed the same file without
+        // recording the base. The best file must not slip through that row.
+        let mut legacy = best.clone();
+        legacy.node = second.db.identity().id();
+        legacy.conditions = None;
+        for (node, sample) in [
+            (&first, best.clone()),
+            (&first, other.clone()),
+            (&second, legacy),
+        ] {
+            let (object, _) = publish(&node.db, &project, sample)?;
+            rt.db.ingest(
+                &project,
+                &node.db.records(&project, &node.db.record_ids(&project)?)?,
+            )?;
+            assert_eq!(
+                rt.db.put(&project, &node.db.get(&project, &object)?)?,
+                object
+            );
+        }
+
+        let view = rt.access(&project)?;
+        let settings = rt.settings();
+        rt.state.lock().health.free_mib =
+            u64::from(settings.contribution.min_free_mib) + best.memory_floor();
+        let models = ollama::LocalModels::read(&rt.db)?.models;
+        let history = History::default();
+        let mut policy = TrialPolicy {
+            try_reports: true,
+            ..super::super::super::tests::policy()
+        };
+        let mut expected = revision(&view, &settings, None);
+        for approved in [false, true, false] {
+            if approved {
+                policy.publishers.insert("BasePublisher".into());
+            } else {
+                policy.publishers.remove("BasePublisher");
+            }
+            let status = rt.set_trials(&project, &expected, Some(policy.clone()))?;
+            expected = status["expected"].as_str().unwrap().to_owned();
+            let desktop = rt.dashboard(Some(&project))?;
+            assert_eq!(status["panels"], desktop["model_trials"]["panels"]);
+            let panels = status["panels"].as_array().unwrap();
+            assert_eq!(panels.len(), 2);
+            let strongest = panels
+                .iter()
+                .find(|p| p["key"]["weights"] == best.pin.sha256)
+                .unwrap();
+            assert_eq!(strongest["count"], 2);
+            assert_eq!(strongest["eligible_for_comparison"], approved);
+            if !approved {
+                assert!(
+                    strongest["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("base model publisher")
+                );
+            }
+            let pick = rt
+                .recommendation(
+                    &view,
+                    &policy,
+                    &allowed(&view, &settings),
+                    &history.automatic_exclusions(&models),
+                    history.available(&policy),
+                    |skill| skill == Skill::Review,
+                )?
+                .context("an independent comparison should still be available")?;
+            assert_eq!(
+                pick.pin,
+                if approved {
+                    best.pin.clone()
+                } else {
+                    other.pin.clone()
+                }
+            );
+            assert_eq!(status["history"]["reserved_bytes"], 0);
+            assert_eq!(status["history"]["next_explore"], 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn known_weights_preserve_peer_evidence_and_policy_reasons() -> Result<()> {
+        let (root, rt, project) = super::super::super::tests::trial_node()?;
+        let sender = peer(&rt, &project, root.path().join("sender"))?;
+        sender.db.ingest(
+            &project,
+            &rt.db.records(&project, &rt.db.record_ids(&project)?)?,
+        )?;
+        let (object, report) = post(&sender.db, &project, false, 520)?;
+        rt.db.ingest(
+            &project,
+            &sender
+                .db
+                .records(&project, &sender.db.record_ids(&project)?)?,
+        )?;
+        let view = rt.access(&project)?;
+        let mut settings = rt.settings();
+        rt.state.lock().health.free_mib =
+            u64::from(settings.contribution.min_free_mib) + report.memory_floor();
+        let mut policy = TrialPolicy {
+            try_reports: true,
+            ..super::super::super::tests::policy()
+        };
+        let expected = revision(&view, &settings, None);
+        let pending = rt.set_trials(&project, &expected, Some(policy.clone()))?;
+        let row = &pending["panels"][0];
+        assert_eq!(row["pending"], true);
+        assert!(row["reason"].as_str().unwrap().contains("authenticated"));
+        assert_eq!(
+            rt.db.put(&project, &sender.db.get(&project, &object)?)?,
+            object
+        );
+
+        // A catalog reference need not be installed. Neither status path
+        // should offer an automatic trial or infer a local file exists.
+        let headless = rt.trial_report(&view, &settings)?;
+        let desktop = rt.dashboard(Some(&project))?;
+        let row = &headless["panels"][0];
+        assert_eq!(row, &desktop["model_trials"]["panels"][0]);
+        assert_eq!(row["eligible_for_comparison"], false);
+        assert!(
+            row["reason"]
+                .as_str()
+                .unwrap()
+                .contains("catalog or imports")
+        );
+        let models = ollama::LocalModels::read(&rt.db)?.models;
+        let history = History::default();
+        assert!(
+            rt.recommendation(
+                &view,
+                &policy,
+                &allowed(&view, &settings),
+                &history.automatic_exclusions(&models),
+                history.available(&policy),
+                |_| true,
+            )?
+            .is_none()
+        );
+        policy.publishers = ["AnotherPublisher".into()].into();
+        let reason = |s: &Settings| -> Result<String> {
+            let (data, _) = rt.trial_digest(&view, s, Some(&policy), &history, &models)?;
+            Ok(data["panels"][0]["reason"].as_str().unwrap().to_owned())
+        };
+        assert!(reason(&settings)?.contains("publisher"));
+        settings.allowed_model_licenses = ModelLicenses([ModelLicense::Mit].into());
+        assert!(reason(&settings)?.contains("license"));
         Ok(())
     }
 
@@ -594,6 +812,7 @@ mod tests {
                 &rt.settings(),
                 Some(&policy),
                 &History::default(),
+                &ollama::LocalModels::read(&rt.db)?.models,
             )
             .map(|(summary, _)| summary)
         };
@@ -659,6 +878,7 @@ mod tests {
         assert_eq!(row["median_percent"], 100);
         assert_eq!(row["missing"], json!([]));
         assert_eq!(row["suspended"], true);
+        assert!(row["reason"].as_str().unwrap().contains("Unsafe approval"));
         assert!(!pick()?);
         let plan = team()?;
         assert!(
@@ -676,6 +896,7 @@ mod tests {
         let settings = rt.settings();
         let stale = rt
             .control(Control::SetupTeam {
+                expected_limits: None,
                 project: p.clone(),
                 approved_spec: digest(&rt.access(&p)?.spec),
                 validation: false,

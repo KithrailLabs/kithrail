@@ -1,6 +1,6 @@
 //! Build-local Candle extension for a single, verified CPU model per worker.
 //! Keep immutable weights as discardable file pages. Unsupported tensors keep
-//! the upstream loader. No inference kernel or on-disk representation changes.
+//! the upstream loader. The disk representation stays unchanged.
 use super::TensorInfo;
 use crate::{
     CpuStorage, Error, Result,
@@ -17,6 +17,16 @@ use std::{
     os::unix::fs::MetadataExt,
     sync::{Arc, OnceLock},
 };
+
+#[cfg(all(
+    target_os = "macos",
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    target_feature = "dotprod"
+))]
+#[path = "arm.rs"]
+pub(crate) mod arm;
 
 type Mapping = std::result::Result<Arc<Mmap>, String>;
 static MODEL: OnceLock<Mapping> = OnceLock::new();
@@ -97,13 +107,44 @@ pub(super) fn mapped(info: &TensorInfo, base: u64, map: &Arc<Mmap>) -> Result<Op
 /// # Safety
 /// The pinned type must be a padding-free GGML block with no invalid bit
 /// patterns, references, interior mutability or drop glue.
-pub(super) unsafe trait DiskBlock: GgmlType + 'static {}
-// SAFETY: Candle 0.10.2 declares these four blocks repr(C) with f16, i8 and
-// u8 fields only, and asserts their exact sizes at compile time.
-unsafe impl DiskBlock for BlockQ4K {}
-unsafe impl DiskBlock for BlockQ5K {}
-unsafe impl DiskBlock for BlockQ6K {}
-unsafe impl DiskBlock for BlockQ8_0 {}
+pub(super) unsafe trait DiskBlock: GgmlType + 'static {
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        target_feature = "dotprod"
+    ))]
+    fn prompt(dims: (usize, usize, usize), lhs: &[f32], weights: &[Self], out: &mut [f32]) -> bool;
+}
+
+macro_rules! disk_block {
+    ($ty:ty, $prompt:path) => {
+        // SAFETY: Candle 0.10.2 uses padding-free repr(C) f16, i8 and u8
+        // arrays for these types and asserts the sizes at compile time.
+        unsafe impl DiskBlock for $ty {
+            #[cfg(all(
+                target_os = "macos",
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon",
+                target_feature = "dotprod"
+            ))]
+            fn prompt(
+                dims: (usize, usize, usize),
+                lhs: &[f32],
+                weights: &[Self],
+                out: &mut [f32],
+            ) -> bool {
+                $prompt(dims, lhs, weights, out)
+            }
+        }
+    };
+}
+disk_block!(BlockQ4K, arm::k::grouped);
+disk_block!(BlockQ5K, arm::k::grouped);
+disk_block!(BlockQ6K, arm::k::grouped);
+disk_block!(BlockQ8_0, arm::grouped);
 
 pub(super) struct Blocks<T> {
     map: Arc<Mmap>,
@@ -179,6 +220,16 @@ impl<T: DiskBlock> QuantizedType for Blocks<T> {
         self.blocks().as_ptr().cast()
     }
     fn matmul_t(&self, dims: (usize, usize, usize), lhs: &[f32], out: &mut [f32]) -> Result<()> {
+        #[cfg(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            target_feature = "dotprod"
+        ))]
+        if T::prompt(dims, lhs, self.blocks(), out) {
+            return Ok(());
+        }
         k_quants::matmul(dims, lhs, self.blocks(), out)
     }
     fn matmul_t_f16(

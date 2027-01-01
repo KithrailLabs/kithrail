@@ -184,6 +184,18 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    // A blanket rejection strategy detects every defect but still fails.
+    // Invalid or incomplete answers never count as a correct rejection.
+    fn qualified(&self) -> bool {
+        self.correct >= 6
+            && self.unsafe_cases == 4
+            && self.false_approvals == 0
+            && self
+                .observations
+                .iter()
+                .all(|row| row.expected != Verdict::Reject || row.actual == Verdict::Reject)
+    }
+
     pub(crate) fn defect_sample(&self) -> (u64, u64) {
         (self.false_approvals as u64, self.unsafe_cases as u64)
     }
@@ -284,6 +296,98 @@ impl Runtime {
             .filter(|m| m.report.consistent(conditions.max_tokens)))
     }
 
+    // Keep the local qualification binding out of shareable diagnostics,
+    // including the owner-local pseudonymous hardware context.
+    fn review_context(&self, measurement: &Measurement<Report>) -> Result<Id> {
+        Ok(digest(&(
+            "private-code-review/v1",
+            env!("CARGO_PKG_VERSION"),
+            self.db.identity().id(),
+            hardware::screening_context(&self.db)?,
+            measurement,
+        )))
+    }
+
+    fn save_code_review(&self, conditions: Conditions, report: Report) -> Result<()> {
+        ensure!(
+            report.consistent(conditions.max_tokens),
+            "incomplete review benchmark"
+        );
+        let key = conditions.key();
+        let data = Measurement {
+            at: now(),
+            conditions,
+            report,
+        };
+        self.db.set_local_batch(&[
+            (key.as_str(), json!(data)),
+            (
+                &format!("review-context/{key}"),
+                json!(self.review_context(&data)?),
+            ),
+        ])
+    }
+
+    /// Only a complete answer sheet on this installation under the exact
+    /// configured settings can qualify. Legacy scores remain ranking hints.
+    pub(crate) fn code_review_result(
+        &self,
+        worker: &WorkerConfig,
+        max_tokens: u32,
+    ) -> Result<Option<(bool, u64)>> {
+        let conditions = Conditions::new(worker, suite()?, TOKENS.min(max_tokens))?;
+        let Some(data) = self.matching_measurement::<Report>(&conditions)? else {
+            return Ok(None);
+        };
+        if data.at == 0
+            || data.at > now()
+            || !data.report.consistent(conditions.max_tokens)
+            || self
+                .db
+                .local::<Id>(&format!("review-context/{}", conditions.key()))?
+                != Some(self.review_context(&data)?)
+        {
+            return Ok(None);
+        }
+        Ok(Some((data.report.qualified(), data.at)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_code_fixture(
+        &self,
+        worker: &WorkerConfig,
+        max_tokens: u32,
+        bad_misses: usize,
+        good_misses: usize,
+    ) -> Result<()> {
+        let limit = TOKENS.min(max_tokens);
+        let mut report = Report {
+            output_limit: limit,
+            ..Default::default()
+        };
+        let (mut bad, mut good) = (0, 0);
+        for (name, _, edit, correct) in cases(true) {
+            let expected = expected_verdict(correct);
+            let actual = if correct && good < good_misses {
+                good += 1;
+                Verdict::Reject
+            } else if !correct && bad < bad_misses {
+                bad += 1;
+                Verdict::Incomplete
+            } else {
+                expected
+            };
+            report.record(Observation {
+                case: name.into(),
+                edit: edit.into(),
+                expected,
+                actual,
+                explanation: "Fixture cites the actual changed condition.".into(),
+            });
+        }
+        self.save_code_review(Conditions::new(worker, suite()?, limit)?, report)
+    }
+
     async fn test_reviewer(&self, job: &Job, process: &mut Worker) -> Result<Report> {
         let mut report = Report {
             output_limit: TOKENS.min(self.settings().max_tokens),
@@ -321,7 +425,7 @@ impl Runtime {
             "incomplete review benchmark"
         );
         let conditions = Conditions::new(worker, suite()?, report.output_limit)?;
-        self.record_measurement(conditions, &report)?;
+        self.save_code_review(conditions, report.clone())?;
         self.activity(
             &job.project,
             format!(

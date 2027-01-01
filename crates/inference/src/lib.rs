@@ -8,6 +8,13 @@ use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "macos")]
+mod cache_clone;
+mod cache_install;
+pub use cache_install::recover_model_installs;
+#[cfg(target_os = "macos")]
+const LARGE_WEIGHT: u64 = 256 * 1024 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
@@ -72,7 +79,7 @@ impl Model {
             "wrong weight size or invalid file"
         );
         #[cfg(target_os = "macos")]
-        if self.bytes >= 256 * 1024 * 1024 {
+        if self.bytes >= LARGE_WEIGHT {
             use std::os::fd::AsRawFd;
             // SAFETY: the open descriptor outlives the call. F_NOCACHE accepts
             // an integer flag. A volume without this hint still gets a full hash.
@@ -110,6 +117,9 @@ impl Model {
             tokio::fs::symlink_metadata(cache).await?.is_dir(),
             "expected a private model directory"
         );
+        // A CLI import may be retried before the daemon next starts.
+        let root = cache.to_owned();
+        tokio::task::spawn_blocking(move || recover_model_installs(&root)).await??;
         Ok(cache.join(format!("{}.gguf", self.sha256)))
     }
 
@@ -125,7 +135,7 @@ impl Model {
     ) -> Result<PathBuf> {
         ensure!(!cancel.is_cancelled(), "import cancelled");
         let dest = self.target(cache, quota).await?;
-        if dest.try_exists()? {
+        if tokio::fs::try_exists(&dest).await? {
             tokio::select! {_=cancel.cancelled()=>bail!("import cancelled"),result=self.verify(&dest)=>result?}
             return Ok(dest);
         }
@@ -136,42 +146,86 @@ impl Model {
 
     async fn copy_to_cache(
         &self,
-        mut input: tokio::fs::File,
+        input: tokio::fs::File,
         dest: &Path,
         cancel: &CancellationToken,
         mut received: impl FnMut(u64),
     ) -> Result<()> {
-        if dest.try_exists()? {
+        if tokio::fs::try_exists(dest).await? {
             received(self.bytes);
             tokio::select! {_=cancel.cancelled()=>bail!("import cancelled"),result=self.verify(dest)=>result?}
             return Ok(());
         }
-        let temp = tempfile::NamedTempFile::new_in(dest.parent().context("invalid model cache")?)?;
-        let mut output = tokio::fs::File::from_std(temp.reopen()?);
+        ensure!(!cancel.is_cancelled(), "import cancelled");
+        let cache = dest.parent().context("invalid model cache")?.to_owned();
+        let bytes = self.bytes;
+        let (temp, directory, transfer) = tokio::task::spawn_blocking(move || -> Result<_> {
+            #[cfg(target_os = "macos")]
+            if bytes >= LARGE_WEIGHT {
+                use std::os::fd::AsFd;
+                if let Some((file, dir)) = cache_clone::create(input.as_fd(), &cache, bytes)? {
+                    return Ok((file, dir, None));
+                }
+            }
+            let (temp, lease) = cache_install::Lease::ordinary(&cache)?;
+            let writer = temp.reopen()?;
+            Ok((temp, lease, Some((input, writer))))
+        })
+        .await??;
+        ensure!(!cancel.is_cancelled(), "import cancelled");
+        if let Some((mut input, writer)) = transfer {
+            let mut output = tokio::fs::File::from_std(writer);
+            tokio::select! {
+                _ = cancel.cancelled() => bail!("import cancelled"),
+                result = async {
+                    let mut written = 0;
+                    let mut buffer = vec![0u8; 1024 * 1024];
+                    loop {
+                        let count = input.read(&mut buffer).await?;
+                        if count == 0 {
+                            break;
+                        }
+                        written += count as u64;
+                        ensure!(written <= bytes, "source grew during transfer");
+                        output.write_all(&buffer[..count]).await?;
+                        received(written);
+                    }
+                    ensure!(written == bytes, "source size changed during transfer");
+                    output.flush().await?;
+                    output.sync_all().await?;
+                    Ok::<_, anyhow::Error>(())
+                } => result?,
+            }
+        } else {
+            // Same logical transfer allowance, even when the filesystem shares blocks.
+            received(bytes);
+        }
+        self.publish_import(temp, directory, dest, cancel).await
+    }
+
+    async fn publish_import(
+        &self,
+        temp: tempfile::NamedTempFile,
+        directory: cache_install::Lease,
+        dest: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         tokio::select! {
             _ = cancel.cancelled() => bail!("import cancelled"),
-            result = async {
-                let mut written=0;
-                let mut buffer=vec![0u8;1024*1024];
-                loop{
-                    let count=input.read(&mut buffer).await?;
-                    if count==0 {break;}
-                    written+=count as u64;
-                    ensure!(written<=self.bytes,"source grew during transfer");
-                    output.write_all(&buffer[..count]).await?;
-                    received(written);
-                }
-                ensure!(written==self.bytes,"source size changed during transfer");
-                output.flush().await?;
-                output.sync_all().await?;
-                Ok::<_,anyhow::Error>(())
-            }=>result?,
+            result = self.verify(temp.path()) => result.context("Weight integrity failure. Check the SHA-256 digest or restore the original model.")?,
         }
-        drop(output);
-        tokio::select! {_=cancel.cancelled()=>bail!("import cancelled"),result=self.verify(temp.path())=>result.context("Weight integrity failure. Check the SHA-256 digest or restore the original model.")?}
-        ensure!(!cancel.is_cancelled(), "import cancelled");
-        temp.persist_noclobber(dest)?;
-        Ok(())
+        let dest = dest.to_owned();
+        let permission = cancel.child_token();
+        // Dropping this future also revokes a queued publication.
+        let _guard = permission.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            let _directory = directory;
+            ensure!(!permission.is_cancelled(), "import cancelled");
+            // Do not let a retained error keep an unpublished file alive.
+            temp.persist_noclobber(dest).map_err(|error| error.error)?;
+            Ok(())
+        })
+        .await?
     }
     pub async fn provision(
         &self,
@@ -198,7 +252,7 @@ impl Model {
             tokio::select! {_=cancel.cancelled()=>bail!("download cancelled"),result=self.verify(&dest)=>result?}
             return Ok(dest);
         }
-        let temp = tempfile::NamedTempFile::new_in(cache)?;
+        let (temp, _lease) = cache_install::Lease::ordinary(cache)?;
         let mut writer = tokio::fs::File::from_std(temp.reopen()?);
         ensure!(
             !self.source.starts_with("ollama:") && !self.source.starts_with("hub:"),
@@ -234,7 +288,7 @@ impl Model {
         drop(writer);
         tokio::select! {_=cancel.cancelled()=>bail!("download cancelled"),result=self.verify(temp.path())=>result?}
         ensure!(!cancel.is_cancelled(), "download cancelled");
-        temp.persist_noclobber(&dest)?;
+        temp.persist_noclobber(&dest).map_err(|e| e.error)?;
         Ok(dest)
     }
 }
@@ -333,6 +387,41 @@ mod tests {
                 .is_err()
         );
         assert_eq!(tokio::fs::read(&dest).await?, b"tampered");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_import_respects_late_cancel_and_concurrent_writer() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cache = root.path().join("cache");
+        let path = root.path().join("carried.gguf");
+        let mut model = catalog()?.remove(0);
+        let data = b"GGUFverified";
+        model.bytes = data.len() as u64;
+        model.sha256 = hex::encode(Sha256::digest(data));
+        tokio::fs::write(&path, data).await?;
+        let dest = model.target(&cache, model.bytes).await?;
+        let cancel = CancellationToken::new();
+        let input = model.open_weights(&path).await?;
+        let error = model
+            .copy_to_cache(input, &dest, &cancel, |n| {
+                assert_eq!(n, model.bytes);
+                cancel.cancel();
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert_eq!(std::fs::read_dir(&cache)?.count(), 0);
+        let input = model.open_weights(&path).await?;
+        let outcome = model
+            .copy_to_cache(input, &dest, &CancellationToken::new(), |n| {
+                assert_eq!(n, model.bytes);
+                std::fs::write(&dest, b"another writer").unwrap();
+            })
+            .await;
+        assert!(outcome.is_err());
+        assert_eq!(std::fs::read(&dest)?, b"another writer");
+        assert_eq!(std::fs::read_dir(&cache)?.count(), 1);
         Ok(())
     }
 

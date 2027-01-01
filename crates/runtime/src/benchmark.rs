@@ -96,6 +96,20 @@ impl Runtime {
         )
     }
 
+    /// Keep the rules-based planner available if the local model failed its
+    /// classification check or we cannot read its current evidence.
+    pub(super) fn classification_available(&self, endpoint: &Endpoint) -> bool {
+        self.measurement(endpoint).is_ok_and(|record| {
+            record.is_none_or(|measurement| {
+                measurement
+                    .report
+                    .passed
+                    .iter()
+                    .any(|skill| skill == "classify")
+            })
+        })
+    }
+
     pub(crate) fn measurement(&self, endpoint: &Endpoint) -> Result<Option<Measurement>> {
         let Endpoint::Local { worker } = endpoint else {
             return Ok(None);
@@ -185,6 +199,8 @@ impl Runtime {
             free >= workflow::model_memory(binding),
             "insufficient free memory for this model"
         );
+        ensure!(state.fresh_reading(now()), physical::WAITING_FOR_READING);
+        self.db.prepay_compute()?;
         if let Some(reservation) = idle {
             reservation.commit(&self.db, &state, &job, &worker)?;
         }
@@ -309,6 +325,15 @@ mod tests {
         );
         // An index entry alone cannot attribute different evidence.
         let mut report = check(config.clone())?.unwrap();
+        let endpoint = Endpoint::Local {
+            worker: config.clone(),
+        };
+        assert!(rt.classification_available(&endpoint));
+        report.report.passed = vec!["code".into(), "tool".into(), "reason".into()];
+        report.report.failed = vec!["classify".into()];
+        rt.db.set_local(&key, &report)?;
+        assert!(!rt.classification_available(&endpoint));
+        report.report.failed = vec!["reason".into()];
         for incomplete in [
             vec!["code"],
             vec!["code", "tool", "unknown"],

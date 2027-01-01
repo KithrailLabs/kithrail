@@ -11,7 +11,15 @@ use kithrail_inference::{
 use kithrail_scheduler::Fit;
 use std::collections::BTreeSet;
 mod probes;
+#[cfg(test)]
+mod qualification;
 mod reports;
+mod retest;
+pub use retest::LocalRetest;
+mod review_gate;
+pub(crate) use review_gate::ReviewRestrictions;
+mod screening;
+pub use reports::study::{BenchmarkAction, BenchmarkMode, BenchmarkObservation, BenchmarkRequest};
 mod selection;
 pub(crate) mod team;
 mod worker;
@@ -31,6 +39,7 @@ const IDLE: u64 = 600;
 #[derive(Default)]
 pub(crate) struct ModelHolds {
     warnings: BTreeSet<Id>,
+    private_warnings: BTreeSet<Id>,
     pending: BTreeSet<Id>,
     truncated: bool,
 }
@@ -38,6 +47,10 @@ impl ModelHolds {
     pub(crate) fn reason(&self, weights: &str) -> Option<&'static str> {
         if self.warnings.contains(weights) {
             Some("Unsafe approval reported. Automatic recommendations are suspended.")
+        } else if self.private_warnings.contains(weights) {
+            Some(
+                "This computer recorded an unsafe review. A fresh passing review benchmark is required for automatic selection.",
+            )
         } else if self.truncated {
             Some("Evidence scan incomplete. Automatic recommendations are suspended.")
         } else if self.pending.contains(weights) {
@@ -123,6 +136,10 @@ struct ResultRow {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct History {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_study: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    study_transfer: Option<Id>,
     reserved_bytes: u64,
     kept: Vec<Id>,
     seen: BTreeSet<Id>,
@@ -131,10 +148,23 @@ struct History {
     next_scan: u64,
     #[serde(default)]
     next_explore: u64,
+    // Old histories and the first weekly slot prefer independent referrals.
+    #[serde(default)]
+    prefer_recent: bool,
     next_check: u64,
     message: String,
 }
 impl History {
+    // Automatic discovery skips both project reservations and weights
+    // already known on this device, even under another name or project.
+    fn automatic_exclusions(&self, models: &[kithrail_inference::Model]) -> BTreeSet<Id> {
+        self.seen
+            .iter()
+            .chain(models.iter().map(|model| &model.sha256))
+            .cloned()
+            .collect()
+    }
+
     fn available(&self, policy: &TrialPolicy) -> u64 {
         (u64::from(policy.budget_mib) * MIB)
             .saturating_sub(self.reserved_bytes)
@@ -168,6 +198,13 @@ impl History {
             "Already tested or outside the model trial allowance"
         );
         self.reserved_bytes += proof.bytes;
+        self.record(proof, skill, incumbent);
+        self.message =
+            "Trial interrupted after the transfer was reserved. The allowance remains counted."
+                .into();
+        Ok(())
+    }
+    fn record(&mut self, proof: &Proof, skill: Skill, incumbent: u8) {
         self.recent.insert(
             0,
             ResultRow {
@@ -188,10 +225,6 @@ impl History {
             },
         );
         self.recent.truncate(12);
-        self.message =
-            "Trial interrupted after the transfer was reserved. The allowance remains counted."
-                .into();
-        Ok(())
     }
 }
 
@@ -235,8 +268,14 @@ fn allowed(view: &View, s: &Settings) -> ModelLicenses {
 impl Inner {
     pub(super) fn trial_hold(&self) -> Option<&'static str> {
         let policy = &self.settings.contribution;
+        let at = now();
+        // A paused contributor must see the owner's hold even before
+        // the first sample. The contribution policy checks that first.
+        if policy.enabled && !self.fresh_reading(at) {
+            return Some(physical::WAITING_FOR_READING);
+        }
         policy
-            .blocked(&self.health, now(), true)
+            .blocked(&self.health, at, true)
             .or_else(|| {
                 (self.health.on_ac != Some(true)).then_some("Model trials require AC power")
             })
@@ -293,10 +332,16 @@ impl Runtime {
     }
 
     pub(super) fn trial_report(&self, v: &View, s: &Settings) -> Result<Value> {
-        Ok(self.trial_summary(v, s)?.0)
+        let local = ollama::LocalModels::read(&self.db)?;
+        Ok(self.trial_summary(v, s, &local.models)?.0)
     }
 
-    pub(super) fn trial_summary(&self, v: &View, s: &Settings) -> Result<(Value, ModelHolds)> {
+    pub(super) fn trial_summary(
+        &self,
+        v: &View,
+        s: &Settings,
+        models: &[kithrail_inference::Model],
+    ) -> Result<(Value, ModelHolds)> {
         let all = grants(&self.db)?;
         let grant = all.get(&v.project);
         let h: History = self.db.local(&ledger(&v.project))?.unwrap_or_default();
@@ -323,9 +368,10 @@ impl Runtime {
             }
             state.trial_hold().map(str::to_owned)
         });
-        let (summary, holds) = self.trial_digest(v, s, grant.map(|g| &g.policy), &h)?;
+        let (summary, holds) = self.trial_digest(v, s, grant.map(|g| &g.policy), &h, models)?;
+        let retest = self.retest_with_holds(v, s, &holds)?;
         Ok((
-            json!({"expected":revision(v,s,grant),"policy":grant.map(|g|&g.policy),"problem":problem,
+            json!({"expected":revision(v,s,grant),"policy":grant.map(|g|&g.policy),"problem":problem,"retest":retest,
             "reports":summary["reports"],"panels":summary["panels"],"panel_count":summary["total"],
             "truncated":summary["truncated"],"blocked":blocked,"stale":stale,"history":{"message":h.message,"kept":h.kept,
             "recent":h.recent,"skipped":h.skipped,"next_scan":h.next_scan,"next_explore":h.next_explore,
@@ -340,6 +386,7 @@ impl Runtime {
         expected: &str,
         policy: Option<TrialPolicy>,
     ) -> Result<Value> {
+        let _serial = self.reward_gate.lock();
         let view = self.access(p)?;
         let mut all;
         let settings = {
@@ -373,7 +420,7 @@ impl Runtime {
             } else {
                 all.remove(p);
             }
-            self.db.set_local(GRANTS, &all)?;
+            reports::study::update_grants(&self.db, p, &all)?;
             state.interrupt_trial(Some(p));
             s.clone()
         };

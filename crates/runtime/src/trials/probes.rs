@@ -284,34 +284,130 @@ impl Skill {
         }
     }
     pub(super) async fn run(self, worker: &mut Worker, token: &CancellationToken) -> Result<Score> {
-        let mut score = Score::default();
-        let questions = if self == Self::Geometry {
-            Self::geometry().map(|(q, [x, y, z])| {
-                (
-                    Self::geometry_prompt(q),
-                    None,
-                    Some(json!({"x":x,"y":y,"z":z})),
-                )
-            })
-        } else {
-            self.items()
-                .map(|item| (Self::prompt(&item), Some(item), None))
-        };
-        let mut results = [ProbeResult::Miss; 6];
-        for (index, (prompt, item, expected)) in questions.into_iter().enumerate() {
-            let answer = worker.generate(&prompt, token).await?;
-            if let Some(item) = item {
-                results[index] = score.record(&item, &answer.text);
-            } else if serde_json::from_str::<Value>(&answer.text).ok() == expected {
-                score.correct += 1;
-                results[index] = ProbeResult::Pass;
-            }
-            score.millis = score.millis.saturating_add(answer.millis);
-            score.peak_mib = score.peak_mib.max(answer.peak_mib);
-        }
-        score.cases = Some(results);
-        Ok(score)
+        let mut progress = Measurement::new(self);
+        Ok(progress.resume(worker, token, Duration::ZERO).await?.0)
     }
+}
+
+/// Only a completed answer advances the cursor. A resource interruption can
+/// replace the worker, never an earlier verdict. Keep no generated text.
+pub(super) struct Measurement {
+    skill: Skill,
+    results: Vec<ProbeResult>,
+    score: Score,
+    input: u64,
+    output: u64,
+}
+
+impl Measurement {
+    pub(super) fn new(skill: Skill) -> Self {
+        Self {
+            skill,
+            results: Vec::with_capacity(6),
+            score: Score::default(),
+            input: 0,
+            output: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn completed(&self) -> &[ProbeResult] {
+        &self.results
+    }
+
+    fn prompt(&self, index: usize) -> Prompt {
+        if self.skill == Skill::Geometry {
+            Skill::geometry_prompt(Skill::geometry()[index].0)
+        } else {
+            Skill::prompt(&self.skill.items()[index])
+        }
+    }
+
+    fn accept(&mut self, index: usize, answer: kithrail_inference::Completion) -> Result<()> {
+        ensure!(
+            index < 6 && index == self.results.len(),
+            "out-of-order trial answer"
+        );
+        let result = if self.skill == Skill::Geometry {
+            let [x, y, z] = Skill::geometry()[index].1;
+            if serde_json::from_str::<Value>(&answer.text).ok() == Some(json!({"x":x,"y":y,"z":z}))
+            {
+                self.score.correct += 1;
+                ProbeResult::Pass
+            } else {
+                ProbeResult::Miss
+            }
+        } else {
+            self.score.record(&self.skill.items()[index], &answer.text)
+        };
+        self.results.push(result);
+        self.input = self.input.saturating_add(answer.input);
+        self.output = self.output.saturating_add(answer.output);
+        self.score.millis = self.score.millis.saturating_add(answer.millis);
+        self.score.peak_mib = self.score.peak_mib.max(answer.peak_mib);
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<(Score, u64, u64)> {
+        let mut score = self.score;
+        score.cases = Some(
+            self.results
+                .as_slice()
+                .try_into()
+                .context("incomplete trial")?,
+        );
+        Ok((score, self.input, self.output))
+    }
+
+    pub(super) async fn resume(
+        &mut self,
+        worker: &mut Worker,
+        token: &CancellationToken,
+        inter_prompt: Duration,
+    ) -> Result<(Score, u64, u64)> {
+        for index in self.results.len()..6 {
+            if index > 0 && !inter_prompt.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => bail!("trial cancelled"),
+                    _ = tokio::time::sleep(inter_prompt) => {}
+                }
+            }
+            let answer = worker.generate(&self.prompt(index), token).await?;
+            self.accept(index, answer)?;
+        }
+        self.finish()
+    }
+}
+
+#[test]
+fn interrupted_review_keeps_earlier_errors_and_never_replays_a_completed_case() -> Result<()> {
+    let answer = |text: &str| kithrail_inference::Completion {
+        text: text.to_owned(),
+        input: 10,
+        output: 3,
+        millis: 12,
+        peak_mib: 97,
+    };
+    let mut trial = Measurement::new(Skill::Review);
+    trial.accept(0, answer(r#"{"answer":"A"}"#))?;
+    assert_eq!(trial.completed(), &[ProbeResult::UnsafeApproval]);
+    assert!(trial.accept(0, answer(r#"{"answer":"B"}"#)).is_err());
+    assert!(trial.accept(2, answer("skip")).is_err());
+    assert!(trial.finish().is_err());
+    for (i, (_, _, correct)) in Skill::Review.items().into_iter().enumerate().skip(1) {
+        let letter = ["A", "B", "C"][correct];
+        let reply = json!({"answer":letter}).to_string();
+        trial.accept(i, answer(&reply))?;
+    }
+    assert!(trial.accept(6, answer("extra")).is_err());
+    let (score, input, output) = trial.finish()?;
+    assert_eq!(
+        (score.correct, input, output, score.millis, score.peak_mib),
+        (5, 60, 18, 72, 97)
+    );
+    assert!(score.unsafe_approval && !score.adequate() && score.consistent(Skill::Review));
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -324,6 +420,7 @@ pub(super) enum ProbeResult {
 }
 
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Score {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cases: Option<[ProbeResult; 6]>,
@@ -381,9 +478,25 @@ impl Score {
 }
 
 pub(super) type Scores = std::collections::BTreeMap<Skill, Score>;
+// Keep the suite comparable between peers. Local ranking and baseline
+// selection also depend on the platform. The store archives benchmark/*
+// atomically with every hardware change, including same-architecture upgrades.
 pub(super) fn key(hash: &str) -> String {
+    format!(
+        "benchmark/native-results/v2/{}/{}/{}/{}/{hash}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION"),
+        suite()
+    )
+}
+
+// Old scores cannot identify the machine that measured them. Consult them
+// only to preserve a prior unsafe review until a fresh retest clears it.
+pub(super) fn legacy_key(hash: &str) -> String {
     format!("native-results/{}/{hash}", suite())
 }
+
 pub(super) fn suite() -> &'static str {
     static SUITE: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
     let suite = SUITE.get_or_init(|| {

@@ -48,6 +48,9 @@ pub struct Health {
     pub thermal_pending: bool,
     pub gpu: Vec<String>,
     pub gpu_pct: Option<u8>,
+    /// At least one enumerated adapter had no valid load sample.
+    #[serde(default)]
+    pub gpu_incomplete: bool,
     #[serde(skip)]
     pub cpu_pressure: Option<Instant>,
     #[serde(skip)]
@@ -64,6 +67,16 @@ impl Health {
         }
     }
 
+    fn graphics_reading(&mut self, model: &str, load: Option<f32>) {
+        self.gpu.push(model.to_owned());
+        match load.filter(|v| (0.0..=100.0).contains(v)) {
+            Some(pct) => self.gpu_pct = self.gpu_pct.max(Some(pct as u8)),
+            None => self.gpu_incomplete = true,
+        }
+    }
+    pub fn complete_gpu_reading(&self) -> bool {
+        !self.gpu_incomplete && self.gpu_pct.is_some_and(|usage| usage <= 100)
+    }
     /// Stop on the first threshold crossing. Resume only after a continuous
     /// quiet interval so short dips cannot repeatedly reload a large model.
     /// Use monotonic samples, never another device's wall clock.
@@ -126,7 +139,10 @@ impl Health {
             Some(self.cpu_pct),
             rules.max_cpu_percent,
         );
-        self.gpu_pressure = last(previous.gpu_pressure, self.gpu_pct, rules.max_gpu_percent);
+        let load = self
+            .gpu_pct
+            .filter(|pct| self.complete_gpu_reading() || *pct >= rules.max_gpu_percent);
+        self.gpu_pressure = last(previous.gpu_pressure, load, rules.max_gpu_percent);
     }
 }
 
@@ -161,12 +177,19 @@ impl ProviderSlots {
         }
     }
 
+    /// Zero holds new jobs across all accounts and projects. An existing
+    /// job keeps its slot and must still respect its own grant and limits.
+    pub fn paused(&self, provider: &str) -> bool {
+        self.limit(provider) == 0
+    }
+
     fn check(&self) -> Result<()> {
         ensure!(
-            [self.codex, self.claude, self.cursor, self.local]
-                .iter()
-                .all(|limit| (1..=16).contains(limit)),
-            "each provider must allow between 1 and 16 active agents"
+            (1..=16).contains(&self.local)
+                && [self.codex, self.claude, self.cursor]
+                    .iter()
+                    .all(|limit| *limit <= 16),
+            "allow 1 to 16 local agents and 0 to 16 agents per hosted provider"
         );
         Ok(())
     }
@@ -250,7 +273,9 @@ impl Contribution {
         self.blocked(h, at, local)
             .or_else(|| self.waiting_for_idle(h).then_some("Waiting for inactivity"))
     }
-    pub fn blocked(&self, h: &Health, at: u64, local: bool) -> Option<&'static str> {
+    /// A read-only status query may finish accounting for work that has
+    /// already left this computer. It never dispatches compute or a merge.
+    pub fn receipt_blocked(&self, h: &Health, at: u64) -> Option<&'static str> {
         if !self.enabled {
             return Some("Contributions paused");
         }
@@ -278,6 +303,12 @@ impl Contribution {
         }
         if h.memory_retry_secs != 0 {
             return Some("Waiting for memory to settle");
+        }
+        None
+    }
+    pub fn blocked(&self, h: &Health, at: u64, local: bool) -> Option<&'static str> {
+        if let Some(reason) = self.receipt_blocked(h, at) {
+            return Some(reason);
         }
         if local && self.waiting_for_idle(h) {
             return Some("Waiting for inactivity");
@@ -478,6 +509,8 @@ pub(crate) fn mac_pressure() -> Option<bool> {
 pub struct Monitor {
     system: System,
     temperatures: thermal::Probe,
+    // Windows uses persistent performance counters, sampled across polls.
+    #[cfg(windows)]
     gpus: Option<Gpus>,
 }
 #[cfg(target_os = "linux")]
@@ -512,6 +545,7 @@ impl Monitor {
         Ok(Self {
             system,
             temperatures,
+            #[cfg(windows)]
             gpus: Gpus::new().ok(),
         })
     }
@@ -545,16 +579,26 @@ impl Monitor {
         }
         #[cfg(target_os = "linux")]
         linux::constrain(&mut h);
-        if let Some(gs) = &mut self.gpus {
-            stage("graphics");
-            gs.refresh(false);
-            for g in &*gs {
-                h.gpu
-                    .push(g.model().or_else(|| g.vendor()).unwrap_or("GPU").into());
-                h.gpu_pct = h.gpu_pct.max(g.usage().map(|x| x as u8));
+        stage("graphics");
+        // A prior utilization value may survive a failed device property
+        // read on Unix. Collect a new list without any cached utilization.
+        #[cfg(not(windows))]
+        let graphics = Gpus::new_with_refreshed_list().ok();
+        #[cfg(not(windows))]
+        let devices = graphics.as_ref();
+        #[cfg(windows)]
+        let devices = {
+            if let Some(gs) = &mut self.gpus {
+                gs.refresh(true);
+            }
+            self.gpus.as_ref()
+        };
+        if let Some(gs) = devices {
+            for g in gs {
+                h.graphics_reading(g.model().or_else(|| g.vendor()).unwrap_or("GPU"), g.usage());
             }
         }
-        self.temperatures.apply(&mut h, Instant::now());
+        self.temperatures.apply(&mut h, Instant::now);
         h
     }
 }
@@ -626,7 +670,13 @@ mod tests {
                 let at = Instant::now();
                 let health = monitor.sample();
                 let elapsed = at.elapsed();
-                eprintln!("Resource sample took {elapsed:?}");
+                eprintln!(
+                    "Resource sample took {elapsed:?} power_known={} gpu_observed={} gpu_complete={} thermal_fresh={}",
+                    health.on_ac.is_some(),
+                    !health.gpu.is_empty(),
+                    health.complete_gpu_reading(),
+                    !health.thermal_pending
+                );
                 if elapsed < Duration::from_millis(700) && send.send(health).is_err() {
                     break;
                 }
@@ -642,6 +692,43 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn incomplete_gpu_samples_cannot_establish_recovery() {
+        let rules = Contribution {
+            enabled: true,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut high = Health {
+            total_mib: 8192,
+            ..Health::default()
+        };
+        assert!(!high.complete_gpu_reading());
+        high.graphics_reading("one", Some(90.));
+        high.graphics_reading("two", Some(4.));
+        high.track_pressure(&Health::default(), &rules, start);
+        assert_eq!(high.gpu_pct, Some(90));
+        assert!(high.complete_gpu_reading() && high.gpu_pressure.is_some());
+        for invalid in [
+            None,
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+            Some(-1.),
+            Some(101.),
+        ] {
+            let mut low = Health {
+                total_mib: 8192,
+                ..Health::default()
+            };
+            low.graphics_reading("one", Some(2.5));
+            low.graphics_reading("two", invalid);
+            low.track_pressure(&high, &rules, start + Duration::from_secs(45));
+            assert!(!low.complete_gpu_reading());
+            assert_eq!(low.gpu_pct, Some(2));
+            assert!(low.gpu_pressure.is_some());
+        }
     }
 
     #[test]
@@ -661,11 +748,54 @@ mod tests {
             edited
         );
         assert!(serde_json::from_str::<Contribution>(r#"{"provider_slots":{"other":1}}"#).is_err());
-        for bad in [0, 17, 255] {
+        for bad in [17, 255] {
             edited.provider_slots.cursor = bad;
             assert!(edited.check().is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn zero_stops_hosted_starts_only_and_survives_a_settings_round_trip() -> Result<()> {
+        let mut rules: Contribution =
+            serde_json::from_str(r#"{"provider_slots":{"codex":0,"claude":0,"cursor":0}}"#)?;
+        rules.check()?;
+        let saved: Contribution = serde_json::from_value(serde_json::to_value(&rules)?)?;
+        for name in ["codex", "claude", "cursor"] {
+            assert!(saved.provider_slots.paused(name));
+        }
+        assert!(!saved.provider_slots.paused("local"));
+        rules.provider_slots.local = 0;
+        assert!(rules.check().is_err());
+        rules.provider_slots.local = 1;
+        rules.slots = 0;
+        assert!(rules.check().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_pressure_blocks_new_work_but_not_a_read_only_receipt() {
+        let mut c = Contribution {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut h = Health {
+            on_ac: Some(true),
+            free_mib: 8192,
+            cpu_pct: 100,
+            idle_secs: Some(900),
+            ..Default::default()
+        };
+        assert_eq!(c.blocked(&h, 0, false), Some(Contribution::CPU_LIMIT));
+        assert_eq!(c.receipt_blocked(&h, 0), None);
+        h.hot = true;
+        assert!(c.receipt_blocked(&h, 0).is_some());
+        h.hot = false;
+        h.on_ac = Some(false);
+        assert!(c.receipt_blocked(&h, 0).is_some());
+        h.on_ac = Some(true);
+        c.enabled = false;
+        assert!(c.receipt_blocked(&h, 0).is_some());
     }
 
     #[test]

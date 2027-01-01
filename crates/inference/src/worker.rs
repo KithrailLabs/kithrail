@@ -248,6 +248,33 @@ impl std::fmt::Display for ModelMemory {
 }
 impl std::error::Error for ModelMemory {}
 
+/// Only a missing weight file during a cold start can produce this signal.
+/// Invalid worker configurations and failed integrity checks remain errors.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct MissingWeights;
+
+impl MissingWeights {
+    fn classify(error: impl Into<anyhow::Error>) -> anyhow::Error {
+        let error = error.into();
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            error.context(Self)
+        } else {
+            error
+        }
+    }
+}
+
+impl std::fmt::Display for MissingWeights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("local model weights are missing")
+    }
+}
+impl std::error::Error for MissingWeights {}
+
 /// A throttled CPU can spend most of the first ten minutes reading a long
 /// review. Only validated, nonempty text buys more time. A stalled pipe,
 /// malformed stream or one-byte trickle cannot run indefinitely.
@@ -335,12 +362,29 @@ pub struct Worker {
     child: Child,
     reader: BufReader<ChildStdout>,
     pub load_ms: u64,
+    backend: Option<&'static str>,
     streaming: bool,
     pub config: WorkerConfig,
     _empty: tempfile::TempDir,
 }
 impl Worker {
+    /// The bounded backend label in the isolated worker's startup response.
+    /// Older CPU-only workers may not report this field.
+    pub fn backend(&self) -> Option<&'static str> {
+        self.backend
+    }
+
     pub async fn launch(config: &WorkerConfig, token: &CancellationToken) -> Result<Self> {
+        Self::launch_observed(config, token, |_| {}).await
+    }
+
+    /// Report a local child as soon as it exists, before it loads its weights.
+    /// The callback is a progress update and does not make the worker available.
+    pub async fn launch_observed(
+        config: &WorkerConfig,
+        token: &CancellationToken,
+        started: impl FnOnce(u32) + Send,
+    ) -> Result<Self> {
         let model = config.model_spec()?;
         ensure!(
             (1..=64).contains(&config.threads)
@@ -349,7 +393,10 @@ impl Worker {
                 && !config.executable.is_symlink(),
             "invalid model worker configuration"
         );
-        let path = config.weights.canonicalize()?;
+        let path = config
+            .weights
+            .canonicalize()
+            .map_err(MissingWeights::classify)?;
         let empty = tempfile::tempdir()?;
         #[cfg(target_os = "macos")]
         let snapshot = if config.gpu {
@@ -360,7 +407,12 @@ impl Worker {
         #[cfg(target_os = "macos")]
         let path = snapshot.as_ref().unwrap_or(&path);
         // Verify the exact file our sandbox will read, including its full digest.
-        tokio::select! {_ = token.cancelled()=>bail!("interrupted"),r=model.verify(path.as_path())=>r?}
+        tokio::select! {
+            _ = token.cancelled() => bail!("interrupted"),
+            // The volume can disappear between path resolution and opening
+            // the file. Never classify errors from the executable or sandbox.
+            r = model.verify(path.as_path()) => r.map_err(MissingWeights::classify)?,
+        }
         // Model verification may have run concurrently with a sibling job.
         // Recheck the effective budget immediately before Linux spawn.
         #[cfg(target_os = "linux")]
@@ -420,6 +472,7 @@ impl Worker {
         if snapshot.is_some() {
             cmd.env("KITHRAIL_CPU_SNAPSHOT", "1");
         }
+        ensure!(!token.is_cancelled(), "interrupted");
         let mut child = cmd
             .env("HOME", "/nonexistent")
             .env("HF_HUB_OFFLINE", "1")
@@ -443,11 +496,21 @@ impl Worker {
             reader,
             config: config.clone(),
             load_ms: 0,
+            backend: None,
             streaming: false,
             _empty: empty,
         };
+        started(
+            worker
+                .process_id()
+                .context("local worker stopped before initialization")?,
+        );
         let loaded = tokio::select! {
-            _ = token.cancelled() => bail!("interrupted"),
+            biased;
+            _ = token.cancelled() => {
+                worker.stop().await;
+                bail!("interrupted")
+            },
             result = timeout(Duration::from_secs(180), worker.line()) => result,
         };
         let ready = match loaded {
@@ -474,10 +537,14 @@ impl Worker {
             format_path.is_none() || ready["local_format"] == true,
             "The worker cannot confirm use of the local formatter. Update this installation."
         );
-        ensure!(
-            !config.gpu || matches!(ready["backend"].as_str(), Some("metal" | "cuda")),
-            "accelerated inference unavailable"
-        );
+        worker.backend = match ready["backend"].as_str() {
+            Some("metal") if config.gpu => Some("metal"),
+            Some("cuda") if config.gpu => Some("cuda"),
+            _ if config.gpu => bail!("accelerated inference unavailable"),
+            Some("cpu") => Some("cpu"),
+            None if ready["backend"].is_null() => None,
+            _ => bail!("worker did not respect CPU-only execution"),
+        };
         // Mappings remain valid after unlink. Even a later daemon crash won't
         // leave a live copy in the temporary directory.
         #[cfg(target_os = "macos")]
@@ -573,17 +640,27 @@ pub struct Benchmark {
 }
 impl Benchmark {
     pub const OUTPUT_LIMIT: u32 = 32;
+    const SKILLS: [&'static str; 4] = ["classify", "reason", "code", "tool"];
 
     // Fingerprint the same prompts, answer key and output schema the
     // worker actually uses. The expected answers stay outside its input.
     fn questions() -> impl Iterator<Item = (&'static str, Prompt, &'static str)> {
-        [
+        // A short label can look correct by chance. Require both domains
+        // in both enum orders and tell the model what each label means.
+        let domains = [
+            ("A failing unit test needs a fix. Pick the domain.", "code"),
             (
-                "classify",
-                "A failing unit test needs a fix. Pick the domain.",
-                vec!["art", "code"],
-                "code",
+                "A portrait needs new shading and colors. Pick the domain.",
+                "art",
             ),
+        ]
+        .into_iter()
+        .flat_map(|(query, expected)| {
+            [vec!["art", "code"], vec!["code", "art"]]
+                .into_iter()
+                .map(move |options| ("classify", query, options, expected))
+        });
+        domains.chain([
             (
                 "reason",
                 "A build takes 4 minutes. Two builds run in parallel for one batch. How many minutes for two sequential batches?",
@@ -602,10 +679,12 @@ impl Benchmark {
                 vec!["write", "read", "delete"],
                 "read",
             ),
-        ].into_iter().map(|(skill, query, options, expected)| {
+        ]).map(|(skill, query, options, expected)| {
             let prompt = Prompt {
                 system: "Choose the correct answer. Output only JSON.".into(),
-                prompt: query.into(),
+                prompt: if skill=="classify" {
+                    format!("Which team should do this work? Select \"code\" for programming and debugging, or \"art\" for visual design and illustration.\n{query}")
+                } else {query.into()},
                 max_tokens: Self::OUTPUT_LIMIT,
                 schema: Some(
                     json!({"type":"object","properties":{"answer":{"type":"string","enum":options}},"required":["answer"],"additionalProperties":false}),
@@ -623,10 +702,8 @@ impl Benchmark {
     /// Each question must have exactly one result. An extra pass for one
     /// skill cannot compensate for an absent, conflicting or unknown result.
     pub fn complete(&self) -> bool {
-        static SKILLS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
-        let skills = SKILLS.get_or_init(|| Self::questions().map(|q| q.0).collect());
-        self.passed.len() + self.failed.len() == skills.len()
-            && skills.iter().all(|&skill| {
+        self.passed.len() + self.failed.len() == Self::SKILLS.len()
+            && Self::SKILLS.iter().all(|&skill| {
                 self.passed
                     .iter()
                     .chain(&self.failed)
@@ -634,6 +711,25 @@ impl Benchmark {
                     .count()
                     == 1
             })
+    }
+
+    fn record(&mut self, skill: &str, reply: &str, expected: &str) {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reply {
+            answer: String,
+        }
+        if self.failed.iter().any(|s| s == skill) {
+            return;
+        }
+        if serde_json::from_str::<Reply>(reply).is_ok_and(|r| r.answer == expected) {
+            if !self.passed.iter().any(|s| s == skill) {
+                self.passed.push(skill.into());
+            }
+        } else {
+            self.passed.retain(|s| s != skill);
+            self.failed.push(skill.into());
+        }
     }
 }
 impl Worker {
@@ -651,12 +747,7 @@ impl Worker {
             out.generated += response.output;
             out.millis += response.millis;
             out.peak_mib = out.peak_mib.max(response.peak_mib);
-            let answer: Value = serde_json::from_str(&response.text)?;
-            if answer["answer"] == expected {
-                out.passed.push(skill.into());
-            } else {
-                out.failed.push(skill.into());
-            }
+            out.record(skill, &response.text, expected);
         }
         Ok(out)
     }
@@ -665,6 +756,77 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn missing_weights_do_not_mask_other_worker_errors() -> Result<()> {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::InvalidData] {
+            let error = Error::new(kind, MissingWeights.to_string());
+            assert!(!MissingWeights::classify(error).is::<MissingWeights>());
+        }
+        let home = tempfile::tempdir()?;
+        let config = WorkerConfig {
+            executable: home.path().join("missing-worker"),
+            weights: home.path().join("missing.gguf"),
+            model: catalog()?[0].name.clone(),
+            threads: 1,
+            gpu: false,
+            imported: None,
+        };
+        let error = Worker::launch(&config, &CancellationToken::new())
+            .await
+            .err()
+            .context("an invalid worker must never start")?;
+        assert!(!error.is::<MissingWeights>());
+        assert_eq!(error.to_string(), "invalid model worker configuration");
+        Ok(())
+    }
+
+    #[test]
+    fn calibration_needs_all_domains_and_rejects_a_malformed_or_position_only_answer() {
+        for mistake in [
+            None,
+            Some("fixed"),
+            Some("extra"),
+            Some("repeated"),
+            Some("invalid"),
+        ] {
+            let mut result = Benchmark {
+                load_ms: 0,
+                peak_mib: 0,
+                generated: 0,
+                millis: 0,
+                passed: vec![],
+                failed: vec![],
+            };
+            let mut cases = 0;
+            for (skill, question, expected) in Benchmark::questions() {
+                let mut response = json!({"answer":expected}).to_string();
+                if skill == "classify" {
+                    cases += 1;
+                    let first = question.schema.unwrap()["properties"]["answer"]["enum"][0].clone();
+                    match mistake {
+                        Some("fixed") => response = json!({"answer":first}).to_string(),
+                        Some("extra") if cases == 2 => {
+                            response = json!({"answer":expected,"extra":"ignored"}).to_string()
+                        }
+                        Some("repeated") if cases == 2 => {
+                            response = r#"{"answer":"art","answer":"code"}"#.into()
+                        }
+                        Some("invalid") if cases == 2 => response.clear(),
+                        _ => {}
+                    }
+                }
+                result.record(skill, &response, expected);
+            }
+            assert_eq!(cases, 4);
+            assert!(result.complete());
+            assert_eq!(
+                result.failed.contains(&"classify".to_owned()),
+                mistake.is_some()
+            );
+        }
+    }
     #[test]
     fn slow_local_stream_requires_progress_and_has_a_fixed_ceiling() -> Result<()> {
         let start = Instant::now();
@@ -940,6 +1102,62 @@ mod tests {
             start.elapsed().as_millis()
         );
         drop(input);
+        Ok(())
+    }
+    #[tokio::test]
+    #[ignore = "requires the restricted worker and verified local weights"]
+    async fn classification_diagnostics() -> Result<()> {
+        let token = CancellationToken::new();
+        let mut worker = Worker::launch(&worker_fixture()?, &token).await?;
+        // Keep a reproducible copy of the original calibration question.
+        // Only these synthetic queries and their public choices are logged.
+        for (query, expected) in [
+            ("A failing unit test needs a fix. Pick the domain.", "code"),
+            (
+                "A portrait needs new shading and colors. Pick the domain.",
+                "art",
+            ),
+        ] {
+            for options in [["art", "code"], ["code", "art"]] {
+                for prompt in [
+                    query.to_string(),
+                    format!("{query}\nChoose one of {}", json!(options)),
+                    format!(
+                        "Classify the work described below. Select the most relevant specialty from {}.\n{query}",
+                        json!(options)
+                    ),
+                    format!(
+                        "Which team should do this work? Select \"art\" for visual design and illustration, or \"code\" for programming and debugging.\n{query}"
+                    ),
+                    format!(
+                        "Which team should do this work? Select \"code\" for programming and debugging, or \"art\" for visual design and illustration.\n{query}"
+                    ),
+                ] {
+                    let request = Prompt {
+                        system: "Choose the correct answer. Output only JSON.".into(),
+                        prompt,
+                        max_tokens: Benchmark::OUTPUT_LIMIT,
+                        schema: Some(
+                            json!({"type":"object","properties":{"answer":{"type":"string","enum":options}},"required":["answer"],"additionalProperties":false}),
+                        ),
+                    };
+                    let reply = worker.generate(&request, &token).await?;
+                    let answer: Value = serde_json::from_str(&reply.text)?;
+                    println!(
+                        "{}",
+                        json!({"prompt":request.prompt,"choices":options,"expected":expected,"answer":answer["answer"],"tokens":reply.output})
+                    );
+                    ensure!(
+                        answer["answer"]
+                            .as_str()
+                            .is_some_and(|v| options.contains(&v))
+                            && reply.output < u64::from(request.max_tokens),
+                        "unbounded response or schema violation"
+                    );
+                }
+            }
+        }
+        worker.stop().await;
         Ok(())
     }
     #[tokio::test]

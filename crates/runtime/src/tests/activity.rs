@@ -15,6 +15,89 @@ fn reading(idle_secs: Option<u64>) -> Health {
     }
 }
 
+// A current-thread test deliberately never yields to the worker. Only
+// admission and authorization run, with no VM, account or model file.
+#[tokio::test]
+async fn dispatch_and_revalidation_require_a_current_device_reading() -> Result<()> {
+    use kithrail_store::{EnergyPlan, PhysicalLimits};
+    // The dual-hold exercise needs one complete prepaid slice before UTC reset.
+    let until_reset = 86_400 - now() % 86_400;
+    if until_reset <= 20 {
+        tokio::time::sleep(Duration::from_secs(until_reset + 1)).await;
+    }
+    let home = tempfile::tempdir()?;
+    let db = Store::open(home.path().join("data"), Identity::generate())?;
+    let p = db.create(project())?;
+    let rt = Runtime::new(db, home.path().into(), None)?;
+    rt.configure(Settings {
+        contribution: enabled(),
+        bindings: Map::from([("local".into(), local(&p, &["draft"]))]),
+        projects: Map::from([(p.clone(), Assignment::new(project()))]),
+        ..Default::default()
+    })?;
+    let power = |watts, daily_wh| PhysicalLimits {
+        power: Some(EnergyPlan { watts, daily_wh }),
+        peer_mib_per_minute: None,
+    };
+    let before = rt.physical_limits(None, None)?;
+    let enabled = rt.physical_limits(before["expected"].as_str(), Some(power(480, 10)))?;
+    let v = rt.db.view(&p)?;
+    rt.pressure(reading(Some(900)));
+    for stamp in [now() - 60, now() + 60] {
+        rt.state.lock().sampled_at = stamp;
+        rt.dispatch()?;
+        assert!(rt.state.lock().jobs.is_empty());
+        assert_eq!(rt.physical_limits(None, None)?["charged_ws"], 0);
+        let snapshot = rt.dashboard(Some(&p))?;
+        assert_eq!(snapshot["blocked"], physical::WAITING_FOR_READING);
+        assert_eq!(snapshot["health"]["total_mib"], 0);
+    }
+    rt.pressure(reading(Some(900)));
+    rt.dispatch()?;
+    let job = rt
+        .state
+        .lock()
+        .jobs
+        .values()
+        .next()
+        .context("expected introduction")?
+        .clone();
+    assert!(matches!(job.op, Operation::Connect));
+    rt.permitted(&job, &v)?;
+    assert!(
+        rt.physical_limits(None, None)?["charged_ws"]
+            .as_u64()
+            .unwrap()
+            > 3600
+    );
+    for stamp in [now() - 60, now() + 60] {
+        let probe = Job {
+            token: CancellationToken::new(),
+            ..job.clone()
+        };
+        rt.state.lock().sampled_at = stamp;
+        assert_eq!(
+            rt.permitted(&probe, &v).unwrap_err().to_string(),
+            physical::WAITING_FOR_READING
+        );
+        assert!(probe.token.is_cancelled());
+    }
+    // Simulate the meter closing before the next monitor tick. Use the
+    // encrypted store directly so the ordinary settings callback cannot
+    // perform the cancellation being tested on behalf of dispatch.
+    let exhausted = rt
+        .db
+        .configure_physical_limits(enabled["expected"].as_str().unwrap(), power(240, 1))?;
+    assert_eq!(exhausted["can_compute"], false);
+    assert!(!job.token.is_cancelled());
+    rt.dispatch()?;
+    assert!(job.token.is_cancelled());
+    rt.pressure(reading(Some(900)));
+    assert!(rt.permitted(&job, &v).is_err());
+    rt.stop.cancel();
+    Ok(())
+}
+
 #[tokio::test]
 async fn activity_interrupts_automatic_guests_but_keeps_manual_checks() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -91,17 +174,31 @@ async fn activity_interrupts_automatic_guests_but_keeps_manual_checks() -> Resul
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires a private guest, no inference or external account"]
 async fn validation_waits_stops_and_resumes_without_an_attached_provider() -> Result<()> {
-    check_interruption(false).await
+    check_interruption(Interruption::DuringBoot).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires a private guest and a disposable local Git fixture"]
 async fn validation_waits_stops_and_resumes_during_the_second_guest_check() -> Result<()> {
-    check_interruption(true).await
+    check_interruption(Interruption::DuringCheck).await
 }
 
-async fn check_interruption(during_check: bool) -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a private guest and a disposable local Git fixture, no model or external account"]
+async fn daily_energy_exhaustion_stops_validation_and_survives_restart() -> Result<()> {
+    check_interruption(Interruption::DailyEnergy).await
+}
+
+enum Interruption {
+    DuringBoot,
+    DuringCheck,
+    DailyEnergy,
+}
+
+async fn check_interruption(interruption: Interruption) -> Result<()> {
     use kithrail_project::{ChangeSet, Edit, Proposal};
+    let during_check = !matches!(interruption, Interruption::DuringBoot);
+    let energy = matches!(interruption, Interruption::DailyEnergy);
     let tmp = tempfile::tempdir()?;
     let guests = tmp.path().join("guests");
     std::fs::create_dir(&guests)?;
@@ -141,7 +238,14 @@ async fn check_interruption(during_check: bool) -> Result<()> {
                 "fresh",
                 "test ! -e /tmp/first-run; echo checked >/tmp/first-run; cat route.txt",
             ),
-            ("slow", "test -f /tmp/first-run; sleep 6; cat route.txt"),
+            (
+                "slow",
+                if energy {
+                    "test -f /tmp/first-run; sleep 20; cat route.txt"
+                } else {
+                    "test -f /tmp/first-run; sleep 6; cat route.txt"
+                },
+            ),
         ] {
             spec.checks.push(Check {
                 name: name.into(),
@@ -169,6 +273,7 @@ async fn check_interruption(during_check: bool) -> Result<()> {
     // Plain environment enrollment cannot silently change an existing
     // device-wide idle setting. Explicit choices require validation access.
     let enroll = |validation: bool, while_active: Option<bool>| Control::SetupEnvironment {
+        expected_limits: None,
         project: project.clone(),
         approved_spec: digest(&spec),
         validation,
@@ -190,6 +295,7 @@ async fn check_interruption(during_check: bool) -> Result<()> {
         &assignment.scoped(&local(&project, &[skill])),
         &db.identity().id(),
         Profile {
+            personality: None,
             name: "Fixture Worker".into(),
             presentation: "neutral".into(),
             avatar: Avatar::default(),
@@ -304,6 +410,10 @@ async fn check_interruption(during_check: bool) -> Result<()> {
     rt.dispatch()?;
     assert!(rt.state.lock().jobs.is_empty());
     rt.state.lock().focus.policy.projects = kithrail_scheduler::focus::Mode::Dynamic;
+    if energy {
+        drop(db);
+        return exhaust_daily_energy(rt, &project, &candidate, &checkout).await;
+    }
     rt.dispatch()?;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -323,6 +433,7 @@ async fn check_interruption(during_check: bool) -> Result<()> {
                 !rt.state.lock().jobs.is_empty(),
                 "the guest did not reach the requested phase"
             );
+            volunteers::sample_while_idle(&rt, 600);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         if during_check {
@@ -359,6 +470,7 @@ async fn check_interruption(during_check: bool) -> Result<()> {
     rt.dispatch()?;
     tokio::time::timeout(Duration::from_secs(90), async {
         while !rt.state.lock().jobs.is_empty() {
+            volunteers::sample_while_idle(&rt, 600);
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     })
@@ -380,6 +492,142 @@ async fn check_interruption(during_check: bool) -> Result<()> {
     }
     assert_eq!(view.attempts.len(), 1);
     assert!(std::fs::read_dir(&guests)?.next().is_none());
+    Ok(())
+}
+
+async fn exhaust_daily_energy(
+    rt: Arc<Runtime>,
+    project: &str,
+    candidate: &str,
+    checkout: &Path,
+) -> Result<()> {
+    use kithrail_store::{EnergyPlan, PhysicalLimits};
+    let home = rt.home.clone();
+    let guests = home.join("guests");
+    let who = rt.db.identity().clone();
+    let limits = |daily_wh| PhysicalLimits {
+        power: Some(EnergyPlan {
+            watts: 240,
+            daily_wh,
+        }),
+        peer_mib_per_minute: None,
+    };
+    // Avoid mixing two UTC allowances. Do not change either host clock.
+    let until_reset = 86_400 - now() % 86_400;
+    if until_reset <= 75 {
+        tokio::time::sleep(Duration::from_secs(until_reset + 1)).await;
+    }
+    let before = rt.physical_limits(None, None)?;
+    rt.physical_limits(before["expected"].as_str(), Some(limits(1)))?;
+    rt.pressure(reading(Some(900)));
+    let monitor = tokio::spawn(rt.clone().monitor_with(|_| || reading(Some(900))));
+    let started = std::time::Instant::now();
+    rt.dispatch()?;
+    let job = rt
+        .state
+        .lock()
+        .jobs
+        .values()
+        .next()
+        .context("missing validation")?
+        .clone();
+    assert!(matches!(job.op, Operation::Validate { .. }));
+    let paid = rt.physical_limits(None, None)?;
+    assert_eq!(paid["charged_ws"], 3600);
+    assert_eq!(paid["remaining_ws"], 0);
+    assert_eq!(paid["can_compute"], true);
+    let mut ran_check = false;
+    tokio::time::timeout(Duration::from_secs(16), async {
+        while !job.token.is_cancelled() {
+            {
+                let state = rt.state.lock();
+                ensure!(
+                    state.jobs.contains_key(&job.key),
+                    "validation finished before exhaustion"
+                );
+                ran_check |= state
+                    .progress
+                    .get(&job.key)
+                    .is_some_and(|p| p.step.as_deref() == Some("Running check 2 of 2"));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let stopped = started.elapsed();
+    ensure!(
+        ran_check && stopped < Duration::from_secs(15),
+        "expected preemption inside the second guest check"
+    );
+    assert_eq!(rt.physical_limits(None, None)?["can_compute"], false);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !rt.state.lock().jobs.is_empty() || std::fs::read_dir(&guests)?.next().is_some() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let released = started.elapsed();
+    rt.dispatch()?;
+    assert!(rt.state.lock().jobs.is_empty());
+    assert!(rt.db.view(project)?.candidates[candidate].checks.is_empty());
+    rt.stop.cancel();
+    tokio::time::timeout(Duration::from_secs(2), monitor).await??;
+    drop(job);
+    drop(rt);
+
+    let db = Store::open(home.join("data"), who)?;
+    let rt = Runtime::new(db, home, None)?;
+    rt.pressure(reading(Some(900)));
+    let held = rt.physical_limits(None, None)?;
+    assert_eq!(held["charged_ws"], 3600);
+    assert_eq!(held["remaining_ws"], 0);
+    assert_eq!(held["can_compute"], false);
+    assert!(held["prepaid_until"].is_null());
+    rt.dispatch()?;
+    assert!(rt.state.lock().jobs.is_empty());
+    let status = rt.dashboard(Some(project))?;
+    assert_eq!(status["blocked"], "Daily electricity allowance exhausted");
+    assert_eq!(status["automatic_guest_blocked"], status["blocked"]);
+    // This is a new local test policy. No automatic refill on restart.
+    let raised = rt.physical_limits(held["expected"].as_str(), Some(limits(5)))?;
+    assert_eq!(raised["charged_ws"], 3600);
+    assert_eq!(raised["can_compute"], true);
+    rt.dispatch()?;
+    assert_eq!(rt.state.lock().jobs.len(), 1);
+    assert_eq!(rt.physical_limits(None, None)?["charged_ws"], 7200);
+    let monitor = tokio::spawn(rt.clone().monitor_with(|_| || reading(Some(900))));
+    tokio::time::timeout(Duration::from_secs(55), async {
+        while !rt.state.lock().jobs.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+    rt.stop.cancel();
+    tokio::time::timeout(Duration::from_secs(2), monitor).await??;
+    let view = rt.db.view(project)?;
+    let change = &view.candidates[candidate];
+    assert_eq!(change.checks.len(), 2);
+    assert!(change.checks.iter().all(|check| check.passed));
+    rt.verify(&view, change)?;
+    assert_eq!(view.attempts.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("route.txt"))?,
+        "private"
+    );
+    assert!(std::fs::read_dir(&guests)?.next().is_none());
+    let total = rt.physical_limits(None, None)?["charged_ws"]
+        .as_u64()
+        .unwrap();
+    assert!((10_800..=18_000).contains(&total));
+    println!(
+        "KITHRAIL_ENERGY {}",
+        json!({
+            "stopped_ms": stopped.as_millis(), "released_ms": released.as_millis(),
+            "restart_denied": true, "charged_ws": total, "verified_checks": change.checks.len()
+        })
+    );
     Ok(())
 }
 

@@ -10,6 +10,7 @@ const TITLE: &str = "Local model comparison";
 const LIMIT: u32 = 16 * 1024;
 const AGE: u64 = 60 * 24 * 3600;
 mod panel;
+pub(super) mod study;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,18 +26,23 @@ pub(super) struct Conditions {
 }
 impl Conditions {
     pub(super) fn read(trial: &hub::Trial) -> Result<Self> {
-        let candidate = trial.authorized.candidate();
-        trial.proof.verify(candidate)?;
+        Self::inspect(&trial.proof, trial.authorized.candidate(), &trial.path)
+    }
+    pub(super) fn inspect(
+        proof: &Proof,
+        candidate: &Weight,
+        path: &std::path::Path,
+    ) -> Result<Self> {
+        proof.verify(candidate)?;
         Ok(Self {
             runtime: format!("mistralrs-0.8.1-cpu-{}", env!("CARGO_PKG_VERSION")),
             arch: std::env::consts::ARCH.into(),
             threads: 2,
             model_arch: candidate.architecture.clone(),
-            tensor_kinds: trial.tensor_kinds()?,
+            tensor_kinds: proof.tensor_kinds(path)?,
             context: candidate.model.context,
             ram_mib: candidate.model.ram_mib,
-            licenses: trial
-                .proof
+            licenses: proof
                 .chain
                 .iter()
                 .map(|c| {
@@ -166,6 +172,22 @@ impl Report {
         }
     }
 
+    /// A signed report can rule out a known source before spending a retest
+    /// window. Legacy reports may only identify the weight publisher. The
+    /// hub must still verify the complete source chain before any transfer.
+    fn publisher_hold(&self, policy: &TrialPolicy) -> Option<&'static str> {
+        if !hub::approved(&self.pin.repository, &policy.publishers) {
+            return Some("This publisher has no local trial grant.");
+        }
+        self.conditions
+            .as_ref()?
+            .licenses
+            .iter()
+            .skip(1)
+            .any(|(repo, ..)| !hub::approved(repo, &policy.publishers))
+            .then_some("A declared base model publisher has no local trial grant.")
+    }
+
     pub(super) fn suitable(
         &self,
         node: &str,
@@ -177,11 +199,7 @@ impl Report {
         policy.try_reports
             && self.node != node
             && self.score.adequate()
-            && self
-                .pin
-                .repository
-                .split_once('/')
-                .is_some_and(|(owner, _)| policy.publishers.contains(owner))
+            && self.publisher_hold(policy).is_none()
             && self.pin.bytes <= available
             && !excluded.contains(&self.pin.sha256)
             && allowed.0.contains(&self.pin.license)
@@ -207,7 +225,12 @@ impl Runtime {
         let node = self.db.identity().id();
         let charter = self.db.charter(&v.project)?;
         let p = charter.current();
-        let own = p.evaluator(&node, now());
+        let at = now();
+        let own = p.evaluator(&node, at);
+        let independent = |r: &Report| {
+            p.evaluator(&r.node, at)
+                .is_some_and(|seat| Some(seat) != own)
+        };
         let memory = {
             let state = self.state.lock();
             state
@@ -215,16 +238,20 @@ impl Runtime {
                 .free_mib
                 .saturating_sub(u64::from(state.settings.contribution.min_free_mib))
         };
-        // Filter the complete comparison, never drop a dissenting vote
-        // just because the computer that reported it used more memory.
+        // Keep dissenting votes. An older observation without conditions
+        // cannot override a declared base on this exact comparison.
         let reports = evidence
             .rows
             .iter()
             .filter(|(k, seats)| {
-                !evidence.excluded(k) && seats.values().all(|(_, r)| r.memory_floor() <= memory)
+                !evidence.excluded(k)
+                    && seats.values().all(|(_, r)| {
+                        r.memory_floor() <= memory
+                            && (!independent(r) || r.publisher_hold(policy).is_none())
+                    })
             })
             .flat_map(|(_, seats)| seats.values())
-            .filter(|(_, r)| p.evaluator(&r.node, now()) != own)
+            .filter(|(_, r)| independent(r))
             .map(|(_, r)| r.clone())
             .collect::<Vec<_>>();
         Ok(ranked(
@@ -245,9 +272,9 @@ impl Runtime {
         proof: &Proof,
         row: &ResultRow,
         token: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<Option<Id>> {
         if !grant.policy.share_reports {
-            return Ok(());
+            return Ok(None);
         }
         let signer = self.db.identity();
         let data = Report {
@@ -281,7 +308,7 @@ impl Runtime {
             GRANTS,
             Action::ModelTrial {
                 change: TrialAction::Record {
-                    stamp: record.stamp(object),
+                    stamp: record.stamp(object.clone()),
                 },
             },
             |current, all| {
@@ -297,7 +324,7 @@ impl Runtime {
         )?;
         drop(state);
         self.bump(&v.project);
-        Ok(())
+        Ok(Some(object))
     }
 }
 

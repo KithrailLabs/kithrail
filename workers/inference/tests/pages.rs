@@ -65,6 +65,40 @@ fn mapped_kernels_and_token_bytes_match_the_copying_reader() -> Result<()> {
 }
 
 #[test]
+fn mapped_prompt_rows_and_tail_match_copying_reader() -> Result<()> {
+    use quantized::k_quants::GgmlType;
+    let (info, _, storage) = fixture(GgmlDType::Q8_0)?;
+    let blocks = pages::Blocks::<BlockQ8_0>::read(&info, 32, &storage)?;
+    let mut weights = vec![BlockQ8_0::zeros(); 16 * 512 / 32];
+    let values: Vec<_> = (0..16 * 512)
+        .map(|i| ((i * 53 % 281) as f32 - 137.0) / 101.0)
+        .collect();
+    weights.from_float(&values);
+    let input: Vec<f32> = (0..35 * 512)
+        .map(|i| ((19 * i % 79) as f32 - 37.0) / 7.)
+        .collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    for rows in [1, 7, 8, 9, 16, 17, 35] {
+        let x = &input[..rows * 512];
+        let mut actual = vec![f32::NAN; rows * 16];
+        let mut expected = actual.clone();
+        let dims = (rows, 512, 16);
+        pool.install(|| -> Result<()> {
+            blocks.matmul_t(dims, x, &mut actual)?;
+            quantized::k_quants::matmul(dims, x, &weights, &mut expected)
+        })?;
+        for (a, b) in actual.iter().zip(expected) {
+            assert!(a.is_finite());
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn matrix_updates_are_private_and_half_precision_matches() -> Result<()> {
     use pages::Blocks;
     let (info, _, map) = fixture(GgmlDType::Q8_0)?;

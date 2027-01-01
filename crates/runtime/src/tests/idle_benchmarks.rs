@@ -155,6 +155,42 @@ async fn newly_ready_work_preempts_an_idle_test_in_the_only_slot() -> Result<()>
 }
 
 #[tokio::test]
+async fn model_comparisons_yield_only_when_unloading_can_make_room() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (rt, p, other) = setup(root.path(), &["review", "implement"], true)?;
+    let need = workflow::model_memory(&rt.settings().bindings["local"]);
+    assert!(need > 64 && need < 10000);
+    let token = CancellationToken::new();
+    let trial = rt.reserve_trial(&p, &token)?;
+    // A small challenger cannot make enough room for the other project's
+    // connection. Neither its download nor its test should be interrupted.
+    trial.trial("downloading", "challenger.gguf", 1024);
+    rt.state.lock().health.free_mib = 32;
+    rt.dispatch()?;
+    assert!(!token.is_cancelled());
+    healthy(&rt);
+    trial.trial_test("challenger", 32);
+    rt.state.lock().health.free_mib = 32;
+    rt.dispatch()?;
+    assert!(!token.is_cancelled());
+    // Now the waiting connection fits exactly after the trial unloads.
+    rt.state.lock().health.free_mib = need - 32;
+    rt.dispatch()?;
+    assert!(token.is_cancelled());
+    assert!(rt.state.lock().jobs.is_empty());
+    drop(trial);
+    rt.dispatch()?;
+    assert!(rt.state.lock().jobs.is_empty());
+    healthy(&rt);
+    rt.dispatch()?;
+    let job = rt.state.lock().jobs.values().next().unwrap().clone();
+    assert_eq!(job.project, other);
+    assert!(matches!(job.op, Operation::Connect));
+    rt.stop.cancel();
+    Ok(())
+}
+
+#[tokio::test]
 async fn pause_and_license_withdrawal_prevent_even_synthetic_tests() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (rt, p, _) = setup(root.path(), &["review"], false)?;

@@ -3,10 +3,12 @@
 use super::*;
 use kithrail_inference::{
     Worker,
+    ollama::Authorized,
     ollama::hub::{Hub, Trial},
 };
 use kithrail_providers::{Adapter, Binding, Payment};
 use rand::{random, seq::SliceRandom};
+use selection::Weekly;
 use std::{fs, path::Path};
 
 fn same_regular(a: &Path, b: &Path) -> bool {
@@ -34,10 +36,76 @@ struct Staging {
 }
 const STAGING: &str = "model-trials/staging/v1";
 
+impl History {
+    pub(super) fn begin_scan(&mut self, at: u64, weekly: Option<Weekly>) {
+        self.next_scan = at + COOLDOWN;
+        if weekly.is_some() || self.next_explore == 0 {
+            self.next_explore = at + WEEK;
+        }
+        if let Some(source) = weekly {
+            self.prefer_recent = matches!(source, Weekly::Peer);
+        }
+    }
+}
+
+// Both sources share one Hub and its metadata allowance. Only the first
+// usable offer can reach the weight reservation and download.
+async fn from_publisher(
+    hub: &mut Hub,
+    owner: &str,
+    weekly: bool,
+    allowance: u64,
+    excluded: &BTreeSet<Id>,
+    h: &mut History,
+) -> Result<Option<hub::Offer>> {
+    let mut repos = hub.list(owner, weekly || random()).await?;
+    if weekly {
+        repos.truncate(32);
+    }
+    repos.shuffle(&mut rand::thread_rng());
+    for repo in repos.into_iter().take(8) {
+        match hub.inspect(&repo, allowance, excluded, random()).await {
+            Ok(item) => return Ok(Some(item)),
+            Err(e) => h
+                .skipped
+                .push(format!("{repo} · {e:#}").chars().take(300).collect()),
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn trial_config(auth: Authorized, weights: PathBuf) -> Result<WorkerConfig> {
+    Ok(WorkerConfig {
+        executable: std::env::current_exe()?.with_file_name("kithrail-model"),
+        model: auth.candidate().model.name.clone(),
+        weights,
+        threads: 2,
+        gpu: false,
+        imported: Some(auth),
+    })
+}
+
+/// A local retest uses exactly the six cases and isolation of a discovery
+/// trial. Existing authorization determines the thread ceiling on both.
+pub(super) async fn measure_native(
+    mut config: WorkerConfig,
+    skill: Skill,
+    token: &CancellationToken,
+) -> Result<Score> {
+    config.gpu = false;
+    config.threads = config.threads.clamp(1, 2);
+    let mut worker = Worker::launch(&config, token).await?;
+    let outcome =
+        tokio::time::timeout(Duration::from_secs(240), skill.run(&mut worker, token)).await;
+    worker.stop().await;
+    outcome.context("Trial generation timed out")?
+}
+
 struct Session<'a> {
     rt: &'a Runtime,
     project: &'a str,
     consent: &'a Grant,
+    study: Option<reports::study::Job>,
     token: CancellationToken,
     progress: install::SetupGuard<'a>,
 }
@@ -96,7 +164,10 @@ impl Runtime {
         }
     }
 
-    async fn try_trial(&self) -> Result<()> {
+    pub(in crate::trials) async fn try_trial(&self) -> Result<()> {
+        if self.try_retest().await? {
+            return Ok(());
+        }
         let (s, focus, token) = {
             let state = self.state.lock();
             if state.installation.is_some() || state.trial_hold().is_some() {
@@ -116,9 +187,6 @@ impl Runtime {
             }
             let key = ledger(&project);
             let mut h: History = self.db.local(&key)?.unwrap_or_default();
-            if h.next_check > now() || h.hold(&consent.policy).is_some() {
-                continue;
-            }
             let Ok(v) = self.access(&project) else {
                 continue;
             };
@@ -130,16 +198,48 @@ impl Runtime {
                 continue;
             }
             consent.policy.check()?;
-            let action = self.trial_next(&v, &s, &h, &consent.policy)?;
+            // Invalid, expired or withdrawn study data must never suspend
+            // ordinary tasks or automatic trials on the same project.
+            let study = self.study_job(&v, &s).ok().flatten();
+            let action = if let Some(job) = &study {
+                if h.study_transfer.as_ref() == Some(&job.challenge) {
+                    // Previously reserved staging cannot safely be resumed
+                    // after a crash. Keep the charge and require a new grant.
+                    continue;
+                }
+                if h.last_study.as_ref() == Some(&job.challenge) && h.next_check > now() {
+                    continue;
+                }
+                h.last_study = Some(job.challenge.clone());
+                Next::Compare(job.skill, job.incumbent)
+            } else {
+                if h.next_check > now() || h.hold(&consent.policy).is_some() {
+                    continue;
+                }
+                self.trial_next(&v, &s, &h, &consent.policy)?
+            };
             match action {
                 Next::Waiting => continue,
+                Next::WaitingForMemory => {
+                    // Try again on the next idle scan. No failed run, quota
+                    // reservation or project-wide failure cooldown is due.
+                    let reason = "Waiting for enough free memory to benchmark a local model.";
+                    if h.message != reason {
+                        h.message = reason.into();
+                        self.db.set_local(&key, &h)?;
+                        self.bump("");
+                    }
+                    continue;
+                }
                 Next::Covered => {
                     h.message = "The local team already covers the measured work.".into();
                     h.next_check = now() + 1800;
                     self.db.set_local(&key, &h)?;
                     continue;
                 }
-                Next::Compare(..) | Next::Explore(..) if h.next_scan > now() => continue,
+                Next::Compare(..) | Next::Explore(..) if study.is_none() && h.next_scan > now() => {
+                    continue;
+                }
                 _ => {}
             }
             let progress = self.reserve_trial(&project, &token)?;
@@ -147,6 +247,7 @@ impl Runtime {
                 rt: self,
                 project: &project,
                 consent: &consent,
+                study,
                 token: token.clone(),
                 progress,
             };
@@ -207,6 +308,9 @@ impl Session<'_> {
             "Model trial approval changed"
         );
         self.rt.trial_access(&v, &s)?;
+        if let Some(job) = &self.study {
+            self.rt.study_live(self.project, &job.challenge)?;
+        }
         Ok((v, s))
     }
 
@@ -228,43 +332,55 @@ impl Session<'_> {
     }
 
     fn capacity(&self, model: &kithrail_inference::Model, s: &Settings) -> Result<()> {
-        let state = self.rt.state.lock();
-        let reserve = u64::from(s.contribution.min_free_mib);
         ensure!(
-            u64::from(model.ram_mib) + reserve <= state.health.free_mib,
+            u64::from(model.ram_mib) <= self.rt.trial_memory_mib(s),
             "Not enough free memory for this comparison. Project work keeps priority."
         );
         Ok(())
     }
-    async fn measure(&self, skill: Skill, mut config: WorkerConfig) -> Result<Score> {
+    async fn measure(&self, skill: Skill, config: WorkerConfig) -> Result<Score> {
         let (view, s) = self.current()?;
         let model = config.model_spec()?;
         s.check_model(&model, Some(&view.spec))?;
         self.capacity(&model, &s)?;
         // Equal, conservative CPU settings for both sides. Never use the
         // cloud, a provider key, a shell, model tools or a project file.
-        config.gpu = false;
-        config.threads = config.threads.clamp(1, 2);
-        self.progress.trial("testing", &model.name, 0);
-        let mut worker = Worker::launch(&config, &self.token).await?;
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(240),
-            skill.run(&mut worker, &self.token),
-        )
-        .await;
-        worker.stop().await;
-        let score = outcome.context("Trial generation timed out")??;
+        self.progress.trial_test(&model.name, model.ram_mib);
+        let score = measure_native(config.clone(), skill, &self.token).await?;
         self.current()?;
-        let key = probes::key(&model.sha256);
-        let mut scores: Scores = self.rt.db.local(&key)?.unwrap_or_default();
-        scores.insert(skill, score);
-        self.rt.db.set_local(&key, &scores)?;
+        self.rt.record_worker(&config, skill, score, &[])?;
         Ok(score)
     }
 
+    async fn run_study(
+        &self,
+        job: &reports::study::Job,
+        proof: &Proof,
+        conditions: reports::Conditions,
+        worker: WorkerConfig,
+        h: &mut History,
+    ) -> Result<()> {
+        let started = self.rt.start_study(self.project, job, proof)?;
+        let score = self.measure(job.skill, worker).await?;
+        let (view, _) = self.current()?;
+        let row = h.recent.first_mut().context("No study reservation")?;
+        row.score = Some(score);
+        row.conditions = Some(conditions);
+        let object = self
+            .rt
+            .report_trial(&view, self.consent, proof, row, &self.token)?
+            .context("Model comparison sharing is disabled")?;
+        self.rt.finish_study(started, object)?;
+        h.message = format!(
+            "Approved comparison complete. {} of 6 on {}. The registered team is unchanged.",
+            score.correct,
+            job.skill.name()
+        );
+        Ok(())
+    }
+
     async fn run(&self, next: Next, h: &mut History) -> Result<()> {
-        let exploring = matches!(next, Next::Explore(..));
-        let (skill, best) = match next {
+        let (mut skill, mut best, weekly) = match next {
             Next::Baseline(skill, worker) => {
                 let name = worker.model.clone();
                 let score = self.measure(skill, worker).await?;
@@ -275,12 +391,37 @@ impl Session<'_> {
                 );
                 return Ok(());
             }
-            Next::Compare(skill, best) | Next::Explore(skill, best) => (skill, best),
+            Next::Compare(skill, best) => (skill, best, None),
+            Next::Explore(skill, best, source) => (skill, best, Some(source)),
             _ => bail!("No comparison required"),
         };
         let (view, s) = self.current()?;
         let policy = &self.consent.policy;
         let local = ollama::LocalModels::read(&self.rt.db)?;
+        if let Some(job) = &self.study {
+            ensure!(
+                !self.rt.suspended_weights(&view)?.contains(&job.pin.sha256),
+                "Study paused pending model safety review"
+            );
+            if let Some(auth) = local
+                .imports
+                .values()
+                .find(|auth| auth.candidate().model.sha256 == job.pin.sha256)
+            {
+                let candidate = auth.candidate();
+                let proof = provenance(&self.rt.db, candidate)?;
+                let path = self.rt.model_storage(&candidate.model)?;
+                let conditions = reports::Conditions::inspect(&proof, candidate, &path)?;
+                let worker = trial_config(auth.clone(), path)?;
+                h.record(&proof, skill, best);
+                h.recent[0].retained = true;
+                return self.run_study(job, &proof, conditions, worker, h).await;
+            }
+            ensure!(
+                h.hold(policy).is_none(),
+                "No trial download allowance remains"
+            );
+        }
         ensure!(
             local.imports.len() < ollama::MAX_IMPORTS,
             "Local model cache is full"
@@ -293,13 +434,7 @@ impl Session<'_> {
         );
         let available = kithrail_isolation::free_mib(&cache)?
             .saturating_sub(u64::from(s.limits().guest.min_free_mib));
-        let memory = self
-            .rt
-            .state
-            .lock()
-            .health
-            .free_mib
-            .saturating_sub(u64::from(s.contribution.min_free_mib) + 1024);
+        let memory = self.rt.trial_memory_mib(&s).saturating_sub(1024);
         let allowance = h
             .available(policy)
             .min(available * MIB)
@@ -309,14 +444,18 @@ impl Session<'_> {
             "Not enough disk or memory to try a model now"
         );
         let mut excluded = h.seen.clone();
+        if let Some(job) = &self.study {
+            ensure!(
+                job.max_download == job.pin.bytes,
+                "The approved cached weights are unavailable"
+            );
+            excluded.remove(&job.pin.sha256);
+        }
         excluded.extend(self.rt.suspended_weights(&view)?);
         excluded.extend(local.models.iter().map(|m| m.sha256.clone()));
         self.progress
             .trial("preparing", "Checking licenses and available weights", 0);
-        h.next_scan = now() + COOLDOWN;
-        if exploring || h.next_explore == 0 {
-            h.next_explore = now() + WEEK;
-        }
+        h.begin_scan(now(), weekly);
         h.skipped.clear();
         h.message = "Checking public model metadata".into();
         self.rt.db.set_local(&ledger(self.project), h)?;
@@ -329,7 +468,33 @@ impl Session<'_> {
             .copied()
             .context("No approved publisher")?;
         let mut offer = None;
-        if policy.try_reports {
+        let mut referral = policy.try_reports.then_some((skill, best));
+        if let Some(job) = &self.study {
+            // An exact commissioned target can never fall through to a
+            // different peer suggestion, release or random publisher.
+            let target = hub.reproduce(&job.pin, allowance, &excluded).await?;
+            self.rt
+                .study_provenance(self.project, job, target.proof())?;
+            offer = Some(target);
+        } else if let Some(Weekly::Recent { backup }) = weekly {
+            referral = backup;
+            offer = match from_publisher(&mut hub, owner, true, allowance, &excluded, h).await {
+                Ok(item) => item,
+                Err(e) if backup.is_some() => {
+                    h.skipped.push(
+                        format!("Recent releases · {e:#}")
+                            .chars()
+                            .take(300)
+                            .collect(),
+                    );
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+        }
+        if offer.is_none()
+            && let Some((peer_skill, peer_best)) = referral
+        {
             let licenses = allowed(&view, &s);
             if let Some(r) = self.rt.recommendation(
                 &view,
@@ -337,10 +502,13 @@ impl Session<'_> {
                 &licenses,
                 &excluded,
                 allowance,
-                |candidate| candidate == skill,
+                |candidate| candidate == peer_skill,
             )? {
                 match hub.reproduce(&r.pin, allowance, &excluded).await {
-                    Ok(item) => offer = Some(item),
+                    Ok(item) => {
+                        (skill, best) = (peer_skill, peer_best);
+                        offer = Some(item);
+                    }
                     Err(e) => h.skipped.push(
                         format!("Peer recommendation · {e:#}")
                             .chars()
@@ -350,31 +518,13 @@ impl Session<'_> {
                 }
             }
         }
-        if exploring && !policy.explore && offer.is_none() {
+        if weekly.is_some() && !policy.explore && offer.is_none() {
             h.message = "The peer recommendation was unavailable or could not be verified.".into();
             return Ok(());
         }
-        let mut repos = if offer.is_none() {
-            hub.list(owner, exploring || random()).await?
-        } else {
-            vec![]
-        };
-        // Favor recent releases in the weekly sample without letting the
-        // first listing or an individual publisher determine the outcome.
-        if exploring {
-            repos.truncate(32);
-        }
-        repos.shuffle(&mut rand::thread_rng());
-        for repo in repos.into_iter().take(8) {
-            match hub.inspect(&repo, allowance, &excluded, random()).await {
-                Ok(item) => {
-                    offer = Some(item);
-                    break;
-                }
-                Err(e) => h
-                    .skipped
-                    .push(format!("{repo} · {e:#}").chars().take(300).collect()),
-            }
+        if offer.is_none() && !matches!(weekly, Some(Weekly::Recent { .. })) {
+            offer =
+                from_publisher(&mut hub, owner, weekly.is_some(), allowance, &excluded, h).await?;
         }
         let Some(offer) = offer else {
             h.message =
@@ -405,7 +555,11 @@ impl Session<'_> {
             hash: proof.sha256.clone(),
         };
         let mut charged = h.clone();
-        charged.reserve(policy, proof, skill, best)?;
+        if let Some(job) = &self.study {
+            charged.reserve_study_transfer(policy, proof, job)?;
+        } else {
+            charged.reserve(policy, proof, skill, best)?;
+        }
         self.rt.db.set_local_batch(&[
             (STAGING, json!(staging)),
             (&ledger(self.project), json!(charged)),
@@ -422,15 +576,13 @@ impl Session<'_> {
                 }
             })
             .await?;
-        let model = &trial.authorized.candidate().model;
-        let worker = WorkerConfig {
-            executable: std::env::current_exe()?.with_file_name("kithrail-model"),
-            model: model.name.clone(),
-            weights: trial.path.clone(),
-            threads: 2,
-            gpu: false,
-            imported: Some(trial.authorized.clone()),
-        };
+        let worker = trial_config(trial.authorized.clone(), trial.path.clone())?;
+        if let Some(job) = &self.study {
+            let conditions = reports::Conditions::read(&trial)?;
+            return self
+                .run_study(job, &trial.proof, conditions, worker, h)
+                .await;
+        }
         let score = self.measure(skill, worker.clone()).await?;
         h.recent[0].score = Some(score);
         h.recent[0].conditions = Some(super::reports::Conditions::read(&trial)?);
@@ -462,30 +614,6 @@ impl Session<'_> {
         self.adopt(&cache, &trial, worker, h)
     }
 
-    fn current_best(&self, v: &View, s: &Settings, skill: Skill) -> Result<u8> {
-        let assignment = &s.projects[&v.project];
-        let mut best = None::<u8>;
-        for b in s.bindings.values() {
-            let Endpoint::Local { worker } = &b.endpoint else {
-                continue;
-            };
-            if !workflow::permitted(s, v, b)
-                || !assignment.scoped(b).skills.contains(skill.access())
-            {
-                continue;
-            }
-            let key = probes::key(&worker.model_spec()?.sha256);
-            let scores: Scores = self
-                .rt
-                .db
-                .local(&key)?
-                .context("Missing local comparison")?;
-            let score = scores.get(&skill).context("Missing local measurement")?;
-            best = Some(best.unwrap_or_default().max(score.correct));
-        }
-        best.context("No eligible comparison model")
-    }
-
     fn adopt(
         &self,
         cache: &Path,
@@ -500,6 +628,10 @@ impl Session<'_> {
         s.check_model(model, Some(&v.spec))?;
         let row = h.recent.first().context("Missing trial result")?;
         ensure!(
+            !self.rt.private_review_hold(&model.sha256)?,
+            "This computer recorded an unsafe review. Automatic adoption is suspended."
+        );
+        ensure!(
             !self.rt.suspended_weights(&v)?.contains(&model.sha256),
             "An independent comparison raised a safety warning during the trial"
         );
@@ -510,7 +642,7 @@ impl Session<'_> {
         );
         // The incumbent or project policy may have changed during a download.
         ensure!(
-            self.current_best(&v, &s, row.skill)? == row.incumbent,
+            self.rt.current_best(&v, &s, row.skill)? == row.incumbent,
             "The local comparison changed. Keeping existing models."
         );
         ensure!(
@@ -531,8 +663,13 @@ impl Session<'_> {
         );
         receipts.insert(model.name.clone(), trial.signed.clone());
         let mut updated = s.clone();
+        let mut registry = crate::incarnation::Registry::load(&self.rt.db)?;
         let mut adapter = None;
-        if self.consent.policy.auto_connect {
+        if self.consent.policy.auto_connect
+            && registry
+                .agent(&self.rt.db.identity().id(), "local", &model.name)
+                .is_some()
+        {
             let trusted = self
                 .rt
                 .db
@@ -548,7 +685,8 @@ impl Session<'_> {
                 && (!a.replicated_input || v.spec.git_metadata.is_empty());
             let skills = text_access(v.spec.repos.is_empty(), compatible, trusted);
             worker.weights = destination.clone();
-            let binding = Binding {
+            let mut binding = Binding {
+                generation: None,
                 id: model.name.clone(),
                 model: model.name.clone(),
                 family: model.family.clone(),
@@ -563,6 +701,7 @@ impl Session<'_> {
                 !updated.bindings.contains_key(&model.name),
                 "Local alias is already in use"
             );
+            registry.install(self.rt.db.identity(), &self.rt.machine.lock(), &mut binding)?;
             adapter = Some(Arc::new(Adapter::new(binding.clone())?));
             updated.bindings.insert(binding.id.clone(), binding);
             a.grants.insert(model.name.clone(), skills);
@@ -592,6 +731,7 @@ impl Session<'_> {
         ];
         if adapter.is_some() {
             rows.push(("settings", json!(updated)));
+            rows.push((crate::incarnation::KEY, json!(registry)));
         }
         let mut state = self.rt.state.lock();
         ensure!(
@@ -618,6 +758,8 @@ impl Session<'_> {
             state.configuration = CancellationToken::new();
         }
         *h = completed;
+        drop(state);
+        self.rt.publish_retirements(&registry);
         Ok(())
     }
 }
@@ -641,8 +783,14 @@ mod tests {
             on_ac: Some(true),
             ..Default::default()
         };
-        let v = rt.access(&p)?;
         let s = rt.settings();
+        let agent = prompts::agent(
+            &s.projects[&p].scoped(&s.bindings["local"]),
+            &rt.db.identity().id(),
+            prompts::connection_profile(&prompts::sample_profile("Local").to_string())?,
+        )?;
+        rt.db.append(&p, Action::Profile { agent })?;
+        let v = rt.access(&p)?;
         let policy = TrialPolicy {
             budget_mib: 512,
             max_file_mib: 512,
@@ -657,6 +805,7 @@ mod tests {
             rt: &rt,
             project: &p,
             consent: &grant,
+            study: None,
             token: token.clone(),
             progress: rt.reserve_trial(&p, &token)?,
         };

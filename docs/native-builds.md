@@ -32,6 +32,15 @@ Temperature discovery and polling run on a separate thread so a slow hardware dr
 
 The worker’s development profile optimizes the locked `gemm-f16` kernel separately. The generic Linux ARM64 build can then keep both the baseline path and the path selected on processors with half-precision arithmetic. Avoid adding a global CPU feature flag when reproducing the job.
 
+On Apple Silicon use Rust 1.98 or later for the worker. The build-local Candle reader uses [signed dot products](../workers/inference/arm.rs) only on little-endian macOS targets with NEON and `dotprod` already enabled by the compiler. The package script checks the NEON source digest and counts each changed operation. The [four-row K path](../workers/inference/arm_k.rs) runs on a single worker thread with an output width of at least 128 and inner dimension from 256 through 12,288 in steps of 256. A separate eight-row path handles Q8_0. Targets without the required CPU features use the original instructions. Run the following twice on the same machine to exercise the mapped reader against both builds. Direct Cargo invocations omit the build-local modifications.
+
+```sh
+python3 -B scripts/model_build.py test --offline --release --test pages -- --test-threads=1
+python3 -B scripts/model_build.py --stock test --offline --release --test pages -- --test-threads=1
+```
+
+The tests compare the exact output bits, the original lane assignments at every signed byte pair, row counts around multiples of eight, both thread settings, invalid lengths and partial input groups. On other targets the portable mapping tests still run where supported. Use an end-to-end model trial to measure application latency.
+
 ### Check Linux guest isolation
 
 On pushes to this repository, the standard GitHub-hosted Linux x86-64 job checks for `/dev/kvm`. Read the step summary for this result. GitHub treats [nested virtualization as experimental](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners). A runner without KVM reports that it did not exercise a guest. A failed launch on a runner with KVM fails the job.

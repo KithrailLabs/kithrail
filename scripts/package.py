@@ -21,11 +21,38 @@ import tomllib
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 APPLE = sys.platform == "darwin"
-ARCH = "aarch64" if APPLE else "x86_64"
-TARGET = f"{ARCH}-unknown-linux-musl"
+ELF_MACHINES = {"aarch64": 183, "x86_64": 62}
 VERSION = tomllib.loads((ROOT/"Cargo.toml").read_text())["workspace"]["package"]["version"]
 IGNORE = shutil.ignore_patterns(".git", ".DS_Store", "dist", "gen", "node_modules",
                                 "target", ".*.swp", "*.log", "__pycache__")
+
+
+def native_arch(system, machine, backend):
+    if system == "darwin" and machine == "arm64" and backend in {"cpu", "metal"}:
+        return "aarch64"
+    if system == "linux" and machine in ELF_MACHINES:
+        if backend == "cpu" or (backend == "cuda" and machine == "x86_64"):
+            return machine
+    raise ValueError("Use Apple Silicon (CPU or Metal), Linux ARM64 (CPU) or Linux x86-64 (CPU or CUDA)")
+
+
+def check_linux_header(header, arch, name, *, kernel=False):
+    """Check target identity before executing build output or sealing a receipt."""
+    if not isinstance(arch, str) or arch not in ELF_MACHINES:
+        raise ValueError("Unsupported Linux architecture")
+    if kernel and arch == "aarch64":
+        # The ARM64 boot Image header encodes endianness and page size in flags[2:0].
+        if len(header) < 64 or header[56:60] != b"ARMd" or (header[24] & 7) != 2:
+            raise ValueError("Expected a little-endian ARM64 Linux Image with 4 KiB pages")
+    elif (len(header) < 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+          or int.from_bytes(header[16:18], "little") not in (2, 3)
+          or int.from_bytes(header[18:20], "little") != ELF_MACHINES[arch]):
+        raise ValueError(f"Expected a Linux {arch} ELF64 executable at {name}")
+
+
+def check_linux_file(path, arch, *, kernel=False):
+    with path.open("rb") as stream:
+        check_linux_header(stream.read(64), arch, path.name, kernel=kernel)
 
 
 def run(argv, *, cwd=None, env=None):
@@ -122,7 +149,8 @@ def lookup_notices(worker, data, *, mac=APPLE):
     copy(ROOT/"scripts/model_build.py",data/"licenses/mistralrs/model_build.py")
     copy(worker/"lookup.rs",data/"licenses/mistralrs/lookup.rs")
     if mac:
-        copy(worker/"pages.rs",data/"licenses/candle-core/pages.rs")
+        for source in ("pages.rs", "arm.rs", "arm_k.rs"):
+            copy(worker/source,data/"licenses/candle-core"/source)
 
 
 def source_revision():
@@ -173,22 +201,28 @@ def rewrite_guide_links(data, pathname, revision):
         path.write_text(updated, encoding="utf-8")
 
 
-def copy_reference_files(data):
-    """Ship the reviewed guides, scripts and terms without untracked local files."""
-    files = (
+def reference_files():
+    """Shared allowlist for packaging and the independent bundle checker."""
+    return (
         "README.md", "SECURITY.md", "desktop/src-tauri/icons/app.svg", "docs/images/kithrail-network.png",
         "docs/getting-started.md", "docs/continuous-work.md", "docs/focus.md", "docs/models.md",
         "docs/contributions.md", "docs/native-builds.md", "docs/project-controls.md",
+        "docs/public-work.md",
         "docs/product-promises.md", "docs/promise-verification.md",
         "docs/research/ai-tool-friction.md", "docs/research/ai-tool-issue-sample.md",
         "docs/research/blockchain-friction.md",
-        "docs/THIRD_PARTY.md", "docs/operations.md", "docs/verification.md",
+        "docs/THIRD_PARTY.md", "docs/operations.md", "docs/verification.md", "docs/kithrail/CORE.md",
+        "docs/kithrail/CORE_SOAK.md",
         "docs/security.md", "docs/peer-trial.md", "docs/v2-scope.md",
-        "scripts/fleet_soak.py", "scripts/soak.py",
+        "packaging/macos/node_service.py",
+        "scripts/fleet_soak.py", "scripts/soak.py", "scripts/verify_core_soak.py",
+        "scripts/verify_qualification.py",
         "scripts/test_fleet.py", "scripts/team_trial.py", "scripts/team_series.py",
         "scripts/verify_team_results.py", "scripts/verify_scale.py", "scripts/verify_peer_restart.py",
         "scripts/verify_multiproject.py", "scripts/verify_peer_upgrade.py",
-        "scripts/verify_backlog.py", "scripts/verify_ollama.py", "scripts/verify_public_source.py",
+        "scripts/verify_backlog.py", "scripts/verify_maintenance.py",
+        "scripts/verify_distributed_team.py", "scripts/trial_repository.py",
+        "scripts/verify_ollama.py", "scripts/verify_public_source.py",
         "examples/game-pilot.json", "examples/game-exports.json", "examples/kithrail.json",
         "examples/kithrail-regression.json", "examples/kithrail-regression.txt", "examples/kithrail-scheduler.json",
         "examples/search/check_search.py", "examples/search/search.py",
@@ -203,6 +237,11 @@ def copy_reference_files(data):
         "packaging/licenses/Godot-4.7.2.txt", "packaging/licenses/LGPL-2.1.txt",
         "packaging/licenses/LGPL-3.0.txt", "packaging/licenses/mistralrs-0.8.1.txt",
     )
+
+
+def copy_reference_files(data):
+    """Ship the reviewed guides, scripts and terms without untracked local files."""
+    files = reference_files()
     for pathname in files:
         source = ROOT / pathname
         if source.resolve() != source or not source.is_file():
@@ -214,7 +253,7 @@ def copy_reference_files(data):
             rewrite_guide_links(data, pathname, revision)
 
 
-def notices(src, data, arch=ARCH):
+def notices(src, data, arch):
     out = data / "licenses"
     out.mkdir(exist_ok=True, parents=True)
     selected=set()
@@ -223,7 +262,7 @@ def notices(src, data, arch=ARCH):
         selected.update(n+"-"+v for n,v in re.findall(r'name = "([^"]+)"\nversion = "([^"]+)"', (path/"Cargo.lock").read_text()))
     registry = Path(os.environ.get("CARGO_HOME",Path.home()/".cargo"))/"registry/src"
     licenses = {}
-    for tree in registry.glob("*/"):
+    for tree in [*registry.glob("*/"), src/"crates/core/vendor"]:
         for package in tree.glob("*/"):
             if package.name not in selected:
                 continue
@@ -246,13 +285,26 @@ def notices(src, data, arch=ARCH):
     (out/"guest-sources.json").write_text(json.dumps(sources, indent=2)+"\n")
 
 
+APPLE_CONFIG = "desktop/src-tauri/tauri.conf.json"
+
+
+def apple_build():
+    """Use the same build counter for native packaging and Tauri."""
+    config = json.loads((ROOT / APPLE_CONFIG).read_bytes())
+    build = config["bundle"]["macOS"].get("bundleVersion")
+    if (config["version"] != VERSION or not isinstance(build, str)
+            or not re.fullmatch(r"[1-9][0-9]{0,3}", build)):
+        raise ValueError("Check the desktop version and macOS build counter")
+    return build
+
+
 def apple_bundle(args, bundle, scratch):
     contents = bundle/"Contents"
     app_bin = contents/"MacOS"
     info = {"CFBundleIdentifier":"com.kithraillabs.kithrail","CFBundleName":"Kithrail",
             "CFBundleDisplayName":"Kithrail","CFBundleExecutable":"Kithrail","CFBundlePackageType":"APPL",
             "CFBundleInfoDictionaryVersion":"6.0","CFBundleShortVersionString":VERSION,
-            "CFBundleVersion":"15","CFBundleIconFile":"Kithrail.icns","LSMinimumSystemVersion":"13.0",
+            "CFBundleVersion":apple_build(),"CFBundleIconFile":"Kithrail.icns","LSMinimumSystemVersion":"13.0",
             "LSApplicationCategoryType":"public.app-category.developer-tools",
             "NSHighResolutionCapable":True,"NSPrincipalClass":"NSApplication",
             "NSLocalNetworkUsageDescription":"Connect to trusted Kithrail peers on your local network."}
@@ -274,7 +326,13 @@ def apple_bundle(args, bundle, scratch):
     run(["codesign","--verify","--deep","--strict",bundle])
 
 
-def linux_kit(bundle, data, args):
+def linux_kit(bundle, data, args, arch="x86_64"):
+    # The separate transfer-kit builder still supports only x86-64.
+    if json.loads((data/"image/image.json").read_bytes())["arch"] != arch:
+        raise ValueError("Linux guest image and package architectures differ")
+    check_linux_file(data/"image/kernel", arch, kernel=True)
+    for program in (bundle/"bin").iterdir():
+        check_linux_file(program, arch)
     kit = bundle/"host"
     shutil.copytree(ROOT/"packaging/linux",kit,ignore=IGNORE)
     shutil.move(data/"image",kit/"image")
@@ -363,16 +421,24 @@ def add_guest(args,guest,data,scratch,cache,env,arch):
         shutil.rmtree(tool_root)
 
 
+def stage_sources(root, src):
+    """Give Cargo fresh source timestamps even when packaging an older export."""
+    for name in ["Cargo.toml","Cargo.lock","scripts/check_threads.rs"]:
+        copy(root/name,src/name)
+    # The target directories survive this temporary tree. copytree's default
+    # copy2 preserves archive timestamps, so Cargo can reuse a different
+    # revision of a path dependency with the same package name and version.
+    for name in ["crates","desktop","examples","workers/inference"]:
+        shutil.copytree(root/name,src/name,ignore=IGNORE,copy_function=shutil.copy)
+
+
 def assemble(args, scratch):
     cache = (args.cache or scratch/"cache").resolve()
     if cache == ROOT or ROOT in cache.parents:
         raise ValueError("Use a build cache outside the source project")
     cache.mkdir(mode=0o700,exist_ok=True,parents=True)
     src = scratch/"src"
-    for name in ["Cargo.toml","Cargo.lock","scripts/check_threads.rs"]:
-        copy(ROOT/name,src/name)
-    for name in ["crates","desktop","examples","workers/inference"]:
-        shutil.copytree(ROOT/name,src/name,ignore=IGNORE)
+    stage_sources(ROOT,src)
     bundle = scratch/("Kithrail.app" if APPLE else "kithrail")
     if APPLE:
         app_bin = bundle/"Contents/MacOS"
@@ -397,10 +463,12 @@ def assemble(args, scratch):
     run(cargo+[arg for p in packages for arg in ("-p",p)],cwd=src,env=env)
     for name in ["kithraild","kithrail-vm"]+([] if args.headless else ["kithrail-desktop"]):
         copy(build/"release"/name,app_bin/("Kithrail" if APPLE and name=="kithrail-desktop" else name))
-    env["CARGO_TARGET_"+TARGET.upper().replace("-","_")+"_LINKER"]="rust-lld"
-    run(cargo+["-p","kithrail-guest","--target",TARGET],cwd=src,env=env)
-    guest = build/TARGET/"release/kithrail-guest"
-    add_guest(args,guest,data,scratch,cache,env,ARCH)
+    target = f"{args.arch}-unknown-linux-musl"
+    env["CARGO_TARGET_"+target.upper().replace("-","_")+"_LINKER"]="rust-lld"
+    run(cargo+["-p","kithrail-guest","--target",target],cwd=src,env=env)
+    guest = build/target/"release/kithrail-guest"
+    check_linux_file(guest, args.arch)
+    add_guest(args,guest,data,scratch,cache,env,args.arch)
     env["CARGO_TARGET_DIR"]=str(cache/"model-target")
     if args.backend=="metal" and subprocess.run(["xcrun","--find","metal"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode!=0:
         env["MISTRALRS_METAL_PRECOMPILE"]="0"
@@ -410,11 +478,15 @@ def assemble(args, scratch):
     run(cargo+config+["--jobs",str(args.model_jobs)]+(["--features",args.backend] if args.backend!="cpu" else []),
         cwd=worker,env=env)
     copy(cache/"model-target/release/kithrail-model",app_bin/"kithrail-model")
+    if not APPLE:
+        # Both programs below run locally. Refuse a stale cross-target build first.
+        check_linux_file(app_bin/"kithrail-model", args.arch)
+        check_linux_file(app_bin/"kithraild", args.arch)
     actual=subprocess.check_output([app_bin/"kithrail-model","--backend"],text=True,env=env).strip()
     if actual!=args.backend:raise RuntimeError("Worker backend does not match requested package")
     (data/"local-backend").write_text(actual+"\n")
     add_model(args,app_bin,data,scratch)
-    notices(src,data)
+    notices(src,data,args.arch)
     if not args.stock_inference:
         lookup_notices(worker,data)
     if args.linux_kit:
@@ -427,7 +499,7 @@ def assemble(args, scratch):
     if APPLE:
         apple_bundle(args,bundle,scratch)
     else:
-        linux_kit(bundle,data,args)
+        linux_kit(bundle,data,args,args.arch)
     return bundle
 
 
@@ -453,11 +525,12 @@ def main():
     source.add_argument("--no-weights",action="store_true",help="Build without model weights (default)")
     source.add_argument("--include-orchestrator",action="store_true",help="Fetch and bundle the signed small orchestration model")
     args=parser.parse_args()
-    if APPLE:
-        if platform.machine()!="arm64" or args.headless or args.backend=="cuda" or args.output.suffix!=".app":
-            parser.error("Use Apple Silicon, a .app destination and CPU or Metal")
-    elif sys.platform!="linux" or platform.machine()!="x86_64" or args.backend=="metal":
-        parser.error("Expected Apple Silicon macOS or x86-64 Linux")
+    try:
+        args.arch = native_arch(sys.platform, platform.machine(), args.backend)
+    except ValueError as error:
+        parser.error(str(error))
+    if APPLE and (args.headless or args.output.suffix!=".app"):
+        parser.error("Apple Silicon requires a .app destination with the desktop")
     if args.offline and args.include_orchestrator:
         parser.error("Use --weights for a local file with --offline")
     if bool(args.linux_kit)!=bool(args.linux_kit_sha256):
@@ -465,7 +538,7 @@ def main():
     if args.linux_kit and (args.linux_kit.is_symlink() or not args.linux_kit.is_file() or
                            not re.fullmatch("[0-9a-f]{64}",args.linux_kit_sha256)):
         parser.error("Supply a regular Linux worker archive and SHA-256 digest")
-    resolve_layer_options(parser,args,ARCH)
+    resolve_layer_options(parser,args,args.arch)
     if args.minimal_image and (args.display or args.cargo_layer or args.reuse_tool_image):
         parser.error("An additional layer requires the development tool image")
     if args.model_jobs < 1:

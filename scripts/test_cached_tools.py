@@ -1,9 +1,39 @@
-"""Validate cached disk selection without invoking a VM or copying user data."""
+"""Check package staging and disk selection using only temporary fixtures."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
-from package import reuse_tools, sha
+from package import reuse_tools, sha, stage_sources
+
+
+class SourceStaging(unittest.TestCase):
+    def test_old_export_cannot_reuse_previous_crate_timestamps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/"export"
+            staged=Path(tmp)/"stage"
+            inputs=("Cargo.toml","Cargo.lock","scripts/check_threads.rs",
+                    "crates/inference/src/worker.rs","desktop/src-tauri/src/main.rs",
+                    "examples/sample","workers/inference/src/main.rs")
+            old=946684800
+            for name in inputs:
+                source=root/name
+                source.parent.mkdir(parents=True,exist_ok=True)
+                source.write_text("changed "+name)
+                os.utime(source,(old,old))
+            (root/"examples/sample").chmod(0o755)
+            (root/"crates/target").mkdir()
+            (root/"crates/target/old").write_text("cached")
+            stage_sources(root,staged)
+            for name in inputs:
+                with self.subTest(name=name):
+                    self.assertEqual((root/name).read_bytes(),(staged/name).read_bytes())
+                    self.assertEqual((root/name).stat().st_mtime,old)
+                    self.assertGreater((staged/name).stat().st_mtime,old)
+            if os.name=="posix":
+                self.assertTrue(os.access(staged/"examples/sample",os.X_OK))
+                self.assertFalse(os.access(staged/"crates/inference/src/worker.rs",os.X_OK))
+            self.assertFalse((staged/"crates/target").exists())
 
 
 class CachedTools(unittest.TestCase):

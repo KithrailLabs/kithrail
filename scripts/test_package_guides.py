@@ -1,7 +1,11 @@
 """Check installed help without building the app or contacting GitHub."""
+import ast
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -11,6 +15,41 @@ import package
 
 
 class InstalledGuides(unittest.TestCase):
+    def test_private_checkers_start_in_isolated_mode_outside_the_checkout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "soak.py").write_text("raise RuntimeError('untrusted working directory')\n")
+            env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ}
+            env.update(HOME=str(root), PYTHONPATH=str(root), TMPDIR=str(root))
+            for script in ("verify_core_soak", "verify_local_team", "verify_parallel",
+                           "verify_supervision", "verify_dashboard", "verify_distributed_team"):
+                with self.subTest(script=script):
+                    check = package.ROOT / "scripts" / (script + ".py")
+                    result = subprocess.run([sys.executable, "-IB", check, "--help"], cwd=root,
+                                            env=env, text=True, capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("--help", result.stdout)
+            self.assertEqual(list(root.iterdir()), [root / "soak.py"])
+
+    def test_installed_checks_have_their_imports_without_a_source_checkout(self):
+        scripts = {Path(f).stem: package.ROOT / f for f in package.reference_files()
+                   if f.startswith("scripts/") and f.endswith(".py")}
+        self.assertTrue({"verify_install", "verify_backlog", "verify_maintenance",
+                         "verify_distributed_team", "trial_repository"} <= scripts.keys())
+        available = scripts.keys() | sys.stdlib_module_names
+        for path in scripts.values():
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    self.assertEqual(node.level, 0, (path.name, node.lineno))
+                    imports = [node.module]
+                elif isinstance(node, ast.Import):
+                    imports = [item.name for item in node.names]
+                else:
+                    continue
+                for name in imports:
+                    self.assertIn(name.partition(".")[0], available, (path.name, node.lineno, name))
+
     def test_peer_verification_examples_require_the_packaged_release(self):
         guide = (package.ROOT / "docs/peer-trial.md").read_text(encoding="utf-8")
         releases = re.findall(r"--require-release\s+([0-9][\w.+-]*)", guide)
@@ -40,10 +79,14 @@ class InstalledGuides(unittest.TestCase):
                 package, "source_revision", return_value=revision):
             data = Path(folder).resolve()
             package.copy_reference_files(data)
+            for script in ("verify_core_soak.py", "soak.py", "verify_qualification.py",
+                           "verify_maintenance.py"):
+                self.assertEqual((data / "scripts" / script).read_bytes(),
+                                 (package.ROOT / "scripts" / script).read_bytes())
             readme = (data / "README.md").read_text(encoding="utf-8")
             self.assertIn("docs/native-builds.md", readme)
             self.assertIn("docs/getting-started.md#move-a-first-task", readme)
-            for name in ["native-builds", "product-promises", "project-controls",
+            for name in ["native-builds", "product-promises", "project-controls", "kithrail/CORE",
                          "contributions", "promise-verification"]:
                 self.assertTrue((data / "docs" / f"{name}.md").is_file())
             checklist = (data / "docs/promise-verification.md").read_text(encoding="utf-8")

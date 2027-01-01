@@ -26,6 +26,7 @@ JAILS = Path("/var/lib/kithrail/jails")
 UNITS = Path("/etc/systemd/system")
 CONFIG = Path("/etc/kithrail/jailer.json")
 CEILINGS = IMAGE/"host-limits.json"
+ELF_MACHINES = {"aarch64": 183, "x86_64": 62}
 
 
 def require(value, reason):
@@ -33,13 +34,20 @@ def require(value, reason):
         raise ValueError(reason)
 
 
-def verify_file(path, expected=None, executable=False):
+def verify_file(path, expected=None, *, arch=None, kernel=False):
     require(path.is_file() and not path.is_symlink(), f"Missing regular file {path}")
     with path.open("rb") as source:
-        if executable:
-            header = source.read(20)
-            require(header[:6] == b"\x7fELF\x02\x01" and header[18:20] == b"\x3e\0",
-                    f"Expected Linux x86-64 binary at {path}")
+        if arch is not None:
+            header = source.read(64)
+            if kernel and arch == "aarch64":
+                # ARM64 boots a raw Linux Image. The low flag bits must report LE and 4K.
+                require(len(header) == 64 and header[56:60] == b"ARMd" and (header[24] & 7) == 2,
+                        "Expected a little-endian ARM64 Linux Image with 4 KiB pages")
+            else:
+                require(len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01"
+                        and int.from_bytes(header[16:18], "little") in (2, 3)
+                        and int.from_bytes(header[18:20], "little") == ELF_MACHINES[arch],
+                        f"Expected Linux {arch} ELF64 executable at {path}")
             source.seek(0)
         digest = hashlib.file_digest(source, "sha256").hexdigest()
     if expected is not None:
@@ -51,7 +59,9 @@ def verify_file(path, expected=None, executable=False):
 def payloads(args):
     manifest_path = KIT / "image/image.json"
     manifest = json.loads(manifest_path.read_text())
-    require(manifest["version"] == 1 and manifest["arch"] == "x86_64", "Incompatible guest image")
+    arch = manifest["arch"]
+    require(manifest["version"] == 1 and isinstance(arch, str) and arch in ELF_MACHINES,
+            "Incompatible guest image")
     require(1000 <= args.uid_start <= 2_000_000_000 and 1 <= args.slots <= 8, "Invalid jail UID pool")
     require(1 <= args.cores <= 32 and 256 <= args.memory_mib <= 131072 and 64 <= args.disk_mib <= 524288,
             "Invalid VM resource limits")
@@ -73,8 +83,12 @@ def payloads(args):
         inputs.append((KIT/"image/tools.ext4", IMAGE/"tools.ext4", policy["tools_sha256"], 0o444))
     for name in ["kithrail-guest.socket", "kithrail-guest@.service"]:
         inputs.append((KIT/name, UNITS/name, None, 0o644))
-    return [(src, dst, verify_file(src, expected, mode == 0o755), mode)
-            for src, dst, expected, mode in inputs], policy
+    files = []
+    for src, dst, expected, mode in inputs:
+        kernel = dst == IMAGE/"kernel"
+        digest = verify_file(src, expected, arch=arch if mode == 0o755 or kernel else None, kernel=kernel)
+        files.append((src, dst, digest, mode))
+    return files, policy, arch
 
 
 def trusted(path):
@@ -84,8 +98,10 @@ def trusted(path):
                 f"Use root-owned files and directories without writable group or public access at {component}")
 
 
-def preflight(args, files):
-    require(platform.system() == "Linux" and platform.machine() == "x86_64", "Requires Linux x86-64")
+def preflight(args, files, arch):
+    require(platform.system() == "Linux" and platform.machine() == arch and arch in ELF_MACHINES,
+            "Linux host architecture does not match the guest image")
+    require(os.sysconf("SC_PAGE_SIZE") == 4096, "Firecracker requires 4 KiB host pages")
     require(os.geteuid() == 0, "Root is required to verify the privileged installation paths")
     require(Path("/dev/kvm").is_char_device(), "KVM is required")
     controllers = Path("/sys/fs/cgroup/cgroup.controllers").read_text().split()
@@ -174,10 +190,10 @@ def main():
     parser.add_argument("--seconds", type=int, default=600)
     parser.add_argument("--pids", type=int, default=128)
     args = parser.parse_args()
-    files, policy = payloads(args)
+    files, policy, arch = payloads(args)
     print(json.dumps({"files":{str(f):digest for _,f,digest,_ in files},"policy":policy},indent=2))
     if args.action != "inspect":
-        group = preflight(args, files)
+        group = preflight(args, files, arch)
         if args.action == "install":
             install(files, policy, group)
         else:

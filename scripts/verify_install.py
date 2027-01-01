@@ -12,9 +12,67 @@ import tempfile
 import time
 
 
+def profile_schema(release):
+    """Identify the original database even when an upgrade skips releases."""
+    version = tuple(map(int, release.split(".")))
+    for first, schema in (((0, 1, 16), 7), ((0, 1, 15), 6), ((0, 1, 14), 5), ((0, 1, 1), 4)):
+        if version >= first:
+            return schema
+    return 3
+
+
+def verify_reward_choice(initial, rpc, *, decline_only=False):
+    """Choose ordinary work on a new, disposable profile without any wallet."""
+    if initial.get("rewards") != {"state": "unanswered"}:
+        raise RuntimeError("Fresh profile did not ask about KITH rewards")
+    if decline_only and (initial["projects"] or initial["accounts"] or initial["jobs"]
+                         or initial["contribution"]["enabled"]):
+        raise RuntimeError("Expected an unused temporary profile before answering")
+    actions = [("status", "unanswered")]
+    if not decline_only:
+        actions.append(("enable", "enabled"))
+    actions.extend([("disable", "disabled"), ("status", "disabled")])
+    for action, state in actions:
+        expected = {"state": state}
+        if rpc("rewards", request={"action": action}) != expected:
+            raise RuntimeError("Unexpected local reward choice or wallet association")
+        after = rpc("status")
+        if after.get("rewards") != expected or any(
+                after[key] != initial[key] for key in
+                ("device", "projects", "accounts", "jobs", "network", "contribution")):
+            raise RuntimeError("Reward choice changed work, accounts or node permissions")
+
+
+def verify_wallet_free(status):
+    if status.get("rewards") != {"state": "disabled"}:
+        raise RuntimeError("The temporary node lost its wallet-free choice")
+
+
 def add_activity_option(parser):
     parser.add_argument("--while-active", action="store_true",
                         help="Allow local test generation while using this computer. Power and load limits still apply.")
+
+
+def draft_session(with_draft, while_active):
+    """Pass only this login's ID to the Linux idle monitor, never an idle decision."""
+    if sys.platform != "linux" or not with_draft or while_active:
+        return {}
+    # An inherited ID can outlive a login (for example in a user service).
+    # Ask logind about the caller without inheriting session or bus variables.
+    session = os.environ.get("XDG_SESSION_ID", "")
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", session):
+        try:
+            current = subprocess.check_output(
+                ["/usr/bin/loginctl", "show-session", "self", "-p", "Id"],
+                env={}, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            current = b""
+        if current.splitlines() == [b"Id=" + session.encode("ascii")]:
+            return {"XDG_SESSION_ID": session}
+    raise RuntimeError(
+        "Linux draft verification needs the current login session for idle checks. "
+        "Run from that session or omit --draft and --crash-worker. "
+        "Use --while-active only with explicit permission to generate during use.")
 
 
 def draft_enrollment(daemon, project, spec, while_active):
@@ -34,6 +92,28 @@ def verify_limits(before, after, while_active):
         raise RuntimeError("Unexpected contribution limits in the test profile")
 
 
+def baseline_hold(state):
+    """Check the configured VM and reserve throughout the quiet interval."""
+    health = state["health"]
+    rules = state["contribution"]
+    guest_mib = state["resource_limits"]["guest"]["memory_mib"]
+    if type(guest_mib) is not int or guest_mib <= 0:
+        raise RuntimeError("Missing guest memory requirement")
+    if not health["total_mib"]:
+        return "Waiting for first system reading"
+    if health.get("memory_pressure") or health.get("memory_retry_secs") or (
+            health["free_mib"] < rules["min_free_mib"] + guest_mib):
+        return "Waiting for memory pressure to clear"
+    # A local model's idle check can mask a CPU cooldown. Observe the guest
+    # signal as well. A manual baseline has no idle requirement.
+    for hold in (state["automatic_guest_blocked"], state["blocked"]):
+        if hold not in (None, "Contributions paused", "Waiting for inactivity"):
+            return hold
+    if health["hot"] or (rules["max_cpu_percent"] < 100 and health["cpu_pct"] >= rules["max_cpu_percent"]):
+        return "Waiting for operating limits"
+    return None
+
+
 def wait_for_capacity(rpc, project=None, *, timeout=240, diagnostic=None):
     """Wait for a real quiet interval after hashing the model and VM files."""
     quiet = None
@@ -41,21 +121,10 @@ def wait_for_capacity(rpc, project=None, *, timeout=240, diagnostic=None):
     deadline = time.monotonic()+timeout
     while time.monotonic()<deadline:
         state = rpc("status",project=project)
-        health = state["health"]
-        rules = state["contribution"]
         if diagnostic and "diagnostic_wait" in state:
             reason = "Setup in progress" if state.get("installation") else state["diagnostic_wait"][diagnostic]
-        elif not health["total_mib"]:
-            reason = "Waiting for first system reading"
-        elif health.get("memory_pressure") or health.get("memory_retry_secs") or (
-                health["free_mib"]<rules["min_free_mib"]+512):
-            reason = "Waiting for memory pressure to clear"
-        elif state["blocked"] not in (None, "Contributions paused", "Waiting for inactivity"):
-            reason = state["blocked"]
-        elif health["hot"] or (rules["max_cpu_percent"]<100 and health["cpu_pct"]>=rules["max_cpu_percent"]):
-            reason = "Waiting for operating limits"
         else:
-            reason = None
+            reason = baseline_hold(state)
         if reason is None:
             if quiet is None:
                 quiet = time.monotonic()
@@ -68,6 +137,29 @@ def wait_for_capacity(rpc, project=None, *, timeout=240, diagnostic=None):
         last = reason
         time.sleep(1)
     raise RuntimeError("No continuous 15-second capacity window for the VM test")
+
+
+def hardware_diagnostic(rpc, diagnostic, command, output, check_cleanup):
+    """A CPU spike can interrupt a previously admitted guest. Start from zero on retry."""
+    transient = {"Error: Hardware test interrupted · CPU limit",
+                 "Error: Hardware test unavailable · CPU limit"}
+    for attempt in range(3):
+        wait_for_capacity(rpc, diagnostic=diagnostic)
+        try:
+            raw = output(command, timeout=240, stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as exc:
+            # Refuse a partial report, mixed diagnostics, owner cancellation,
+            # unknown errors and any change to the disposable profile.
+            message = (exc.stderr or "").strip()
+            if exc.returncode != 1 or (exc.stdout or "").strip() or message not in transient or attempt == 2:
+                if message:
+                    print(message, file=sys.stderr)
+                raise
+            check_cleanup()
+            print(f"CPU limit interrupted the {diagnostic} check. Waiting before attempt {attempt+2} of 3.",
+                  flush=True)
+            continue
+        return json.loads(raw)
 
 
 def baseline(rpc,scratch,initial,interrupt=None):
@@ -233,6 +325,7 @@ def verify(package, scratch, check_desktop, with_draft, with_baseline, with_gues
     gui=binaries/("Kithrail" if apple else "kithrail-desktop")
     home=scratch/"node"
     env={key:os.environ[key] for key in ["PATH","DISPLAY","WAYLAND_DISPLAY","XDG_RUNTIME_DIR","USER"] if key in os.environ}
+    env.update(draft_session(with_draft, while_active))
     env.update(KITHRAIL_KEY_FILE=str(scratch/"key"),KITHRAIL_HOME=str(home),HOME=str(scratch),
                KITHRAIL_TEST_HOST_ONLY=secrets.token_hex(32),
                CFFIXED_USER_HOME=str(scratch),TMPDIR=str(scratch),XDG_CACHE_HOME=str(scratch/"cache"),
@@ -339,6 +432,7 @@ def verify(package, scratch, check_desktop, with_draft, with_baseline, with_gues
             time.sleep(.05)
         history=None
         if upgrade_to and "decision_count" in original:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
             from types import SimpleNamespace
             from soak import full_history
             # Exercise older decisions outside the status preview. A comparison
@@ -360,6 +454,8 @@ def verify(package, scratch, check_desktop, with_draft, with_baseline, with_gues
                 print(f"All {expected} decisions matched after {stage}",flush=True)
 
         grants=rpc("settings")
+        if "rewards" in initial and original.get("rewards") != {"state":"disabled"}:
+            raise RuntimeError("Ordinary project work lost the saved reward opt-out")
         backup=scratch/"saved.kithrail"
         rpc("backup",path=str(backup))
         if b"Test railway" in backup.read_bytes():
@@ -371,20 +467,19 @@ def verify(package, scratch, check_desktop, with_draft, with_baseline, with_gues
             start()
             current=rpc("status",project=project)
             verify_history("upgrade")
+            if current.get("rewards") != original.get("rewards", {"state":"unanswered"}):
+                raise RuntimeError("Upgrade changed reward consent")
             prior = output([old,"--version"]).strip().removeprefix("kithraild ")
             # The pre-0.1.1 profile predates schema 4. Upgrading directly
-            # to 0.1.14 or later must still make only one rollback copy.
-            def schema(release):
-                parts = tuple(map(int, release.split(".")))
-                return 5 if parts >= (0, 1, 14) else 4 if parts >= (0, 1, 1) else 3
-            target = schema(current["release"])
-            if schema(prior) < target:
+            # through multiple schemas must still make only one rollback copy.
+            target = profile_schema(current["release"])
+            if profile_schema(prior) < target:
                 copy=current.get("upgrade_backup")
                 files=list(home.glob("before-v*-*.kithrail-db"))
                 if (not copy or len(files)!=1 or files[0].name!=copy["name"]
                         or not copy["name"].startswith(f"before-v{target}-")
                         or not 0 < copy["previous_schema"] < target
-                        or (schema(prior)==4 and copy["previous_schema"]!=4)):
+                        or copy["previous_schema"] != profile_schema(prior)):
                     raise RuntimeError("The migration did not create one pre-upgrade backup")
                 if copy["bytes"]!=files[0].stat().st_size or files[0].stat().st_mode&0o077:
                     raise RuntimeError("Unsafe pre-upgrade backup")
@@ -462,6 +557,8 @@ def verify(package, scratch, check_desktop, with_draft, with_baseline, with_gues
         if (recovered["network"] or recovered["jobs"] or recovered["contribution"]["enabled"]
                 or recovered["bindings"] or recovered["vm"] or recovered["accounts"]):
             raise RuntimeError("Backup re-enabled private worker grants")
+        if recovered.get("rewards") != {"state":"unanswered"}:
+            raise RuntimeError("Restored profile inherited local reward consent")
         for key in ("device","view","policy","gates"):
             if recovered[key]!=original[key]:
                 raise RuntimeError(f"Restoring the encrypted backup changed {key}")
@@ -506,6 +603,9 @@ def verify(package, scratch, check_desktop, with_draft, with_baseline, with_gues
             raise RuntimeError("Dashboard inventory and command-line preflight differ")
         if initial["network"] or initial["projects"] or initial["contribution"]["enabled"]:
             raise RuntimeError("Unexpected initial profile")
+        if "rewards" in initial or not upgrade_to:
+            verify_reward_choice(initial, rpc)
+            print("Fresh reward choice stayed offline and disabled without a wallet",flush=True)
         def check_cleanup():
             after=rpc("status")
             if (after.get("installation") or after["projects"] or after["jobs"]
@@ -514,8 +614,7 @@ def verify(package, scratch, check_desktop, with_draft, with_baseline, with_gues
                     or list((home/"guests").glob("kithrail-vm-*"))):
                 raise RuntimeError("Guest diagnostic changed local settings or left work behind")
         if with_guest:
-            wait_for_capacity(rpc,diagnostic="guest")
-            test=json.loads(output([daemon,"check-guest"],timeout=240))
+            test=hardware_diagnostic(rpc,"guest",[daemon,"check-guest"],output,check_cleanup)
             if test["arch"]!=inventory["arch"] or len(test["boot_millis"])!=2:
                 raise RuntimeError("Expected two native guests")
             check_cleanup()
@@ -527,9 +626,8 @@ def verify(package, scratch, check_desktop, with_draft, with_baseline, with_gues
                 raise RuntimeError("Graphics verification requires a package built with --game")
             if blender and (inventory["arch"]!="x86_64" or tools.get("blender")!="5.1.2"):
                 raise RuntimeError("Blender verification requires the Linux x86-64 --blender package")
-            wait_for_capacity(rpc,diagnostic="graphics")
             command=[daemon,"check-graphics"]+(["--blender"] if blender else [])
-            result=json.loads(output(command,timeout=240))
+            result=hardware_diagnostic(rpc,"graphics",command,output,check_cleanup)
             verify_graphics(result,inventory["arch"],blender)
             check_cleanup()
             print("Private graphics test passed before enrollment",result,flush=True)

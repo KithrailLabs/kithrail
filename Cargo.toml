@@ -18,6 +18,7 @@ publish = false
 [workspace.dependencies]
 kithrail-windows = { path = "crates/windows" }
 kithrail-core = { path = "crates/core" }
+kithrail-fleet = { path = "crates/fleet" }
 kithrail-avatar = { path = "crates/avatar" }
 kithrail-identity = { path = "crates/identity" }
 kithrail-scheduler = { path = "crates/scheduler" }

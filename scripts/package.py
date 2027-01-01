@@ -308,7 +308,8 @@ def apple_bundle(args, bundle, scratch):
             "CFBundleVersion":apple_build(),"CFBundleIconFile":"Kithrail.icns","LSMinimumSystemVersion":"13.0",
             "LSApplicationCategoryType":"public.app-category.developer-tools",
             "NSHighResolutionCapable":True,"NSPrincipalClass":"NSApplication",
-            "NSLocalNetworkUsageDescription":"Connect to trusted Kithrail peers on your local network."}
+            "NSBonjourServices":["_kithfleet._tcp"],
+            "NSLocalNetworkUsageDescription":"Connect to trusted Kithrail peers and find devices you approve for private workforce reports."}
     (contents/"Info.plist").write_bytes(plistlib.dumps(info))
     desktop_icon(scratch,contents/"Resources/Kithrail.icns")
     sign = ["codesign","--force","--sign",args.identity]

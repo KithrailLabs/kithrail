@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 kithrail-core.workspace = true
+kithrail-fleet.workspace = true
 kithrail-avatar.workspace = true
 kithrail-identity.workspace = true
 kithrail-scheduler.workspace = true

@@ -13,6 +13,7 @@ mod cursor_auth;
 mod desktop_network;
 mod enrollment;
 mod farm;
+mod fleet;
 mod focus;
 mod intake;
 mod maintenance;
@@ -437,6 +438,11 @@ enum Commands {
     Rewards {
         #[command(subcommand)]
         action: rewards::Action,
+    },
+    /// Read-only agent status across devices approved by one disposable wallet.
+    Fleet {
+        #[command(subcommand)]
+        action: fleet::Action,
     },
     /// Local, revocable dispatch for project-scoped private testnet opportunities.
     Farm {
@@ -1041,6 +1047,7 @@ async fn main() -> Result<()> {
         Commands::Supervise { action } => return print_json(&action.execute(&dir)?),
         Commands::CursorAuth { action } => action.request()?,
         Commands::Rewards { action } => return print_json(&action.execute(&dir)?),
+        Commands::Fleet { action } => return print_json(&action.execute(&dir)?),
         Commands::Farm { action } => return print_json(&action.execute(&dir)?),
         Commands::PublicWork { action } => return print_json(&action.execute(&dir)?),
         Commands::Resources {
@@ -1196,6 +1203,9 @@ async fn main() -> Result<()> {
                 db.set_local(desktop_network::KEY, &mode)?;
             }
             let rt = Runtime::new_prepared(db, dir, peer, inventory)?;
+            if rt.fleet_direct() {
+                tokio::spawn(fleet::run(rt.clone()));
+            }
             let stop = rt.stop.clone();
             #[cfg(unix)]
             let mut terminate =

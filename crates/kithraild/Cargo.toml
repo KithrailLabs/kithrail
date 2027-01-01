@@ -7,6 +7,12 @@ publish.workspace = true
 
 [dependencies]
 kithrail-core.workspace = true
+kithrail-fleet.workspace = true
+base64.workspace = true
+if-addrs = "0.15"
+mdns-sd = { version = "0.23.1", default-features = false, features = ["async"] }
+socket2 = "0.6"
+uuid.workspace = true
 kithrail-identity.workspace = true
 kithrail-protocol.workspace = true
 kithrail-runtime.workspace = true

@@ -106,6 +106,9 @@ pub enum Control {
     Rewards {
         request: RewardRequest,
     },
+    Fleet {
+        request: FleetRequest,
+    },
     Outcome {
         project: Id,
         objective: Option<Id>,
@@ -990,6 +993,9 @@ impl Runtime {
                                 | SupervisionRequest::Revoke { .. }
                         }
                         | Shutdown
+                        | Fleet {
+                            request: FleetRequest::Disable {}
+                        }
                         | Rewards {
                             request: RewardRequest::Status
                                 | RewardRequest::Disable
@@ -1019,6 +1025,7 @@ impl Runtime {
                 return self.update_machine(&expected, Some(enabled));
             }
             Rewards { request } => return self.rewards(request),
+            Fleet { request } => return self.fleet(request),
             NetworkActivity => return self.network_activity().await,
             Recap {
                 project,

@@ -6,6 +6,7 @@ use sha3::{Digest, Keccak256};
 const CHAIN: u64 = 82778318700545;
 
 mod account_view;
+mod fleet;
 mod objective;
 pub(crate) use objective::{WalletFixture, enroll_reviewers};
 

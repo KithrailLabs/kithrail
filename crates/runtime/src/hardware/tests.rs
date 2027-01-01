@@ -105,6 +105,7 @@ async fn host_replacement_quarantines_work_without_erasing_history() -> Result<(
         "private-supervision/grants/v1",
         "private-study/live/example",
         "private-study/preview/example",
+        "private-workforce/v1",
         "private-rewards/session/v1",
         "account-authorization/stale",
         "limits/stale",

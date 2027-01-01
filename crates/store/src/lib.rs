@@ -1157,6 +1157,7 @@ impl Store {
             [],
         )?;
         if replacement {
+            tx.execute("DELETE FROM local WHERE id='private-workforce/v1'", [])?;
             tx.execute("DELETE FROM local WHERE id LIKE 'provider-login/%'", [])?;
             tx.execute(
                 "INSERT INTO local(id,data) SELECT ?1 || id,data FROM local WHERE id='settings'",
@@ -1198,7 +1199,7 @@ impl Store {
         // A backup can recover evidence, never a live wallet authorization
         // or a replayable challenge. Pair this installation explicitly.
         tx.execute(
-            "DELETE FROM local WHERE id='private-rewards/session/v1'",
+            "DELETE FROM local WHERE id IN ('private-rewards/session/v1','private-workforce/v1')",
             [],
         )?;
         tx.execute("DELETE FROM package_refs", [])?;

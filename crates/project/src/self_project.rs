@@ -143,6 +143,7 @@ pub(crate) fn runtime() -> Result<ProjectSpec> {
     repo.inputs.extend(
         [
             "crates/identity",
+            "crates/fleet",
             "crates/claude-code",
             "crates/inference",
             "crates/isolation",
@@ -177,6 +178,7 @@ pub(crate) fn runtime() -> Result<ProjectSpec> {
     spec.protected_paths.extend(
         [
             "crates/identity",
+            "crates/fleet",
             "crates/claude-code",
             "crates/inference",
             "crates/isolation",

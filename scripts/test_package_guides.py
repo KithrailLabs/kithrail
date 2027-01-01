@@ -2,6 +2,7 @@
 import ast
 import json
 import os
+import plistlib
 from pathlib import Path
 import re
 import subprocess
@@ -15,6 +16,18 @@ import package
 
 
 class InstalledGuides(unittest.TestCase):
+    def test_mac_app_declares_only_the_private_workforce_service(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            bundle = base / "Kithrail.app"
+            (bundle / "Contents" / "MacOS").mkdir(parents=True)
+            with patch.object(package, "run"), patch.object(package, "desktop_icon"):
+                package.apple_bundle(package.argparse.Namespace(identity="-"), bundle, base)
+            info = plistlib.loads((bundle / "Contents" / "Info.plist").read_bytes())
+            self.assertEqual(info["CFBundleIconFile"], "Kithrail.icns")
+            self.assertEqual(info["NSBonjourServices"], ["_kithfleet._tcp"])
+            self.assertIn("approve", info["NSLocalNetworkUsageDescription"])
+
     def test_private_checkers_start_in_isolated_mode_outside_the_checkout(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()

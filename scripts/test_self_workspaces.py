@@ -85,10 +85,11 @@ class PriorityContract(unittest.TestCase):
 
 class SelfWorkspaces(unittest.TestCase):
     def test_offline_manifest_resolution_without_the_rest_of_the_checkout(self):
-        for runtime, expected in [(False, 6), (True, 16)]:
+        for runtime, expected in [(False, 6), (True, 17)]:
             with self.subTest(runtime=runtime), tempfile.TemporaryDirectory() as directory:
                 packages = CHECK["workspace_packages"](runtime)
                 self.assertEqual(len(set(packages)), expected)
+                self.assertEqual("fleet" in packages, runtime)
                 targets = ["crates/" + name for name in packages]
                 suite = Path(directory).resolve()
                 # No project code, user Cargo configuration or build scripts

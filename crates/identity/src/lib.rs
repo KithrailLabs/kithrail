@@ -130,6 +130,10 @@ impl Identity {
     pub fn database(&self) -> Zeroizing<Key> {
         Zeroizing::new(self.derive("dev.kithrail/sqlcipher/v1"))
     }
+    /// A portable reporting identity, separate from project and payment keys.
+    pub fn workforce(&self) -> Zeroizing<Key> {
+        Zeroizing::new(self.derive("dev.kithrail/computer-workforce/v1"))
+    }
     /// Domain-separated, device-private commitment. Even predictable hardware
     /// and account details cannot be compared between different devices.
     /// Never return the key or pass agent-controlled text into this method.

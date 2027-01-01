@@ -171,6 +171,28 @@ impl Runtime {
         self.db.local(SESSION)
     }
 
+    // Reporting requires a separate approval. Reuse only the owner's
+    // preferred account as a constraint, never their grant to earn.
+    pub(super) fn workforce_account(&self) -> Result<Option<(u64, String)>> {
+        let session = self
+            .reward_session()?
+            .filter(|s| s.enabled)
+            .context("Enable the private KITH option before approving a workforce.")?;
+        let Some(a) = session.active else {
+            return Ok(None);
+        };
+        let c = a.pairing.challenge.value;
+        ensure!(
+            c.contract.is_none(),
+            "This workforce signer requires a disposable test account."
+        );
+        ensure!(
+            c.device == self.db.identity().id() && a.at <= now(),
+            "Check this computer's wallet and clock."
+        );
+        Ok(Some((c.chain_id, c.address)))
+    }
+
     /// Project only from this wallet activation and the selected, authorized
     /// Core view. A registration file is local consent, not evidence of an NFT.
     fn project_grants(&self, view: &View, active: &Activation) -> Result<Option<ProjectGrants>> {
@@ -433,9 +455,13 @@ impl Runtime {
             Parts { .. } | Receipt { .. } | Handoff { .. } => unreachable!(),
             Status => return self.reward_status(),
             Enable => session.enabled = true,
-            Disable => session = Session::default(),
+            Disable => {
+                self.clear_fleet()?;
+                session = Session::default();
+            }
             Revoke => {
                 ensure!(session.enabled, "rewards are disabled");
+                self.clear_fleet()?;
                 session.active = None;
                 session.pending = None;
             }
@@ -469,6 +495,9 @@ impl Runtime {
                     .as_ref()
                     .context("request a fresh pairing challenge")?;
                 response.verify(expected, &device.id(), at)?;
+                // A fresh rewards pairing must never inherit discovery from
+                // a different account. Leave matching approvals in place.
+                self.change_fleet_owner(expected.value.chain_id, &expected.value.address)?;
                 session.pending = None;
                 session.active = Some(Activation {
                     pairing: *response,

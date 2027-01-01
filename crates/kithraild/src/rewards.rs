@@ -124,7 +124,7 @@ pub(super) enum Action {
     },
 }
 
-fn read_payload<T: serde::de::DeserializeOwned>(
+pub(super) fn read_payload<T: serde::de::DeserializeOwned>(
     path: &Path,
     limit: u64,
     description: &str,

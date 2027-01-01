@@ -35,7 +35,7 @@ def workspace_packages(runtime):
     # when the selected guest can only compile the Linux implementation.
     packages = ["core", "scheduler", "protocol", "project", "avatar", "windows"]
     if runtime:
-        packages.extend(["identity", "claude-code", "inference", "isolation", "providers", "publisher",
+        packages.extend(["identity", "fleet", "claude-code", "inference", "isolation", "providers", "publisher",
                          "store", "supervision", "sync", "runtime"])
     return packages
 

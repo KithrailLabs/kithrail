@@ -73,6 +73,8 @@ mod coordination;
 mod dashboard;
 mod execute;
 mod exploration;
+mod fleet;
+pub use fleet::FleetRequest;
 mod network;
 mod outcomes;
 mod preload;
@@ -261,6 +263,7 @@ pub struct Runtime {
     state: Mutex<Inner>,
     /// Serializes device consent, challenges, pairing and eligibility transitions.
     reward_gate: Mutex<()>,
+    fleet_revision: tokio::sync::watch::Sender<u64>,
     supervision: Mutex<supervision::Gate>,
     publication_locks: Mutex<Map<Arc<tokio::sync::Mutex<()>>>>,
     /// Last rejected (pinned specification, installed registry) per project.
@@ -344,6 +347,7 @@ impl Runtime {
             peer: peer.map(Arc::new),
             home,
             reward_gate: Mutex::new(()),
+            fleet_revision: tokio::sync::watch::Sender::new(0),
             supervision: Mutex::new(supervision::Gate::default()),
             publication_locks: Mutex::new(Map::new()),
             stale_cargo: Mutex::new(Map::new()),

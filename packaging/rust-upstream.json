@@ -1,0 +1,416 @@
+{
+  "archives_sha256": "c6875d1b497a2ac3573f6027949185730db514ba135026df0d78b1a0909b9366",
+  "format": 1,
+  "review": {
+    "akin-0.4.0": "MIT",
+    "binary-merge-0.1.2": "MIT OR Apache-2.0",
+    "block-0.1.6": "MIT",
+    "cudaforge-0.1.7": "MIT OR Apache-2.0",
+    "enum-assoc-1.5.0": "MIT OR Apache-2.0",
+    "fxhash-0.2.1": "Apache-2.0/MIT",
+    "genawaiter-0.99.1": "MIT",
+    "genawaiter-macro-0.99.1": "MIT/Apache-2.0",
+    "genawaiter-proc-macro-0.99.1": "MIT/Apache-2.0",
+    "inplace-vec-builder-0.1.1": "MIT OR Apache-2.0",
+    "libappindicator-sys-0.10.0": "Apache-2.0 OR MIT",
+    "mac-0.1.1": "MIT/Apache-2.0",
+    "malloc_buf-0.0.6": "MIT",
+    "pharos-0.5.3": "Unlicense",
+    "r-efi-5.3.0": "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
+    "r-efi-7.2.0": "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
+    "selectors-0.33.0": "MPL-2.0",
+    "selectors-0.41.0": "MPL-2.0",
+    "tqdm-0.8.1": "MIT OR Apache-2.0",
+    "winapi-i686-pc-windows-gnu-0.4.0": "MIT/Apache-2.0",
+    "winapi-x86_64-pc-windows-gnu-0.4.0": "MIT/Apache-2.0"
+  },
+  "sources": [
+    {
+      "crates": {
+        "mistralrs-0.8.1": "MIT",
+        "mistralrs-audio-0.8.1": "MIT",
+        "mistralrs-core-0.8.1": "MIT",
+        "mistralrs-macros-0.8.1": "MIT",
+        "mistralrs-mcp-0.8.1": "MIT",
+        "mistralrs-paged-attn-0.8.1": "MIT",
+        "mistralrs-quant-0.8.1": "MIT",
+        "mistralrs-vision-0.8.1": "MIT"
+      },
+      "files": {
+        "LICENSE": "b40bb09c7b3b6f697a8920cf9d2cb3ff8cfcf77a0fcb6d264a92842b43c4dcae"
+      },
+      "repo": "EricLBuehler/mistral.rs",
+      "revision": "9397956728e6508d1c7a288043161ad1d70b658f"
+    },
+    {
+      "crates": {
+        "ug-0.5.0": "MIT OR Apache-2.0",
+        "ug-cuda-0.5.0": "MIT OR Apache-2.0",
+        "ug-metal-0.5.0": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+      },
+      "repo": "LaurentMazare/ug",
+      "revision": "8c6dd50d6e96a22db70e1462c0e49d0cda8294f7"
+    },
+    {
+      "crates": {
+        "dlopen2-0.8.2": "MIT",
+        "dlopen2_derive-0.4.3": "MIT"
+      },
+      "files": {
+        "LICENSE": "39fa265207450e77c62e90c5594a06c085b655d8374c7ced4bf7894b6bd95dd2"
+      },
+      "repo": "OpenByteDev/dlopen2",
+      "revision": "cc80e4a0a90d499b677fdf7743699b4b3a43a989"
+    },
+    {
+      "crates": {
+        "rsqlite-vfs-0.2.0": "MIT"
+      },
+      "files": {
+        "LICENSE": "e1c1975c3474cce31722836f101a40ffaf1cc784e4d2f38ce3e77b9712934e78"
+      },
+      "repo": "Spxg/sqlite-wasm-rs",
+      "revision": "3d8318430bacd7d6a1aafdf5b5e54fb0fee8d451"
+    },
+    {
+      "crates": {
+        "profiling-1.0.18": "MIT OR Apache-2.0",
+        "profiling-procmacros-1.0.18": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+        "LICENSE-MIT": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333"
+      },
+      "repo": "aclysma/profiling",
+      "revision": "8271551172eb6fa4cba47369aedd93790c623df9"
+    },
+    {
+      "crates": {
+        "alloc-stdlib-0.3.0": "BSD-3-Clause"
+      },
+      "files": {
+        "LICENSE": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+      },
+      "repo": "dropbox/rust-alloc-no-stdlib",
+      "revision": "0a81fd6928ea3b33c8cd484aa4575d50ffb98012"
+    },
+    {
+      "crates": {
+        "candle-kernels-0.10.2": "MIT OR Apache-2.0",
+        "candle-metal-kernels-0.10.2": "MIT OR Apache-2.0",
+        "candle-nn-0.10.2": "MIT OR Apache-2.0",
+        "candle-ug-0.10.2": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+      },
+      "repo": "huggingface/candle",
+      "revision": "7c7a8c570e6a16ea24cc30a7501c8ffbbdb51680"
+    },
+    {
+      "crates": {
+        "jni-0.22.5": "MIT OR Apache-2.0",
+        "jni-macros-0.22.5": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "LICENSE-MIT": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960"
+      },
+      "repo": "jni-rs/jni-rs",
+      "revision": "f396f5a9d21583e62df38d78bb66b705167bdde3"
+    },
+    {
+      "crates": {
+        "jni-sys-macros-0.4.1": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08",
+        "LICENSE-MIT": "1d85bd754b04ceec93e98e890edd1fa3c6a22e81bcb32135806beeccefa51cd1"
+      },
+      "repo": "jni-rs/jni-sys",
+      "revision": "64d77b7a5f119d7b55b4e2c169a4668067ff59e6"
+    },
+    {
+      "crates": {
+        "objc2-app-kit-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-cloud-kit-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-core-data-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-core-foundation-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-core-graphics-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-core-image-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-core-location-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-core-text-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-foundation-0.3.2": "MIT",
+        "objc2-io-kit-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-io-surface-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-metal-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-open-directory-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-quartz-core-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-security-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-system-configuration-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-ui-kit-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-uniform-type-identifiers-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-user-notifications-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-virtualization-0.3.2": "Zlib OR Apache-2.0 OR MIT",
+        "objc2-web-kit-0.3.2": "Zlib OR Apache-2.0 OR MIT"
+      },
+      "files": {
+        "LICENSE.md": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+      },
+      "repo": "madsmtm/objc2",
+      "revision": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+    },
+    {
+      "crates": {
+        "dispatch2-0.3.1": "Zlib OR Apache-2.0 OR MIT"
+      },
+      "files": {
+        "LICENSE.md": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+      },
+      "repo": "madsmtm/objc2",
+      "revision": "8852b424193ca41602281b3d7540d7c8ed51e49a"
+    },
+    {
+      "crates": {
+        "objc2-encode-4.1.0": "MIT",
+        "objc2-exception-helper-0.1.1": "Zlib OR Apache-2.0 OR MIT"
+      },
+      "files": {
+        "LICENSE.md": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+      },
+      "repo": "madsmtm/objc2",
+      "revision": "8d214f5477365ffcbcbb7de058c86ed9a518efb7"
+    },
+    {
+      "crates": {
+        "block2-0.6.2": "MIT"
+      },
+      "files": {
+        "LICENSE.md": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+      },
+      "repo": "madsmtm/objc2",
+      "revision": "b4167b582b2f75f9a1be75495c41b765344fd03c"
+    },
+    {
+      "crates": {
+        "objc2-0.6.5": "MIT"
+      },
+      "files": {
+        "LICENSE.md": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+      },
+      "repo": "madsmtm/objc2",
+      "revision": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df"
+    },
+    {
+      "crates": {
+        "iroh-metrics-derive-1.0.1": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "7953ad8cebf4e01199521a5faa221ef59bec5cee0a9856b179590613a8560cbc",
+        "LICENSE-MIT": "339060c99d5c80c2742cae417f765980afe6b0149a78f959bbf2a79f19ab3af5"
+      },
+      "repo": "n0-computer/iroh-metrics",
+      "revision": "a9afb7cd49bb3804fffefec61647993851f9b8c8"
+    },
+    {
+      "crates": {
+        "iroh-base-1.7.0": "MIT OR Apache-2.0",
+        "iroh-dns-1.7.0": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab",
+        "LICENSE-MIT": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050"
+      },
+      "repo": "n0-computer/iroh",
+      "revision": "21eba9a79aacee3542db5ca2e820c8414e36f26f"
+    },
+    {
+      "crates": {
+        "irpc-derive-1.0.0": "Apache-2.0/MIT"
+      },
+      "files": {
+        "LICENSE-APACHE": "7953ad8cebf4e01199521a5faa221ef59bec5cee0a9856b179590613a8560cbc",
+        "LICENSE-MIT": "339060c99d5c80c2742cae417f765980afe6b0149a78f959bbf2a79f19ab3af5"
+      },
+      "repo": "n0-computer/irpc",
+      "revision": "8b1a2c1b0a1c929f311fd6c5ecf892a827a4e0cb"
+    },
+    {
+      "crates": {
+        "n0-error-macros-1.0.3": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "7953ad8cebf4e01199521a5faa221ef59bec5cee0a9856b179590613a8560cbc",
+        "LICENSE-MIT": "339060c99d5c80c2742cae417f765980afe6b0149a78f959bbf2a79f19ab3af5"
+      },
+      "repo": "n0-computer/n0-error",
+      "revision": "43c4be4c27ad4601b722ad2b97dc85b768756ac9"
+    },
+    {
+      "crates": {
+        "netwatch-0.20.3": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "7986218ec4ea89de3511a843ae27fea2584a525036c220ff7b26589179f07888",
+        "LICENSE-MIT": "33616ec4c88b6e00de66e6c06f1a55d80bb32a9d7939f3aa83d28e673a1adcae"
+      },
+      "repo": "n0-computer/net-tools",
+      "revision": "900a2e64d244f21bbf0dfd610506d511fae5a45a"
+    },
+    {
+      "crates": {
+        "number_prefix-0.4.0": "MIT"
+      },
+      "files": {
+        "LICENCE": "df8d11b64ecce43b1229cd72745c59513b54ba39f05e3ec7c06780617b7b1fcc"
+      },
+      "repo": "ogham/rust-number-prefix",
+      "revision": "eb6ebd215d50df1b199737f0356b988bebaedc84"
+    },
+    {
+      "crates": {
+        "symphonia-0.5.5": "MPL-2.0",
+        "symphonia-bundle-flac-0.5.5": "MPL-2.0",
+        "symphonia-bundle-mp3-0.5.5": "MPL-2.0",
+        "symphonia-codec-pcm-0.5.5": "MPL-2.0",
+        "symphonia-codec-vorbis-0.5.5": "MPL-2.0",
+        "symphonia-core-0.5.5": "MPL-2.0",
+        "symphonia-format-isomp4-0.5.5": "MPL-2.0",
+        "symphonia-format-ogg-0.5.5": "MPL-2.0",
+        "symphonia-format-riff-0.5.5": "MPL-2.0",
+        "symphonia-metadata-0.5.5": "MPL-2.0",
+        "symphonia-utils-xiph-0.5.5": "MPL-2.0"
+      },
+      "files": {
+        "LICENSE": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30"
+      },
+      "repo": "pdeljanov/Symphonia",
+      "revision": "6d533f26150953a882a6a111ebd13f0abf7129d5"
+    },
+    {
+      "crates": {
+        "gloo-timers-0.4.1": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "LICENSE-MIT": "5a6f5443ea473f130adbdcf84254761d1292bc79759b5253915d4b5e7afbef66"
+      },
+      "repo": "ranile/gloo",
+      "revision": "74e5ff6cb542a1d63200d8dea77c88926b203eb7"
+    },
+    {
+      "crates": {
+        "ndk-context-0.1.1": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "LICENSE-MIT": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1"
+      },
+      "repo": "rust-mobile/ndk",
+      "revision": "10f2ba388fca20f7349996ebae26ccda7a6fda5c"
+    },
+    {
+      "crates": {
+        "ndk-0.9.0": "MIT OR Apache-2.0",
+        "ndk-sys-0.6.0+11769913": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "LICENSE-MIT": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1"
+      },
+      "repo": "rust-mobile/ndk",
+      "revision": "49bbbba16c58ff63cb8a0ad0eca5a9fb7ecaec25"
+    },
+    {
+      "crates": {
+        "rustls-platform-verifier-android-0.2.0": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "LICENSE-MIT": "1c7cf76689c837a68ed8d704994e52a0f2940c087958f860d17f3186afbdcc0c"
+      },
+      "repo": "rustls/rustls-platform-verifier",
+      "revision": "252e25161a91af476cbea620e29d277592d27ec7"
+    },
+    {
+      "crates": {
+        "pulp-wasm-simd-flag-0.1.1": "MIT"
+      },
+      "files": {
+        "LICENSE": "d64f878c89bd5f1e5ada7e4aad57690b122727cf5229b7b87ea1980c188da1d9"
+      },
+      "repo": "sarah-quinones/pulp",
+      "revision": "5eb07fd7b68edf0a5e19f71737d315f72a510295"
+    },
+    {
+      "crates": {
+        "smallvec-macro-0.0.0": "MIT OR Apache-2.0"
+      },
+      "files": {
+        "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "LICENSE-MIT": "0b28172679e0009b655da42797c03fd163a3379d5cfa67ba1f1655e974a2a1a9"
+      },
+      "repo": "smallvec/smallvec",
+      "revision": "028f28243bbd5a567528035b65bb69c77bac9b35"
+    },
+    {
+      "crates": {
+        "cfgrammar-0.14.2": "Apache-2.0/MIT",
+        "lrtable-0.14.2": "Apache-2.0/MIT"
+      },
+      "files": {
+        "COPYRIGHT": "22aa6258efc1699ef6dd0af385703815c359bf3d35b0ebaf578757d34947ff52",
+        "LICENSE-APACHE": "7b3c195b597b65e98ec731e6ac3b6d737cacd3cf369b0797d74e9983b82446c2",
+        "LICENSE-MIT": "423ac75673f7d35863f51a42f49ca740cabadb458807c9a4431543e630a43d1e"
+      },
+      "repo": "softdevteam/grmtools",
+      "revision": "12067d6d544eaeddd5df841878e3e79d1f5bdfc4"
+    },
+    {
+      "crates": {
+        "valuable-0.1.1": "MIT"
+      },
+      "files": {
+        "LICENSE": "ed60d479b8fd1f64e9cbc3de449a16a53ac1b3d1b6aeb9bf9d190a8e93061b44"
+      },
+      "repo": "tokio-rs/valuable",
+      "revision": "9efc29b6e58cef28f6566a47aa7e142a55fead77"
+    },
+    {
+      "crates": {
+        "Inflector-0.11.4": "BSD-2-Clause"
+      },
+      "files": {
+        "LICENSE.md": "03d1bd5bfbee8d44651e7f57faf9e5b4eda4233f0d4eda36a716f2f0533d230b"
+      },
+      "repo": "whatisinternet/inflector",
+      "revision": "a4a95eac75043f4bffb127c7c8ec886b5b106053"
+    },
+    {
+      "crates": {
+        "webview2-com-macros-0.8.1": "MIT"
+      },
+      "files": {
+        "LICENSE": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+      },
+      "repo": "wravery/webview2-rs",
+      "revision": "dffa41a8a46d3f5565eefbff2de57d38d399f158"
+    },
+    {
+      "crates": {
+        "webview2-com-0.39.1": "MIT",
+        "webview2-com-sys-0.39.1": "MIT"
+      },
+      "files": {
+        "LICENSE": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+      },
+      "repo": "wravery/webview2-rs",
+      "revision": "edc2caf886175ccaebe86078c9cfe1ae2a187328"
+    }
+  ]
+}

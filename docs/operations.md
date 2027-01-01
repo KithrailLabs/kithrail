@@ -137,6 +137,25 @@ On macOS, the daemon attempts to make a private [APFS clone](https://developer.a
 
 The Apple Silicon build uses signed integer dot products for selected Q4_K, Q5_K, Q6_K and Q8_0 CPU operations when the target supports NEON and dot products. This path needs Rust 1.98 or later. On one thread, a mapped Q8_0 prompt can reuse a weight across eight input rows. The Q4_K, Q5_K and Q6_K formats can process four independent prompt rows at once. Smaller requests, parallel calls and the final incomplete group use the ordinary row loop. Scaling and floating point addition stay in their original order. The daemon still enforces each interruption, thread reduction and memory check.
 
+### Check Rust notices
+
+The packagers read the local Cargo archive cache. They report missing archives and supplemental texts and do not fetch them for this step. A local build can cover only the inputs you have. To check the full set, run the following optional preparation from the trusted checkout. Use a new directory outside the repository and Cargo home. This step contacts the public crate registry and GitHub's raw file service. It checks each downloaded file against a pinned digest without installing or running it.
+
+```sh
+python3 -IB scripts/prepare_notices.py --output "$NOTICE_CACHE"
+python3 -IB scripts/rust_notices.py --extra-notice-cache "$NOTICE_CACHE" \
+  --require-all-archives --require-upstream
+```
+
+Add `--extra-notice-cache "$NOTICE_CACHE" --require-all-archives --require-upstream` to the selected `scripts/package.py` or `scripts/worker_kit.py` command. These options work with `--offline`. Keep the same Cargo cache for both steps. Verify the installation receipt as described below. Set `LICENSES` to `$PACKAGE/Contents/Resources/kithrail/licenses` on macOS or `$PACKAGE/share/kithrail/licenses` on Linux. Reconstruct the notices and compare the installed files byte for byte.
+
+```sh
+python3 -IB scripts/rust_notices.py --extra-notice-cache "$NOTICE_CACHE" \
+  --require-all-archives --require-upstream --check "$LICENSES"
+```
+
+Read `separate_review` in the [notice report](THIRD_PARTY.md#rust-notice-inventory) before redistribution. A successful comparison can still leave declarations requiring review.
+
 ## Verify a private Core package before launch
 
 Run the [receipt checker](../scripts/verify_bundle.py) from an independently trusted checkout matching the release version. It reads regular files on macOS or Linux without executing package code. Use a new, empty private working directory, an unmodified source export with no Git metadata or build output, and a stable copy of the package. Keep the receipt outside both trees.

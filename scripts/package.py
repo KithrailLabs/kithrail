@@ -254,30 +254,26 @@ def copy_reference_files(data):
             rewrite_guide_links(data, pathname, revision)
 
 
-def notices(src, data, arch):
+def notices(src, data, arch, args):
+    import notice_sources
+    from rust_notices import LOCKS, cargo_home, collect
+    content, report = collect(src, cargo_home(), extra_cache=args.extra_notice_cache,
+                              require_all=args.require_all_archives)
+    supplement = notice_sources.render(ROOT, report, args.extra_notice_cache, strict=args.require_upstream)
     out = data / "licenses"
     out.mkdir(exist_ok=True, parents=True)
-    selected=set()
-    for name, path in [("runtime",src),("models",src/"workers/inference")]:
-        copy(path/"Cargo.lock",out/(name+"-Cargo.lock"))
-        selected.update(n+"-"+v for n,v in re.findall(r'name = "([^"]+)"\nversion = "([^"]+)"', (path/"Cargo.lock").read_text()))
-    registry = Path(os.environ.get("CARGO_HOME",Path.home()/".cargo"))/"registry/src"
-    licenses = {}
-    for tree in [*registry.glob("*/"), src/"crates/core/vendor"]:
-        for package in tree.glob("*/"):
-            if package.name not in selected:
-                continue
-            for item in package.iterdir():
-                if not item.name.upper().startswith(("COPYING", "LICENSE", "LICENCE", "NOTICE")):
-                    continue
-                if (not item.is_symlink() and item.is_file() and item.stat().st_size <= 512*1024
-                        and item.suffix.lower() not in (".rs", ".py", ".toml")):
-                    licenses.setdefault(item.read_bytes(),set()).add(package.name + " " + item.name)
-    # Preserve the actual license text including package-specific notices.
-    with (out/"rust-dependencies.txt").open("wb") as stream:
-        for text,names in sorted(licenses.items(),key=lambda kv:sorted(kv[1])):
-            stream.write(("\n"+"\n".join(sorted(names))+"\n\n").encode())
-            stream.write(text+b"\n")
+    for label, filename in LOCKS.items():
+        copy(src / filename, out / (label + "-Cargo.lock"))
+    (out / "rust-dependencies.txt").write_bytes(content)
+    (out / "rust-upstream.txt").write_bytes(supplement)
+    print(f"Rust notices from {report['archives']} of {report['packages']} locked archives. "
+          f"{len(report['without_notice'])} archives have no selected notice text.", flush=True)
+    if report["missing"]:
+        print("Incomplete archive inventory. Run scripts/rust_notices.py for the missing packages.",
+              file=sys.stderr, flush=True)
+    print(f"Included {report['upstream_texts']} upstream texts. "
+          f"{len(report['upstream_missing'])} unavailable. "
+          f"{len(report['separate_review'])} package declarations require separate review.", flush=True)
     copy_reference_files(data)
     from build_guest import SUMS, VERSION as alpine
     images = [f"alpine-virt-{alpine}-{arch}.iso", f"alpine-minirootfs-{alpine}-{arch}.tar.gz"]
@@ -488,7 +484,7 @@ def assemble(args, scratch):
     if actual!=args.backend:raise RuntimeError("Worker backend does not match requested package")
     (data/"local-backend").write_text(actual+"\n")
     add_model(args,app_bin,data,scratch)
-    notices(src,data,args.arch)
+    notices(src, data, args.arch, args)
     if not args.stock_inference:
         lookup_notices(worker,data)
     if args.linux_kit:
@@ -512,6 +508,8 @@ def main():
     parser.add_argument("--offline",action="store_true",help="Use cached dependencies, appliance archives and supplied weights")
     parser.add_argument("--identity",default="-",help="macOS signing identity. Local ad hoc signature by default.")
     from devkit import layer_options, resolve_layer_options
+    import rust_notices
+    rust_notices.options(parser)
     layer_options(parser)
     cached_tools_option(parser)
     parser.add_argument("--minimal-image",action="store_true",help="Omit the offline Rust, Python, Git, Bash and Make tool layer")

@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import gzip
 from devkit import layer_options, resolve_layer_options
+import rust_notices
 from package import ROOT, VERSION, add_guest, add_model, cached_tools_option, copy, frontend_packages, linux_kit, lookup_notices, notices, sha
 
 ARCH="x86_64"
@@ -131,6 +132,7 @@ def main():
     parser.add_argument("--stock-inference",action="store_true",help="The supplied worker uses the unmodified upstream token lookup")
     parser.add_argument("--minimal-image",action="store_true")
     layer_options(parser)
+    rust_notices.options(parser)
     cached_tools_option(parser)
     group=parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--weights",type=Path)
@@ -164,7 +166,7 @@ def main():
         add_model(args,args.native_bin.resolve(strict=True),data,scratch)
         env=dict(os.environ,TMPDIR=str(scratch))
         add_guest(args,guest,data,scratch,cache,env,ARCH)
-        notices(ROOT,data,ARCH)
+        notices(ROOT, data, ARCH, args)
         if not args.stock_inference:
             lookup_notices(ROOT/"workers/inference",data,mac=False)
         if args.desktop:

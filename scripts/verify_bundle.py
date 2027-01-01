@@ -36,7 +36,8 @@ TOOL_LICENSES = {name + "/" + filename for name in ("cargo", "rust-std", "rustc"
                  for filename in ("LICENSE-APACHE", "LICENSE-MIT")} | {
     "cargo/LICENSE-THIRD-PARTY", "rust-std/COPYRIGHT", "rustc/COPYRIGHT"}
 LINUX_HOST = {"install-host.py", "kithrail-guest.socket", "kithrail-guest@.service", "kithraild.service"}
-LICENSES = {"runtime-Cargo.lock", "models-Cargo.lock", "rust-dependencies.txt", "guest-sources.json"}
+LICENSES = {"runtime-Cargo.lock", "models-Cargo.lock", "rust-dependencies.txt", "rust-upstream.txt",
+            "guest-sources.json"}
 SOURCE_LOCKS = {
     "catalog.json": "crates/inference/catalog.json",
     "licenses/runtime-Cargo.lock": "Cargo.lock",

@@ -83,14 +83,18 @@ pub enum Account {
         project: String,
         #[arg(long)]
         spec: String,
-        /// Exact fingerprint returned by account models.
-        #[arg(long, conflicts_with = "model", required_unless_present = "model")]
+        /// Exact fingerprint from account models. Also required with --model for included Cursor calls.
+        #[arg(long, required_unless_present = "model")]
         catalog: Option<String>,
         #[arg(long, required_unless_present = "catalog")]
         model: Option<String>,
         /// Also allow supported reviewers to receive project screenshots.
         #[arg(long, conflicts_with = "roles")]
         screenshots: bool,
+        /// Allow the selected models to use included calls to suggest idle
+        /// improvements for this project. Omit to remove this permission.
+        #[arg(long, conflicts_with = "roles")]
+        discover: bool,
         // Old scripts explicitly constrained what data could be sent.
         #[arg(long="role", hide=true, value_delimiter=',', value_parser=["plan","implement","review","assist","visual"])]
         roles: Vec<String>,
@@ -103,7 +107,8 @@ pub enum Account {
         #[arg(long)]
         before: Option<u64>,
     },
-    /// Allow included usage only on an account with chargeable overages disabled.
+    /// Set the shared window for ALL existing assignments on this account.
+    /// Review 'account show' first. Chargeable overages must be disabled.
     Included {
         #[arg(value_parser=["codex","claude","cursor"])]
         provider: String,
@@ -162,17 +167,27 @@ impl Account {
                 model,
                 roles,
                 screenshots,
+                discover,
             } => {
                 ensure!(
                     kithrail_core::valid_hash(&spec)
                         && catalog.as_deref().is_none_or(kithrail_core::valid_hash),
                     "use the full project specification and catalog fingerprints"
                 );
+                ensure!(
+                    provider == "cursor" || catalog.is_none() || model.is_none(),
+                    "only Cursor uses a catalog fingerprint to bind one model to the reviewed account"
+                );
+                ensure!(
+                    model.as_ref().is_none_or(|model| !model.trim().is_empty()),
+                    "an empty model cannot select all models"
+                );
                 Ok(json!({
                     "op":"setup_provider", "project":project,
                     "options": {"source":{"provider":provider, "account":account},
                                 "model":model.unwrap_or_default(), "approved_catalog":catalog,
-                                "approved_spec":spec, "skills":roles,"screenshots":screenshots}
+                                "approved_spec":spec, "skills":roles,"screenshots":screenshots,
+                                "discover":discover}
                 }))
             }
             Self::History { account, before } => {
@@ -299,7 +314,41 @@ mod tests {
     }
 
     #[test]
-    fn choose_only_one_of_catalog_or_model_and_keep_spending_separate() -> Result<()> {
+    fn suggestions_need_an_explicit_assign_flag_and_never_grant_a_budget() -> Result<()> {
+        let spec = "b".repeat(64);
+        let request = |args: &[&str]| -> Result<Value> {
+            Commands::try_parse_from(
+                [
+                    "test",
+                    "assign",
+                    "codex",
+                    "codex-included",
+                    "project",
+                    "--spec",
+                    &spec,
+                    "--model",
+                    "fixture",
+                ]
+                .into_iter()
+                .chain(args.iter().copied()),
+            )?
+            .account
+            .request()
+        };
+        assert_eq!(request(&[])?["options"]["discover"], false);
+        let body = request(&["--discover"])?;
+        let opts: kithrail_runtime::ProviderSetup =
+            serde_json::from_value(body["options"].clone())?;
+        assert!(opts.discover && opts.skills.is_empty());
+        assert!(
+            opts.approved_renewal.is_none() && opts.included_limit == 0 && !opts.overages_disabled
+        );
+        assert!(request(&["--discover", "--role", "plan"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn chosen_cursor_model_can_pin_the_owner_and_cannot_authorize_spending() -> Result<()> {
         let project = "a".repeat(64);
         let spec = "b".repeat(64);
         let selected = "c".repeat(64);
@@ -324,7 +373,10 @@ mod tests {
         };
         assert!(request(&[]).is_err());
         assert!(request(&["--catalog", "all"]).is_err());
-        assert!(request(&["--catalog", &selected, "--model", "test"]).is_err());
+        assert!(request(&["--catalog", &selected, "--model", ""]).is_err());
+        let pinned = request(&["--catalog", &selected, "--model", "test"])?;
+        assert_eq!(pinned["options"]["approved_catalog"], selected);
+        assert_eq!(pinned["options"]["model"], "test");
         for (args, single) in [
             (["--catalog", selected.as_str()], false),
             (["--model", "test"], true),

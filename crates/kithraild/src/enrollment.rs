@@ -5,6 +5,8 @@ use anyhow::Context;
 use kithrail_core::{Device, Grant, Role, now, valid_hash};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod guest;
+
 #[derive(clap::Args)]
 pub struct Invite {
     project: String,
@@ -156,6 +158,10 @@ pub struct Enroll {
 impl Enroll {
     pub fn request(self, dir: &Path) -> Result<Value> {
         let state = status(dir, &self.project)?;
+        self.request_from_status(&state)
+    }
+
+    fn request_from_status(self, state: &Value) -> Result<Value> {
         ensure!(
             state["spec_hash"] == self.spec,
             "project changed or incorrect hash. Review scope again"
@@ -283,5 +289,51 @@ impl Enroll {
         request["team"] = json!(workers);
         request["while_active"] = json!(self.while_active);
         Ok(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recommended_team_requires_explicit_allowance_for_missing_weights() -> Result<()> {
+        let spec = ProjectSpec::observe("Hub", "Local team");
+        let hash = kithrail_core::digest(&spec);
+        let models = catalog()?;
+        let missing = models.iter().find(|m| m.name == "qwen3-0.6b-q8").unwrap();
+        let cached = models.iter().find(|m| m.name != missing.name).unwrap();
+        let needed = missing.bytes.div_ceil(1 << 20);
+        let state = json!({
+            "spec_hash":hash, "view":{"spec":spec}, "installed":[cached.name],
+            "catalog":models, "local_team":{"problem":null, "picks":[
+                {"model":cached.name}, {"model":missing.name}
+            ]}
+        });
+        let request = |limit: Option<u64>| -> Result<Value> {
+            let mut args = vec!["kithraild", "enroll", "project", "--spec", &hash, "--team"];
+            let amount = limit.map(|mib| mib.to_string());
+            if let Some(amount) = &amount {
+                args.extend(["--download-mib", amount.as_str()]);
+            }
+            let Commands::Enroll(enroll) = Args::try_parse_from(args)?.command else {
+                unreachable!()
+            };
+            enroll.request_from_status(&state)
+        };
+        for limit in [None, Some(needed - 1)] {
+            let error = request(limit).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("one-time allowance of {needed} MiB"))
+            );
+        }
+        // Inspect the request only. No installer or model worker is started.
+        let approved = request(Some(needed))?;
+        assert_eq!(approved["op"], "setup_team");
+        assert_eq!(approved["team"][0]["quota_mib"], 0);
+        assert_eq!(approved["team"][1]["quota_mib"], needed);
+        Ok(())
     }
 }

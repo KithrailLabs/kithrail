@@ -7,14 +7,14 @@ pub(super) struct Concurrency {
     /// Maximum jobs on this computer, including validation without a provider.
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=16))]
     total: Option<u8>,
-    /// Maximum active Codex agents across all projects.
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=16))]
+    /// Maximum active Codex agents across projects. Zero lets existing jobs finish and blocks new ones.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=16))]
     codex: Option<u8>,
-    /// Maximum active Claude agents across all accounts and projects.
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=16))]
+    /// Maximum active Claude agents across accounts and projects. Zero pauses new jobs.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=16))]
     claude: Option<u8>,
-    /// Maximum active Cursor agents across all accounts and projects.
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=16))]
+    /// Maximum active Cursor agents across accounts and projects. Zero pauses new jobs.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=16))]
     cursor: Option<u8>,
     /// Maximum local agents, subject to available memory and other device limits.
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=16))]

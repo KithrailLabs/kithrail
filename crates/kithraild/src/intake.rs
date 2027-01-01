@@ -8,6 +8,9 @@ pub(super) struct Scope {
     /// Project repository name, for example "kithrail". Omit for reviews alone.
     #[arg(long)]
     repository: Option<String>,
+    /// Hold each new issue on this publisher until matching payment terms are authorized.
+    #[arg(long, requires = "repository", value_parser = ["reward", "funded"])]
+    hold: Option<String>,
     /// "labelled" requires the kithrail label. "open" admits public submissions.
     #[arg(long, value_parser = ["labelled", "collaborators", "open"], default_value = "labelled")]
     selection: String,
@@ -26,6 +29,9 @@ impl Scope {
             "request":{"repository":self.repository,"selection":self.selection,
                 "limit":self.limit,"follow_ups":self.follow_ups}
         });
+        if let Some(mode) = self.hold {
+            message["request"]["issue_hold"] = json!(mode);
+        }
         if let Some(approval) = approval {
             message["op"] = json!("enable_intake");
             message["approval"] = json!(approval);
@@ -82,5 +88,45 @@ impl Intake {
                 json!({"op":"disable_intake","project":project,"revision":revision})
             }
         }
+    }
+}
+
+#[test]
+fn payment_terms_require_an_issue_source_and_apply_to_both_steps() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Test {
+        #[command(subcommand)]
+        intake: Intake,
+    }
+    let parse = |args: &[&str]| Test::try_parse_from(args.iter().copied());
+    let ordinary = parse(&["cli", "inspect", "project", "--follow-ups"]).unwrap();
+    assert!(
+        ordinary.intake.request()["request"]
+            .get("issue_hold")
+            .is_none()
+    );
+    assert!(parse(&["cli", "inspect", "project", "--hold", "reward"]).is_err());
+    for mode in ["personal", "volunteer", "funded", "reward"] {
+        let mut args = vec![
+            "cli",
+            "inspect",
+            "project",
+            "--repository",
+            "repo",
+            "--hold",
+            mode,
+        ];
+        if matches!(mode, "personal" | "volunteer") {
+            assert!(parse(&args).is_err());
+            continue;
+        }
+        let inspect = parse(&args).unwrap().intake.request();
+        args[1] = "enable";
+        args.extend(["--approval", "confirmed"]);
+        let enable = parse(&args).unwrap().intake.request();
+        assert_eq!(inspect["request"]["issue_hold"], mode);
+        assert_eq!(inspect["request"], enable["request"]);
+        assert_eq!(enable["approval"], "confirmed");
     }
 }

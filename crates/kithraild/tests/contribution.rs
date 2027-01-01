@@ -63,12 +63,14 @@ fn create(db: &Store, block: bool, peer: Option<&Store>) -> Result<(Id, Id)> {
     let mut agents = Vec::new();
     for i in 0..3 {
         let agent = Agent {
+            generation: None,
             weight_license: None,
             node: db.identity().id(),
             provider: "local".into(),
             model: format!("private-model-{i}"),
             family: "local".into(),
             profile: Profile {
+                personality: None,
                 name: format!("Private Observer{i}"),
                 presentation: "neutral".into(),
                 avatar: Avatar::default(),

@@ -7,6 +7,37 @@ use serde_json::{Value, json};
 pub(super) enum Action {
     /// Inspect consent, cumulative download reservations, results and signed project reports.
     Show { project: String },
+    /// Queue one private six-case CPU test of a connected model for the next idle period.
+    /// Use the binding and retest revision from model-trials show. Never downloads or shares weights.
+    Retest {
+        project: String,
+        #[arg(long)]
+        binding: String,
+        #[arg(long, value_parser = ["implement", "plan", "review", "classify", "assist", "geometry"])]
+        skill: String,
+        #[arg(long)]
+        expected: String,
+    },
+    /// Cancel the current pending or running private test on this computer.
+    CancelRetest {
+        project: String,
+        #[arg(long)]
+        expected: String,
+    },
+    /// Require a passing local CPU test for local reviews of this project. Other work stays eligible.
+    ReviewPolicy {
+        project: String,
+        #[arg(long,required=true,action=clap::ArgAction::Set)]
+        require_pass: bool,
+        #[arg(long)]
+        expected: String,
+    },
+    /// Require both the private CPU screen and the seven-change review exercise.
+    RequireBothReviewTests {
+        project: String,
+        #[arg(long)]
+        expected: String,
+    },
     /// Ask a set of trusted operators to retest a signed comparison. Never grants compute.
     Request {
         project: String,
@@ -77,6 +108,28 @@ impl Action {
     pub(super) fn request(self) -> Value {
         match self {
             Self::Show { project } => json!({"op":"model_trials","project":project}),
+            Self::Retest {
+                project,
+                binding,
+                skill,
+                expected,
+            } => json!({"op":"retest_local","project":project,"expected":expected,
+                    "test":{"action":"queue","binding":binding,"skill":skill}}),
+            Self::CancelRetest { project, expected } => {
+                json!({"op":"retest_local","project":project,"expected":expected,"test":{"action":"cancel"}})
+            }
+            Self::RequireBothReviewTests { project, expected } => {
+                json!({"op":"retest_local","project":project,"expected":expected,
+                "test":{"action":"require_both_review_tests"}})
+            }
+            Self::ReviewPolicy {
+                project,
+                require_pass,
+                expected,
+            } => {
+                json!({"op":"retest_local","project":project,"expected":expected,
+                    "test":{"action":"require_review_test","required":require_pass}})
+            }
             Self::Request {
                 project,
                 object,
@@ -138,6 +191,67 @@ mod tests {
     struct Args {
         #[command(subcommand)]
         action: Action,
+    }
+    #[test]
+    fn private_test_has_no_prompt_or_download_arguments() {
+        let mut args = vec![
+            "test",
+            "retest",
+            "project",
+            "--expected",
+            "revision",
+            "--binding",
+            "cpu",
+            "--skill",
+            "review",
+        ];
+        let request = Args::try_parse_from(&args).unwrap().action.request();
+        assert_eq!(
+            request,
+            json!({"op":"retest_local","project":"project","expected":"revision",
+            "test":{"action":"queue","binding":"cpu","skill":"review"}})
+        );
+        assert!(serde_json::from_value::<kithrail_runtime::Control>(request).is_ok());
+        args[8] = "prompt";
+        assert!(Args::try_parse_from(&args).is_err());
+        args.truncate(5);
+        assert!(Args::try_parse_from(&args).is_err());
+        args[1] = "cancel-retest";
+        let cancel = Args::try_parse_from(&args).unwrap().action.request();
+        assert_eq!(cancel["test"], json!({"action":"cancel"}));
+        assert!(serde_json::from_value::<kithrail_runtime::Control>(cancel).is_ok());
+    }
+    #[test]
+    fn local_review_setting_needs_explicit_boolean_and_revision() {
+        let strict = Args::try_parse_from([
+            "test",
+            "require-both-review-tests",
+            "project",
+            "--expected",
+            "revision",
+        ])
+        .unwrap()
+        .action
+        .request();
+        assert_eq!(
+            strict["test"],
+            json!({"action":"require_both_review_tests"})
+        );
+        assert!(serde_json::from_value::<kithrail_runtime::Control>(strict).is_ok());
+        let mut args = vec!["test", "review-policy", "project", "--expected", "revision"];
+        assert!(Args::try_parse_from(&args).is_err());
+        args.extend(["--require-pass", "true"]);
+        for value in ["true", "false"] {
+            args[6] = value;
+            let request = Args::try_parse_from(&args).unwrap().action.request();
+            assert_eq!(
+                request["test"],
+                json!({"action":"require_review_test","required":value=="true"})
+            );
+            assert!(serde_json::from_value::<kithrail_runtime::Control>(request).is_ok());
+        }
+        args[6] = "yes";
+        assert!(Args::try_parse_from(&args).is_err());
     }
     #[test]
     fn every_optional_grant_is_independent_and_off_by_default() {

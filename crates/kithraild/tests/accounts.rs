@@ -234,6 +234,7 @@ fn private_allowances_and_offline_restore() -> Result<()> {
         kithrail_identity::Identity::from_recovery(&key)?,
     )?;
     assert!(db.local::<Value>("settings")?.is_none());
+    assert!(db.local::<Value>("network/desktop-start/v1")?.is_none());
     assert!(
         db.local::<Value>("account-authorization/codex-included")?
             .is_none()

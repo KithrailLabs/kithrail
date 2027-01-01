@@ -63,6 +63,8 @@ pub(super) fn check(
     ensure!(copied == len, "backup changed during verification");
     let db = Store::open_backup(&path, who)?;
     db.prepare_restore()?;
+    // A backup cannot authorize the desktop to start a new peer listener.
+    db.remove_local(crate::desktop_network::KEY)?;
     let projects = db.projects()?;
     let info = json!({"projects":projects,"device":db.identity().id(),"execution":"disabled",
         "requires_enrollment":true,"verified":true,"installed":install,"bytes":len});

@@ -5,15 +5,23 @@ use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 mod accounts;
+mod adoption;
 mod concurrency;
 mod connect;
 mod contribution;
+mod cursor_auth;
+mod desktop_network;
 mod enrollment;
+mod farm;
 mod focus;
 mod intake;
+mod maintenance;
 mod model_trials;
 mod objective;
+mod public_work;
 mod recovery;
+mod rewards;
+mod supervise;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use kithrail_core::{Priority, ProjectSpec, valid_name};
@@ -301,12 +309,66 @@ enum Volunteer {
 }
 #[derive(Subcommand)]
 enum Commands {
+    /// Inspect or change node-wide power and peer payload budgets.
+    Resources {
+        /// Revision reported by resources. Required for a change.
+        #[arg(long)]
+        expected: Option<String>,
+        /// Conservative maximum wall power for the whole computer.
+        #[arg(long, requires = "daily_wh", conflicts_with = "no_power_limit")]
+        watts: Option<u32>,
+        /// Maximum prepaid watt-hours per UTC day.
+        #[arg(long, requires = "watts")]
+        daily_wh: Option<u32>,
+        #[arg(long)]
+        no_power_limit: bool,
+        /// Aggregate inbound and outbound synchronization payloads.
+        #[arg(long, conflicts_with = "no_transfer_limit")]
+        peer_mib_per_minute: Option<u32>,
+        #[arg(long)]
+        no_transfer_limit: bool,
+    },
+    /// Inspect, pause, resume or permanently retire a local agent across all projects.
+    Agent {
+        project: String,
+        agent: String,
+        #[arg(long,default_value="inspect",value_parser=["inspect","pause","resume","retire"])]
+        action: String,
+        /// Required for changes. Copy the revision from this agent's inspected state.
+        #[arg(long)]
+        expected: Option<String>,
+    },
+    /// Inspect local hardware and review a replacement host.
+    Machine {
+        /// Confirm the inspected replacement without restoring old authorizations.
+        #[arg(long, conflicts_with = "track_volume")]
+        confirm: Option<String>,
+        /// Enable or disable a keyed comparison of the boot volume UUID when supported.
+        #[arg(long,action=clap::ArgAction::Set,requires="expected")]
+        track_volume: Option<bool>,
+        /// Revision from this device's most recent machine report.
+        #[arg(long, requires = "track_volume")]
+        expected: Option<String>,
+    },
     /// Check the evidence and next steps for an objective. Defaults to the most recent one.
     Outcome {
         project: String,
         objective: Option<String>,
         #[arg(long)]
         after: Option<String>,
+    },
+    /// Catch up on changes across authorized projects. No network or provider calls.
+    Recap {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        include_read: bool,
+        /// Use the exact next cursor from the previous page.
+        #[arg(long)]
+        after: Option<String>,
+        /// Mark only the displayed page seen locally, using its revision hash.
+        #[arg(long)]
+        mark_seen: Option<String>,
     },
     /// Ask for a project review of a failure record, suspending any technical credit.
     ChallengeFinding {
@@ -361,6 +423,31 @@ enum Commands {
         #[command(subcommand)]
         action: contribution::Action,
     },
+    /// Grant or use narrow read-only supervision and an optional emergency stop.
+    Supervise {
+        #[command(subcommand)]
+        action: supervise::Action,
+    },
+    /// Manage this device's browser-created Cursor SDK key without enabling work.
+    CursorAuth {
+        #[command(subcommand)]
+        action: cursor_auth::Action,
+    },
+    /// Opt in to private testnet rewards or revoke local pairing. Never accepts a secret.
+    Rewards {
+        #[command(subcommand)]
+        action: rewards::Action,
+    },
+    /// Local, revocable dispatch for project-scoped private testnet opportunities.
+    Farm {
+        #[command(subcommand)]
+        action: farm::Action,
+    },
+    /// Manage opt-in pickup of signed public tasks from approved project owners.
+    PublicWork {
+        #[command(subcommand)]
+        action: public_work::Action,
+    },
     /// Generate a device identity and create an encrypted empty organization store.
     Init,
     /// Stay in the foreground. Dashboard clients can detach and reconnect.
@@ -369,11 +456,18 @@ enum Commands {
         port: u16,
         #[arg(long)]
         relay: Option<String>,
-        #[arg(long)]
+        #[arg(long, group = "service_transport")]
         offline: bool,
         /// Restrict peer connectivity to this computer for local tests.
         #[arg(long, conflicts_with_all=["offline","relay"])]
         loopback: bool,
+        // The dashboard may reconnect, but cannot select new network settings.
+        #[arg(long, hide = true, group = "service_transport", conflicts_with_all=["offline","loopback","relay","port","handoff"])]
+        resume_network: bool,
+        /// Supervise an existing keyring profile only. Specify --home and
+        /// either --offline or --resume-network. Never create a new profile.
+        #[arg(long, requires="service_transport", conflicts_with_all=["loopback","relay","port","handoff"])]
+        existing_profile: bool,
         // Private handshake with a matching desktop. Read the existing key
         // before stopping the old process, without passing it between them.
         #[arg(long, hide = true, conflicts_with_all=["loopback","relay","port"])]
@@ -418,6 +512,14 @@ enum Commands {
     },
     /// Preview committed checkouts or connect the reviewed project in proposal mode.
     ConnectProject(connect::Connect),
+    /// Preview the node-wide guest limits needed for this project.
+    /// Confirm only on a paused node. Does not enable work or downloads.
+    FitGuest {
+        project: String,
+        /// Approval hash from the reviewed preview.
+        #[arg(long)]
+        expected: Option<String>,
+    },
     Create {
         #[arg(long)]
         spec: Option<PathBuf>,
@@ -449,6 +551,11 @@ enum Commands {
     Intake {
         #[command(subcommand)]
         action: intake::Intake,
+    },
+    /// Authorize a finite number of optional maintenance suggestions after adoption.
+    Maintenance {
+        #[command(subcommand)]
+        action: maintenance::Maintenance,
     },
     Configure {
         file: PathBuf,
@@ -533,6 +640,14 @@ enum Commands {
         candidate: String,
         repo: String,
         output: PathBuf,
+    },
+    /// Inspect an already committed proposal, or record it after checking the preview.
+    Adoption {
+        project: String,
+        candidate: String,
+        /// Approval from the inspected commits. Omit to preview without recording.
+        #[arg(long)]
+        approval: Option<String>,
     },
     /// Write a current approved document to a new private plain text file.
     Document {
@@ -663,8 +778,7 @@ fn private_home(path: &Path) -> Result<PathBuf> {
         }
         kithrail_windows::create_dir(path)?;
     }
-    kithrail_windows::check_private(path, true)?;
-    Ok(path.canonicalize()?)
+    checked_home(path)
 }
 #[cfg(unix)]
 fn private_home(path: &Path) -> Result<PathBuf> {
@@ -675,12 +789,46 @@ fn private_home(path: &Path) -> Result<PathBuf> {
             .mode(0o700)
             .create(path)?;
     }
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
-        "Kithrail home must be a private, owner-only directory (0700)"
-    );
+    checked_home(path)
+}
+fn checked_home(path: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    kithrail_windows::check_private(path, true)?;
+    #[cfg(unix)]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        ensure!(
+            meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+            "Kithrail home must be a private, owner-only directory (0700)"
+        );
+    }
     Ok(path.canonicalize()?)
+}
+
+// A missing profile can indicate a planned move or removal. Stop cleanly
+// before creating a directory, lock, device key, network endpoint or store.
+fn service_home(path: &Path) -> Result<Option<PathBuf>> {
+    ensure!(path.is_absolute(), "absolute Kithrail home required");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let dir = checked_home(path)?;
+    #[cfg(unix)]
+    ensure!(dir == path, "use the resolved service profile path");
+    let meta = match dir.join("organization.sqlite").symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    ensure!(
+        meta.is_file() && meta.len() >= 4096,
+        "expected an existing encrypted Kithrail profile"
+    );
+    #[cfg(unix)]
+    ensure!(
+        meta.uid() == unsafe { libc::geteuid() } && meta.nlink() == 1 && meta.mode() & 0o022 == 0,
+        "unexpected Kithrail database ownership, links or permissions"
+    );
+    Ok(Some(dir))
 }
 fn write_key(path: &Path, who: &Identity) -> Result<()> {
     kithrail_store::save_private(path, who.recovery().as_bytes())?;
@@ -734,6 +882,20 @@ fn lock(dir: &Path) -> Result<File> {
         .context("a daemon is already running in this installation")?;
     Ok(guard)
 }
+fn serving_lock(dir: &Path, existing_profile: bool) -> Result<Option<File>> {
+    match lock(dir) {
+        Err(error)
+            if existing_profile
+                && matches!(
+                    error.downcast_ref::<std::fs::TryLockError>(),
+                    Some(std::fs::TryLockError::WouldBlock)
+                ) =>
+        {
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
 fn print_json(data: &Value) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer_pretty(&mut stdout, data)?;
@@ -763,9 +925,31 @@ fn read_json(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
+impl Args {
+    fn check_service(&self) -> Result<()> {
+        // Global options before the subcommand aren't visible while clap
+        // validates local requires/conflicts. Inspect both spellings here,
+        // before selecting a default profile or accessing credentials.
+        if matches!(
+            &self.command,
+            Commands::Serve {
+                existing_profile: true,
+                ..
+            }
+        ) {
+            ensure!(
+                self.home.as_deref().is_some_and(Path::is_absolute) && self.key_file.is_none(),
+                "a supervised node requires an absolute --home and the operating system keyring"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    args.check_service()?;
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -791,6 +975,14 @@ async fn main() -> Result<()> {
             objective,
             after,
         } => json!({"op":"outcome","project":project,"objective":objective,"after":after}),
+        Commands::Recap {
+            project,
+            include_read,
+            after,
+            mark_seen,
+        } => json!({
+            "op":"recap","project":project,"include_read":include_read,"after":after,"mark_seen":mark_seen
+        }),
         Commands::ChallengeFinding {
             project,
             record,
@@ -846,6 +1038,57 @@ async fn main() -> Result<()> {
             Volunteer::End => json!({"op":"end_offer"}),
         },
         Commands::Contribution { action } => return print_json(&action.execute(&dir)?),
+        Commands::Supervise { action } => return print_json(&action.execute(&dir)?),
+        Commands::CursorAuth { action } => action.request()?,
+        Commands::Rewards { action } => return print_json(&action.execute(&dir)?),
+        Commands::Farm { action } => return print_json(&action.execute(&dir)?),
+        Commands::PublicWork { action } => return print_json(&action.execute(&dir)?),
+        Commands::Resources {
+            expected,
+            watts,
+            daily_wh,
+            no_power_limit,
+            peer_mib_per_minute,
+            no_transfer_limit,
+        } => {
+            let current = rpc(&dir, &json!({"op":"physical_limits"}))?;
+            if watts.is_none()
+                && !no_power_limit
+                && peer_mib_per_minute.is_none()
+                && !no_transfer_limit
+            {
+                return print_json(&current);
+            }
+            let mut limits: kithrail_store::PhysicalLimits =
+                serde_json::from_value(current["limits"].clone())?;
+            if let (Some(watts), Some(daily_wh)) = (watts, daily_wh) {
+                limits.power = Some(kithrail_store::EnergyPlan { watts, daily_wh });
+            } else if no_power_limit {
+                limits.power = None;
+            }
+            if peer_mib_per_minute.is_some() || no_transfer_limit {
+                limits.peer_mib_per_minute = peer_mib_per_minute;
+            }
+            json!({"op":"physical_limits","expected":expected.context("inspect resources and include --expected")?,"limits":limits})
+        }
+        Commands::Agent {
+            project,
+            agent,
+            action,
+            expected,
+        } => {
+            json!({"op":"agent","project":project,"agent":agent,"action":action,"expected":expected})
+        }
+        Commands::Machine {
+            confirm: Some(expected),
+            ..
+        } => json!({"op":"confirm_machine","expected":expected}),
+        Commands::Machine {
+            track_volume: Some(enabled),
+            expected,
+            ..
+        } => json!({"op":"track_volume","enabled":enabled,"expected":expected}),
+        Commands::Machine { .. } => json!({"op":"machine"}),
         Commands::ExportWorker { output } => {
             return print_json(&kithrail_runtime::export_worker(&absolute(&output)?)?);
         }
@@ -877,9 +1120,20 @@ async fn main() -> Result<()> {
             relay,
             offline,
             loopback,
+            resume_network,
+            existing_profile,
             handoff,
         } => {
-            let dir = private_home(&dir)?;
+            use desktop_network::Mode;
+            let dir = if existing_profile {
+                let Some(existing) = service_home(&dir)? else {
+                    tracing::warn!("Existing profile missing. Service stopped.");
+                    return Ok(());
+                };
+                existing
+            } else {
+                private_home(&dir)?
+            };
             let path = dir.join("organization.sqlite");
             let ready = if let Some(expected) = handoff {
                 ensure!(
@@ -897,16 +1151,34 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
-            let _lock = lock(&dir)?;
+            let Some(_lock) = serving_lock(&dir, existing_profile)? else {
+                tracing::warn!("Another daemon owns this profile. Service stopped.");
+                return Ok(());
+            };
+            let fresh = !existing_profile && !path.try_exists()?;
             let who = match ready {
                 Some(who) => {
                     ensure!(path.symlink_metadata()?.is_file(), "missing profile");
                     who
                 }
-                None => device(&dir, key, !path.exists())?,
+                None => device(&dir, key, fresh)?,
             };
-            let db = Store::open(path, who)?;
-            let peer = if offline {
+            let db = if existing_profile {
+                Store::open_existing(&path, who)?
+            } else {
+                Store::open(path, who)?
+            };
+            let mode = if resume_network {
+                Mode::resume(&db, fresh)?
+            } else {
+                Mode::explicit(offline, loopback, port, relay.is_some())
+            };
+            // Persist a narrower choice even if a custom bind subsequently fails.
+            if mode != Mode::Direct {
+                db.set_local(desktop_network::KEY, &mode)?;
+            }
+            let inventory = Runtime::prepare_machine(&db)?;
+            let peer = if mode == Mode::Offline || inventory.review_required() {
                 None
             } else if loopback {
                 Some(Peer::loopback(db.clone(), port).await?)
@@ -920,7 +1192,10 @@ async fn main() -> Result<()> {
                     .await?,
                 )
             };
-            let rt = Runtime::new(db, dir, peer)?;
+            if mode == Mode::Direct && peer.is_some() {
+                db.set_local(desktop_network::KEY, &mode)?;
+            }
+            let rt = Runtime::new_prepared(db, dir, peer, inventory)?;
             let stop = rt.stop.clone();
             #[cfg(unix)]
             let mut terminate =
@@ -951,6 +1226,13 @@ async fn main() -> Result<()> {
         Commands::Invite(options) => options.request()?,
         Commands::Join(options) => options.request()?,
         Commands::Scope { project } => return print_json(&enrollment::scope(&dir, &project)?),
+        Commands::FitGuest { project, expected } => {
+            return print_json(&enrollment::guest::fit(
+                &dir,
+                &project,
+                expected.as_deref(),
+            )?);
+        }
         Commands::Enroll(options) => options.request(&dir)?,
         Commands::PreviewShare {
             project,
@@ -1055,6 +1337,7 @@ async fn main() -> Result<()> {
         }
         Commands::Objective(options) => options.request(&dir)?,
         Commands::Intake { action } => action.request(),
+        Commands::Maintenance { action } => action.request(),
         Commands::Ticket { project } => json!({"op":"ticket","project":project}),
         Commands::Pair { ticket } => json!({"op":"pair","ticket":ticket}),
         Commands::Stop => json!({"op":"stop_local"}),
@@ -1066,6 +1349,18 @@ async fn main() -> Result<()> {
             output,
         } => {
             json!({"op":"save_patch","project":project,"candidate":candidate,"repo":repo,"output":absolute(&output)?})
+        }
+        Commands::Adoption {
+            project,
+            candidate,
+            approval,
+        } => {
+            return print_json(&adoption::run(
+                &project,
+                &candidate,
+                approval.as_deref(),
+                |request| rpc(&dir, request),
+            )?);
         }
         Commands::Document {
             project,
@@ -1249,4 +1544,81 @@ async fn main() -> Result<()> {
     };
     let reply = tokio::task::spawn_blocking(move || rpc(&dir, &request)).await??;
     print_json(&reply)
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+
+    #[test]
+    fn service_requires_an_explicit_peer_choice_and_rejects_conflicting_resources() {
+        let root = std::env::temp_dir().join("service-check");
+        let path = root.to_str().unwrap();
+        let base = ["kithraild", "--home", path, "serve", "--existing-profile"];
+        let parse = |extra: &[&str]| -> Result<()> {
+            Args::try_parse_from(base.into_iter().chain(extra.iter().copied()))?.check_service()
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--offline"]).is_ok());
+        assert!(parse(&["--resume-network"]).is_ok());
+        for other in [
+            "--resume-network",
+            "--key-file=other",
+            "--loopback",
+            "--relay=https://example.org",
+            "--port=45220",
+            "--handoff=another",
+        ] {
+            assert!(parse(&["--offline", other]).is_err(), "{other}");
+        }
+        let service = ["serve", "--existing-profile", "--offline"];
+        let checked =
+            |args: Vec<&str>| -> Result<()> { Args::try_parse_from(args)?.check_service() };
+        assert!(checked([&["kithraild"][..], &service, &["--home", path]].concat()).is_ok());
+        assert!(
+            checked(
+                [
+                    &["kithraild", "--home", path, "--key-file", "other"][..],
+                    &service
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+        assert!(checked([&["kithraild", "--home", "relative"][..], &service].concat()).is_err());
+        assert!(checked(vec!["kithraild", "serve"]).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_will_not_create_or_replace_a_profile_or_compete_with_a_live_node() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?.join("profile");
+        assert_eq!(service_home(&dir)?, None);
+        assert!(!dir.exists());
+        private_home(&dir)?;
+        assert_eq!(service_home(&dir)?, None);
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        let path = dir.join("organization.sqlite");
+        fs::write(&path, [])?;
+        assert!(service_home(&dir).is_err());
+        fs::remove_file(&path)?;
+        let real = dir.join("other");
+        fs::write(&real, [0; 4096])?;
+        symlink(&real, &path)?;
+        assert!(service_home(&dir).is_err());
+        fs::remove_file(&path)?;
+        fs::hard_link(&real, &path)?;
+        assert!(service_home(&dir).is_err());
+        fs::remove_file(&real)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(service_home(&dir)?.as_ref(), Some(&dir));
+        let held = lock(&dir)?;
+        assert!(serving_lock(&dir, true)?.is_none());
+        assert!(serving_lock(&dir, false).is_err());
+        drop(held);
+        assert!(serving_lock(&dir, true)?.is_some());
+        Ok(())
+    }
 }

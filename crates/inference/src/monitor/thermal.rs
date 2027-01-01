@@ -4,6 +4,8 @@ use super::{Duration, Health, Instant};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use sysinfo::Components;
 
+mod apple;
+
 const INTERVAL: Duration = Duration::from_millis(500);
 const DISCOVER_EVERY: Duration = Duration::from_secs(30);
 const DEADLINE: Duration = Duration::from_millis(700);
@@ -16,6 +18,7 @@ struct Latest {
     start: Option<Instant>,
     celsius: Option<i16>,
     detected: bool,
+    apple: Option<apple::Schedule>,
 }
 
 impl Latest {
@@ -23,10 +26,20 @@ impl Latest {
         self.start
             .and_then(|at| now.checked_duration_since(at))
             .is_some_and(|age| age < FRESH_FOR)
+            && self.apple.as_ref().is_none_or(|s| s.confirmed(now))
     }
 
     fn update(&mut self, kind: Refresh, start: Instant, elapsed: Duration, celsius: Option<i16>) {
         self.detected |= celsius.is_some();
+        if let Some(schedule) = &mut self.apple {
+            // IOHID cannot distinguish a failed service lookup from an
+            // empty machine. Require an actual timely temperature here.
+            let usable = elapsed < DEADLINE && celsius.is_some();
+            schedule.observe(kind, start, elapsed, usable);
+            self.start = usable.then_some(start);
+            self.celsius = celsius.filter(|_| usable);
+            return;
+        }
         // VMs can have no sensors. Polling zero handles cannot establish an
         // empty inventory after a late scan or recover a once-known sensor.
         let empty = !self.detected && (kind == Refresh::Discover || self.fresh(start));
@@ -61,8 +74,21 @@ fn poll(
     now: impl Fn() -> Instant,
 ) -> Option<Duration> {
     let tick = now();
-    let scan = discovered.is_none_or(|at| tick.saturating_duration_since(at) >= DISCOVER_EVERY);
-    let refresh_known = scan && discovered.is_some() && latest.lock().ok()?.detected;
+    let (scan, refresh_known) = {
+        let state = latest.lock().ok()?;
+        if let Some(schedule) = &state.apple {
+            let scan = schedule.due(tick);
+            let confirmed = schedule.confirmed(tick);
+            if !scan && !confirmed {
+                return Some(INTERVAL);
+            }
+            (scan, scan && confirmed)
+        } else {
+            let scan =
+                discovered.is_none_or(|at| tick.saturating_duration_since(at) >= DISCOVER_EVERY);
+            (scan, scan && discovered.is_some() && state.detected)
+        }
+    };
     let mut read = |kind| {
         let start = now();
         let reading = sample(kind);
@@ -127,6 +153,11 @@ impl Probe {
     }
 
     fn hardware() -> Self {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Self::start_with(Some(apple::Schedule::new(std::process::id())), || {
+                Some(apple::sampler())
+            });
+        }
         Self::start(|| {
             let mut sensors = Components::new().ok()?;
             Some(move |kind| {
@@ -152,13 +183,30 @@ impl Probe {
         F: FnOnce() -> Option<S> + Send + 'static,
         S: FnMut(Refresh) -> Option<i16> + 'static,
     {
-        let latest = Arc::new(Mutex::new(Latest::default()));
+        Self::start_with(None, open)
+    }
+
+    fn start_with<F, S>(apple: Option<apple::Schedule>, open: F) -> Self
+    where
+        F: FnOnce() -> Option<S> + Send + 'static,
+        S: FnMut(Refresh) -> Option<i16> + 'static,
+    {
+        let stagger = apple.as_ref().map(|s| s.initial_delay());
+        let latest = Arc::new(Mutex::new(Latest {
+            apple,
+            ..Latest::default()
+        }));
         let output = latest.clone();
         let (shutdown, stop) = mpsc::channel();
         // A startup failure leaves the probe pending and dispatch closed.
         let _ = std::thread::Builder::new()
             .name("kithrail-temperature".into())
             .spawn(move || {
+                if let Some(delay) = stagger
+                    && stop.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    return;
+                }
                 let Some(mut sample) = open() else { return };
                 let mut discovered = None;
                 while let Some(wait) =

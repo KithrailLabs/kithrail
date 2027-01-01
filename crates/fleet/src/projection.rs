@@ -43,10 +43,21 @@ fn name(profile: &Value, alias: &str) -> String {
     }
 }
 
-fn rank(a: &Agent) -> (u8, Option<u64>, bool) {
+// Keep evidence of an unconfirmed start local to the merge. An Unknown
+// report must never carry a project, timestamp or progress to another device.
+struct Observation {
+    agent: Agent,
+    current_start: bool,
+}
+
+fn rank(observation: &Observation) -> (u8, Option<u64>, bool) {
+    let a = &observation.agent;
     let priority = match a.state {
-        Phase::Working | Phase::Validating | Phase::Reviewing => 7,
-        Phase::Claimed => 6,
+        Phase::Working | Phase::Validating | Phase::Reviewing => 8,
+        Phase::Claimed => 7,
+        // An unexpired Start with no matching worker takes precedence over
+        // unrelated inactivity, but never over a confirmed job or reservation.
+        Phase::Unknown if observation.current_start => 6,
         Phase::Blocked => 5,
         Phase::Waiting => 4,
         // An old acceptance cannot hide a more recent attempt elsewhere.
@@ -98,7 +109,7 @@ pub fn project(snapshots: &[Value], now: u64) -> Result<Vec<Agent>, String> {
     let bindings: BTreeMap<_, _> = rows(&latest["bindings"])
         .filter_map(|b| Some((identifier(&b["agent"])?, b)))
         .collect();
-    let mut roster = BTreeMap::<String, Agent>::new();
+    let mut roster = BTreeMap::<String, Observation>::new();
     for (project, s) in views {
         let Some(summary) = rows(&latest["projects"]).find(|p| p["id"] == project) else {
             continue;
@@ -138,16 +149,19 @@ pub fn project(snapshots: &[Value], now: u64) -> Result<Vec<Agent>, String> {
             {
                 continue;
             }
-            let row = p.agent(id, b, current);
-            if roster.get(&row.id).is_none_or(|old| rank(&row) > rank(old)) {
-                roster.insert(row.id.clone(), row);
+            let observed = p.agent(id, b, current);
+            if roster
+                .get(&observed.agent.id)
+                .is_none_or(|old| rank(&observed) > rank(old))
+            {
+                roster.insert(observed.agent.id.clone(), observed);
             }
             if roster.len() > PER_NODE {
                 return Err("Core roster exceeds 128 local agents".into());
             }
         }
     }
-    Ok(roster.into_values().collect())
+    Ok(roster.into_values().map(|o| o.agent).collect())
 }
 
 struct Project<'a> {
@@ -394,18 +408,22 @@ impl<'a> Project<'a> {
         Some((phase, started))
     }
 
-    fn agent(&self, id: &str, b: &Value, current: &Value) -> Agent {
+    fn agent(&self, id: &str, b: &Value, current: &Value) -> Observation {
         let agent = &self.view["agents"][id];
         let opaque = blake3::hash(id.as_bytes()).to_hex().to_string();
-        let mut row = Agent {
-            name: name(&agent["profile"], &opaque),
-            id: opaque,
-            state: Phase::Unknown,
-            project: None,
-            updated_at: None,
-            done: None,
-            total: None,
+        let mut observed = Observation {
+            current_start: false,
+            agent: Agent {
+                name: name(&agent["profile"], &opaque),
+                id: opaque,
+                state: Phase::Unknown,
+                project: None,
+                updated_at: None,
+                done: None,
+                total: None,
+            },
         };
+        let row = &mut observed.agent;
         let fresh = |s: &Value| {
             s["time"]
                 .as_u64()
@@ -413,7 +431,7 @@ impl<'a> Project<'a> {
                 .is_some_and(|age| age < FRESH_SECONDS)
         };
         if !fresh(self.status) || !fresh(self.latest) {
-            return row;
+            return observed;
         }
         let contribution = &self.latest["contribution"];
         if self.view["paused"] == true
@@ -423,7 +441,7 @@ impl<'a> Project<'a> {
             || contribution["enabled"] == false
         {
             row.state = Phase::Paused;
-            return row;
+            return observed;
         }
         if self.summary["pending"] != 0
             || self.summary["spec_ready"] != true
@@ -433,7 +451,7 @@ impl<'a> Project<'a> {
             || !self.view["epoch"].is_u64()
             || self.status["policy"]["epoch"] != self.view["epoch"]
         {
-            return row;
+            return observed;
         }
         if self.status["enrolled"] != true
             || b["personal_blocked"] == true
@@ -443,14 +461,15 @@ impl<'a> Project<'a> {
             )
         {
             row.state = Phase::Blocked;
-            return row;
+            return observed;
         }
         let job = rows(&self.latest["jobs"])
             .find(|job| job["project"] == self.view["project"] && job["agent"] == id);
         let claim = self.claims.get(id).copied();
+        observed.current_start = claim.is_some_and(|a| a["started"] == true);
         let task = if let Some(job) = job {
             let Some((state, started)) = self.job(job, id) else {
-                return row;
+                return observed;
             };
             row.state = state;
             row.updated_at = Some(started).max(
@@ -462,11 +481,11 @@ impl<'a> Project<'a> {
         } else if contribution["provider_slots"][b["provider"].as_str().unwrap_or_default()] == 0 {
             // A zero slot limit stops new dispatch, not a job already running.
             row.state = Phase::Paused;
-            return row;
+            return observed;
         } else if let Some(a) = claim {
             // A signed Start without a matching process can survive a crash.
             if a["started"] != false {
-                return row;
+                return observed;
             }
             row.state = Phase::Claimed;
             row.updated_at = self.recorded(&a["updated"]);
@@ -487,15 +506,15 @@ impl<'a> Project<'a> {
                 Phase::Idle
             };
             let Some(&(at, a)) = self.history.get(id) else {
-                return row;
+                return observed;
             };
             row.updated_at = Some(at);
             let Some(task) = a["task"].as_str() else {
-                return row;
+                return observed;
             };
             let t = &self.view["tasks"][task];
             if self.objective(t).is_none() || a["round"] != t["round"] || t["cancelled"] != false {
-                return row;
+                return observed;
             }
             if let Some(c) = self.submission(a)
                 && self.current_candidate(c, task)
@@ -514,12 +533,12 @@ impl<'a> Project<'a> {
                         row.state = Phase::Waiting;
                     }
                 } else {
-                    return row;
+                    return observed;
                 }
             } else if self.status["states"][task] == "blocked" && a["epoch"] == self.view["epoch"] {
                 row.state = Phase::Blocked;
             } else {
-                return row;
+                return observed;
             }
             Some(task)
         };
@@ -531,7 +550,7 @@ impl<'a> Project<'a> {
             row.done = Some(*done);
             row.total = Some(*total);
         }
-        row
+        observed
     }
 }
 
@@ -723,6 +742,69 @@ mod tests {
         );
     }
 
+    fn both_orders(a: &Value, b: &Value, now: u64, expected: &Agent) {
+        for pair in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+            assert_eq!(project(&pair, now).unwrap(), std::slice::from_ref(expected));
+        }
+    }
+
+    #[test]
+    fn unconfirmed_start_outweighs_inactive_projects_only_while_current() {
+        let mut orphan = snapshot(PROJECT);
+        claim(&mut orphan, true);
+        let unknown = one(&orphan, 1001);
+        assert_eq!(unknown.state, Phase::Unknown);
+        let mut other = snapshot("other-project");
+        both_orders(&orphan, &other, 1001, &unknown);
+        for (field, value, phase) in [
+            ("available", json!(false), Phase::Blocked),
+            ("retry_at", json!(1020), Phase::Waiting),
+        ] {
+            let mut inactive = other.clone();
+            inactive["bindings"][0][field] = value;
+            assert_eq!(one(&inactive, 1001).state, phase);
+            both_orders(&orphan, &inactive, 1001, &unknown);
+        }
+        let expired = one(&orphan, 1010);
+        assert_eq!(expired.state, Phase::Idle);
+        assert!(expired.project.is_none() && expired.done.is_none() && expired.total.is_none());
+        both_orders(&orphan, &other, 1010, &expired);
+        let mut ended = live();
+        ended["jobs"] = json!([]);
+        ended["view"]["attempts"]["attempt"]["result"] = json!("result");
+        ended["view"]["candidates"] = json!({"result":candidate()});
+        ended["states"]["task"] = json!("completed");
+        ended["view"]["tasks"]["task"]["accepted"] = json!("result");
+        let completed = one(&ended, 1001);
+        assert_eq!(completed.state, Phase::Completed);
+        claim(&mut other, true);
+        both_orders(&ended, &other, 1001, &unknown);
+        both_orders(&ended, &other, 1010, &completed);
+
+        // Even an extended lease cannot keep an old dashboard current.
+        other["view"]["attempts"]["attempt"]["until"] = json!(1200);
+        ended["time"] = json!(1015);
+        both_orders(&ended, &other, 1015, &completed);
+    }
+
+    #[test]
+    fn confirmed_jobs_and_reservations_win_over_an_unconfirmed_start() {
+        let mut orphan = snapshot("other-project");
+        claim(&mut orphan, true);
+        let mut current = snapshot(PROJECT);
+        claim(&mut current, false);
+        let reserved = one(&current, 1001);
+        assert_eq!(reserved.state, Phase::Claimed);
+        both_orders(&orphan, &current, 1001, &reserved);
+        let running = live();
+        orphan["jobs"] = running["jobs"].clone();
+        both_orders(&orphan, &running, 1001, &one(&running, 1001));
+        let mut validating = running;
+        validating["jobs"][0]["progress"] = json!({"step":"Testing private draft"});
+        orphan["jobs"] = validating["jobs"].clone();
+        both_orders(&orphan, &validating, 1001, &one(&validating, 1001));
+    }
+
     #[test]
     fn renewals_never_create_progress_or_a_running_job() {
         let mut s = snapshot(PROJECT);
@@ -866,6 +948,10 @@ mod tests {
         s["view"]["candidates"]["result"]["authors"] = json!([OTHER]);
         s["view"]["agents"][OTHER] = json!({"node":OTHER});
         assert_eq!(one(&s, 1000).state, Phase::Reviewing);
+        let mut orphan = snapshot("other-project");
+        claim(&mut orphan, true);
+        orphan["jobs"] = s["jobs"].clone();
+        both_orders(&orphan, &s, 1000, &one(&s, 1000));
         s["policy"]["public_reviews"] =
             json!({"operators":{(NODE):"group",(OTHER):"group"},"excluded":[]});
         assert_eq!(one(&s, 1000).state, Phase::Unknown);

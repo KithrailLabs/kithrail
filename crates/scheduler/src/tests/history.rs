@@ -1,6 +1,6 @@
 use super::*;
 
-fn recorded() -> (View, Agent) {
+pub(super) fn recorded() -> (View, Agent) {
     let (a, _, task) = fixtures();
     let mut v = View::default();
     v.agents.insert(a.id(), a.clone());
@@ -60,6 +60,8 @@ fn recorded() -> (View, Agent) {
         rebased_from: None,
         measurement: None,
         invalidated_by: None,
+        repeated_ci: None,
+        confirmed_correction: None,
     };
     v.attempts.insert(attempt.id.clone(), attempt);
     v.candidates.insert(candidate.id.clone(), candidate);
@@ -78,6 +80,144 @@ fn vote(blocking: bool) -> Vote {
         suggestion: None,
         reruns: vec![],
     }
+}
+
+fn pool_policy(view: &mut View, peer: &Agent, local: &Agent) -> Policy {
+    view.project = digest("work");
+    view.spec = ProjectSpec::observe("Test", "Pool only active, trusted results");
+    view.epoch = 2;
+    Policy {
+        version: 1,
+        project: view.project.clone(),
+        epoch: view.epoch,
+        owner: local.node.clone(),
+        publisher: local.node.clone(),
+        previous: digest("previous"),
+        issued: 1,
+        grants: [peer, local]
+            .into_iter()
+            .map(|a| {
+                let owner = a.node == local.node;
+                (
+                    a.node.clone(),
+                    Grant {
+                        device: Device {
+                            id: a.node.clone(),
+                            endpoint: digest(&a.id()),
+                            encryption: digest(&a.node),
+                        },
+                        role: if owner { Role::Owner } else { Role::Executor },
+                        expires: if owner { 0 } else { 201 },
+                        trusted: true,
+                    },
+                )
+            })
+            .collect(),
+        history: vec![],
+        key_digest: digest("test key"),
+        allow_publish: false,
+        public_reviews: None,
+    }
+}
+
+#[test]
+fn live_bids_stop_borrowing_a_revoked_peer_but_retain_the_original_outcome() {
+    let (mut v, peer) = recorded();
+    let local = Agent {
+        node: "b".repeat(64),
+        ..peer.clone()
+    };
+    let mut policy = pool_policy(&mut v, &peer, &local);
+    let (_, capacity, mut next) = fixtures();
+    next.id = "next".into();
+    next.work.key = "next".into();
+    v.objectives.insert(
+        next.objective.clone(),
+        Objective {
+            id: next.objective.clone(),
+            title: next.work.title.clone(),
+            priority: next.priority,
+            revision: next.revision,
+            created: next.created,
+            planned: true,
+        },
+    );
+    v.tasks.insert(next.id.clone(), next);
+    let agents = [(local.clone(), capacity)];
+    let estimate = |policy: &Policy| {
+        let live = ProjectHistory::new(&v, policy, &local.node, 200);
+        let prior = live.experience(&local, None);
+        let rating = Fit::learned(&prior).implement.score;
+        let bids = live.matched_queue(&agents, 200, 0, &Map::new());
+        let bid = bids.iter().find(|b| b.task == "next").unwrap();
+        (prior.version.attempts, rating, bid.score)
+    };
+    let connected = estimate(&policy);
+    assert_eq!(connected.0, 1);
+    policy.grants.remove(&peer.node);
+    let after = estimate(&policy);
+    assert_eq!(after.0, 0);
+    assert!(after.1 > connected.1 && after.2 > connected.2);
+    let live = ProjectHistory::new(&v, &policy, &local.node, 200);
+    assert_eq!(live.experience(&peer, None).personal.rejected, 1);
+    assert_eq!(experience(&v, &local, None).version.rejected, 1);
+    assert_eq!(v.attempts.len(), 1);
+}
+
+#[test]
+fn shared_review_priors_require_current_policy_and_eligible_sources() {
+    let (mut v, author) = recorded();
+    let peer = Agent {
+        node: "c".repeat(64),
+        ..author.clone()
+    };
+    let local = Agent {
+        node: "b".repeat(64),
+        model: "other".into(),
+        ..author.clone()
+    };
+    let policy = pool_policy(&mut v, &peer, &local);
+    v.agents.insert(peer.id(), peer.clone());
+    let c = v.candidates.get_mut("c").unwrap();
+    c.checks[0].passed = true;
+    c.published = true;
+    c.reviews.insert(
+        peer.id(),
+        Vote {
+            reviewer: peer.id(),
+            approve: true,
+            ..vote(false)
+        },
+    );
+    let pooled = |v: &View, p: &Policy, at| {
+        ProjectHistory::new(v, p, &local.node, at)
+            .experience(&local, Some("rust"))
+            .family
+            .accurate
+    };
+    assert_eq!(pooled(&v, &policy, 200), 1);
+    assert_eq!(pooled(&v, &policy, 201), 0);
+    for change in 0..4 {
+        let mut changed = policy.clone();
+        match change {
+            0 => changed.project = digest("unrelated"),
+            1 => changed.epoch += 1,
+            2 => changed.grants.get_mut(&peer.node).unwrap().trusted = false,
+            _ => changed.grants.get_mut(&peer.node).unwrap().role = Role::Contributor,
+        }
+        assert_eq!(pooled(&v, &changed, 200), 0);
+    }
+    v.spec.allowed_model_licenses = Some(Default::default());
+    assert_eq!(pooled(&v, &policy, 200), 0);
+    v.spec.allowed_model_licenses = None;
+    v.spec.allowed_providers.remove("local");
+    assert_eq!(pooled(&v, &policy, 200), 0);
+    v.spec.allowed_providers.insert("local".into());
+    v.retired_agents.insert(peer.id(), digest("retired"));
+    assert_eq!(pooled(&v, &policy, 200), 0);
+    let live = ProjectHistory::new(&v, &policy, &local.node, 200);
+    assert_eq!(live.experience(&peer, None).personal.accurate, 1);
+    assert_eq!(experience(&v, &local, None).family.accurate, 1);
 }
 
 #[test]

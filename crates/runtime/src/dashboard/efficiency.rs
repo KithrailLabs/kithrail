@@ -22,8 +22,25 @@ struct OutcomesPerCall {
     tokens_per_success: Option<f64>,
 }
 
+#[cfg(test)]
 fn measure(node: &str, usage: &ModelUsage, history: &Map<Experience>) -> Option<OutcomesPerCall> {
-    if usage.agent != Agent::identity(node, &usage.provider, &usage.model) {
+    measure_for(node, usage, history, None)
+}
+
+fn measure_for(
+    node: &str,
+    usage: &ModelUsage,
+    history: &Map<Experience>,
+    known: Option<&Map<Agent>>,
+) -> Option<OutcomesPerCall> {
+    if usage.agent != Agent::identity(node, &usage.provider, &usage.model)
+        && !known.and_then(|v| v.get(&usage.agent)).is_some_and(|a| {
+            a.node == node
+                && a.provider == usage.provider
+                && a.model == usage.model
+                && a.id() == usage.agent
+        })
+    {
         return None;
     }
     // Use only individual experience. Family and version priors may include
@@ -53,12 +70,13 @@ pub(super) fn report<'a>(
     node: &str,
     usage: &'a [ModelUsage],
     history: &Map<Experience>,
+    known: Option<&Map<Agent>>,
 ) -> Vec<Row<'a>> {
     usage
         .iter()
         .map(|sample| Row {
             usage: sample,
-            outcomes: measure(node, sample, history),
+            outcomes: measure_for(node, sample, history, known),
         })
         .collect()
 }
@@ -94,7 +112,7 @@ mod tests {
     #[test]
     fn all_calls_count_but_only_assessed_personal_results_contribute() {
         let (mut u, mut history) = sample();
-        let data = json!(report("here", &[u.clone()], &history));
+        let data = json!(report("here", &[u.clone()], &history, None));
         assert_eq!(data[0]["calls"], 8);
         assert_eq!(data[0]["outcomes"]["per_100_calls"], 25.);
         assert_eq!(data[0]["outcomes"]["tokens_per_success"], 400.);
@@ -136,7 +154,7 @@ mod tests {
                 .is_none()
         );
         u.activity = Operation::Connect.label().into();
-        let data = json!(report("here", &[u], &history));
+        let data = json!(report("here", &[u], &history, None));
         assert!(data[0].get("outcomes").is_none());
     }
 }

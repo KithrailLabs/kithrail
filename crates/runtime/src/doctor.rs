@@ -18,6 +18,13 @@ pub(crate) struct PackagePaths {
     home: PathBuf,
 }
 
+/// Cheap presence check for dashboard refreshes. A matching length alone
+/// never authorizes execution. Enrollment and worker launch verify the hash.
+pub(super) fn weight_present(path: &Path, model: &Model) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == model.bytes)
+}
+
 impl PackagePaths {
     pub(crate) fn current(home: &Path) -> Result<Self> {
         let exe = std::env::current_exe()?;
@@ -60,17 +67,69 @@ impl PackagePaths {
             _ => "cpu",
         }
     }
-    pub(crate) fn weights(&self, model: &Model) -> PathBuf {
+    fn locations(&self, model: &Model) -> (PathBuf, Option<PathBuf>) {
         let cached = self
             .home
             .join("models")
             .join(format!("{}.gguf", model.sha256));
-        let bundled = self.resources.join("models").join(&model.file);
-        if cached.is_file() || !bundled.is_file() {
-            cached
-        } else {
-            bundled
+        // Imported weights remain tied to their private cache and receipt.
+        let bundled = model
+            .source
+            .starts_with("https://")
+            .then(|| self.resources.join("models").join(&model.file));
+        (cached, bundled)
+    }
+
+    pub(crate) fn weights(&self, model: &Model) -> PathBuf {
+        let (cache, bundle) = self.locations(model);
+        if !weight_present(&cache, model)
+            && let Some(bundle) = bundle
+            && weight_present(&bundle, model)
+        {
+            return bundle;
         }
+        cache
+    }
+
+    /// Prefer an existing authorized binding. A failed check can fall back
+    /// only to the same approved digest, never a different model or a link.
+    pub(super) async fn verified_weights(
+        &self,
+        model: &Model,
+        bound: Option<&Path>,
+    ) -> Result<Option<PathBuf>> {
+        let (cache, bundle) = self.locations(model);
+        let preferred = bound.filter(|_| bundle.is_some());
+        let mut seen = std::collections::BTreeSet::new();
+        let mut invalid = false;
+        for path in preferred
+            .into_iter()
+            .chain([cache.as_path()])
+            .chain(bundle.as_deref())
+        {
+            if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            invalid = true;
+            if weight_present(path, model)
+                && let Ok(resolved) = path.canonicalize()
+                && seen.insert(resolved.clone())
+                && model.verify(path).await.is_ok()
+            {
+                return Ok(Some(if preferred == Some(path) {
+                    path.to_owned()
+                } else {
+                    resolved
+                }));
+            }
+        }
+        anyhow::ensure!(
+            !invalid,
+            "No valid copy of {} passed weight verification. Restore the approved weights and retry. Existing files were left in place.",
+            model.name
+        );
+        Ok(None)
     }
 }
 
@@ -173,18 +232,23 @@ pub async fn inspect_installation(
     let mut weights = vec![];
     for model in catalog()? {
         let path = paths.weights(&model);
-        let state = match path.symlink_metadata() {
-            Ok(m) if m.is_file() && m.len() == model.bytes => {
-                if !verify {
-                    "present"
-                } else if model.verify(&path).await.is_ok() {
-                    "verified"
-                } else {
-                    "invalid"
-                }
+        let state = if verify {
+            match paths.verified_weights(&model, None).await {
+                Ok(Some(_)) => "verified",
+                Ok(None) => "missing",
+                Err(_) => "invalid",
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing",
-            _ => "invalid",
+        } else if weight_present(&path, &model) {
+            "present"
+        } else if paths
+            .locations(&model)
+            .1
+            .is_some_and(|p| p.symlink_metadata().is_ok())
+            || !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            "invalid"
+        } else {
+            "missing"
         };
         weights.push(json!({"name":model.name,"bytes":model.bytes,"state":state}));
     }
@@ -278,6 +342,92 @@ pub fn export_worker(destination: &Path) -> Result<Value> {
 mod tests {
     use super::*;
     use std::fs;
+
+    fn sample(home: &Path) -> Result<(PackagePaths, Model)> {
+        let paths = PackagePaths {
+            bin: home.join("bin"),
+            resources: home.join("resources"),
+            home: home.to_owned(),
+        };
+        fs::create_dir_all(home.join("models"))?;
+        fs::create_dir_all(paths.resources.join("models"))?;
+        let mut model = catalog()?.remove(0);
+        model.bytes = b"GGUFapproved".len() as u64;
+        model.sha256 = "64d01cca1abb2e152ef1d8e372e4c3a1c3e3ba6899ee7a3742c7e8efe3a95ee4".into();
+        Ok((paths, model))
+    }
+
+    #[tokio::test]
+    async fn stale_worker_can_use_only_another_verified_copy_of_the_same_weights() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let (paths, model) = sample(home.path())?;
+        let (cache, bundle) = paths.locations(&model);
+        let bundle = bundle.unwrap();
+        let preferred = home.path().join("approved.gguf");
+        assert_eq!(paths.verified_weights(&model, None).await?, None);
+        fs::write(&cache, b"GGUF")?;
+        assert!(!weight_present(&cache, &model));
+        assert!(paths.verified_weights(&model, Some(&cache)).await.is_err());
+        fs::write(&bundle, b"GGUFapproved")?;
+        assert_eq!(paths.weights(&model), bundle);
+        assert_eq!(
+            paths.verified_weights(&model, Some(&cache)).await?,
+            Some(bundle.canonicalize()?)
+        );
+        assert_eq!(fs::read(&cache)?, b"GGUF");
+        // Size checks are only a hint. Equal-length replacements still
+        // need a full hash before the existing worker can use a copy.
+        fs::write(&cache, b"GGUFmodified")?;
+        assert!(weight_present(&cache, &model));
+        assert_eq!(
+            paths.verified_weights(&model, Some(&cache)).await?,
+            Some(bundle.canonicalize()?)
+        );
+        assert_eq!(fs::read(&cache)?, b"GGUFmodified");
+        fs::write(&bundle, b"GGUFmodified")?;
+        assert!(paths.verified_weights(&model, Some(&cache)).await.is_err());
+        fs::write(&cache, b"GGUFapproved")?;
+        fs::write(&preferred, b"GGUFapproved")?;
+        assert_eq!(
+            paths.verified_weights(&model, Some(&preferred)).await?,
+            Some(preferred.clone())
+        );
+        fs::remove_file(&preferred)?;
+        assert_eq!(
+            paths.verified_weights(&model, Some(&preferred)).await?,
+            Some(cache.canonicalize()?)
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&cache, &preferred)?;
+            assert!(!weight_present(&preferred, &model));
+            assert_eq!(
+                paths.verified_weights(&model, Some(&preferred)).await?,
+                Some(cache.canonicalize()?)
+            );
+            assert!(preferred.is_symlink());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn imported_models_never_switch_to_a_package_or_external_binding() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let (paths, mut model) = sample(home.path())?;
+        let (cache, bundle) = paths.locations(&model);
+        let bundle = bundle.unwrap();
+        fs::write(&bundle, b"GGUFapproved")?;
+        for origin in ["ollama:", "hub:"] {
+            model.source = format!("{origin}{}", model.sha256);
+            assert_eq!(paths.weights(&model), cache);
+            assert_eq!(paths.verified_weights(&model, Some(&bundle)).await?, None);
+            fs::write(&cache, b"GGUFmodified")?;
+            assert!(paths.verified_weights(&model, Some(&bundle)).await.is_err());
+            fs::remove_file(&cache)?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn software_inventory_needs_no_login_or_profile() -> Result<()> {
         let dir = tempfile::tempdir()?;

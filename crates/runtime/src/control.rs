@@ -66,7 +66,7 @@ pub(super) fn inspect_receipt(view: &View, object: &str, bytes: &[u8]) -> Result
 }
 
 /// Local optimistic concurrency guard. Only the user-edited objective is shared.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BaselineSource {
     pub expected: Id,
@@ -76,10 +76,48 @@ pub struct BaselineSource {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
 pub enum Control {
+    Supervise {
+        request: SupervisionRequest,
+    },
+    PhysicalLimits {
+        expected: Option<Id>,
+        limits: Option<kithrail_store::PhysicalLimits>,
+    },
+    Farm {
+        request: FarmRequest,
+    },
+    PublicWork {
+        request: PublicWorkRequest,
+    },
+    Agent {
+        project: Id,
+        agent: Id,
+        action: LifecycleAction,
+        expected: Option<Id>,
+    },
+    Machine,
+    ConfirmMachine {
+        expected: Id,
+    },
+    TrackVolume {
+        expected: Id,
+        enabled: bool,
+    },
+    Rewards {
+        request: RewardRequest,
+    },
     Outcome {
         project: Id,
         objective: Option<Id>,
         after: Option<Id>,
+    },
+    NetworkActivity,
+    Recap {
+        project: Option<Id>,
+        #[serde(default)]
+        include_read: bool,
+        after: Option<Id>,
+        mark_seen: Option<Id>,
     },
     ChallengeFinding {
         project: Id,
@@ -105,12 +143,46 @@ pub enum Control {
         project: Id,
         objective: Id,
         challenge: Option<Id>,
+        public_listing: Option<Box<kithrail_identity::Signed<PublicTaskListing>>>,
+    },
+    AttestFinding {
+        project: Id,
+        candidate: Id,
+        contribution: Id,
+        challenge: Id,
+    },
+    AuthorizeRoster {
+        project: Id,
+        objective: Id,
+        request: Box<FarmRoster>,
+        approve: Option<Id>,
+    },
+    Benchmark {
+        request: Box<BenchmarkAction>,
+    },
+    InspectBenchmark {
+        project: Id,
+        repository: String,
+        skill: String,
+        variant: u8,
     },
     Status {
         project: Option<Id>,
         focus: Option<Id>,
     },
     CheckRelease {},
+    MaintenanceStatus {
+        project: Id,
+    },
+    RenewalWindow {
+        project: Id,
+        terms: RenewalTerms,
+        approval: Option<Id>,
+    },
+    StopRenewals {
+        project: Id,
+        revision: Id,
+    },
     InspectIntake {
         project: Id,
         request: IntakeRequest,
@@ -411,6 +483,8 @@ pub enum Control {
     SetupEnvironment {
         project: Id,
         approved_spec: Id,
+        #[serde(default)]
+        expected_limits: Option<Id>,
         validation: bool,
         #[serde(default)]
         while_active: Option<bool>,
@@ -422,6 +496,8 @@ pub enum Control {
     SetupLocal {
         project: Id,
         approved_spec: Id,
+        #[serde(default)]
+        expected_limits: Option<Id>,
         validation: bool,
         #[serde(default)]
         roots: kithrail_project::Roots,
@@ -437,6 +513,8 @@ pub enum Control {
     SetupTeam {
         project: Id,
         approved_spec: Id,
+        #[serde(default)]
+        expected_limits: Option<Id>,
         validation: bool,
         #[serde(default)]
         roots: kithrail_project::Roots,
@@ -468,6 +546,11 @@ pub enum Control {
     },
     ModelTrials {
         project: Id,
+    },
+    RetestLocal {
+        project: Id,
+        expected: Id,
+        test: LocalRetest,
     },
     ChangeTrial {
         project: Id,
@@ -513,6 +596,9 @@ pub enum Control {
         id: Id,
     },
     CodexLogin,
+    CursorAuth {
+        request: CursorAccess,
+    },
     CodexLogout,
     CancelLogin,
     ProviderModels {
@@ -714,6 +800,30 @@ impl Runtime {
             .grant(&self.db.identity().id(), now())?;
         self.db.view(project)
     }
+
+    /// Local editing guard only. Signed history still replays under its original
+    /// rules, and appending a change rechecks the author and previous spec.
+    pub(super) fn editable_spec(&self, project: &str, expected: &str) -> Result<ProjectSpec> {
+        let charter = self.db.charter(project)?;
+        let policy = charter.current();
+        let node = self.db.identity().id();
+        policy.execution_grant(&node, now())?;
+        ensure!(
+            node == policy.owner || node == policy.publisher,
+            "project settings require owner or publisher"
+        );
+        let view = self.db.view(project)?;
+        ensure!(
+            digest(&view.spec) == expected,
+            "The project changed. Reopen the specification to review the latest version"
+        );
+        ensure!(
+            kithrail_project::example_basis(&view)?.is_none(),
+            "The built-in exercise requires its original snapshot. Create another example to choose different providers."
+        );
+        Ok(view.spec)
+    }
+
     fn interrupt_task(&self, p: &str, task: &str, reason: &str) -> Result<()> {
         let v = self.access(p)?;
         let node = self.db.identity().id();
@@ -864,7 +974,69 @@ impl Runtime {
     }
     pub async fn control(self: &Arc<Self>, intent: Control) -> Result<Value> {
         use Control::*;
+        if self.machine.lock().review_required() {
+            ensure!(
+                matches!(
+                    &intent,
+                    Machine
+                        | ConfirmMachine { .. }
+                        | Status { .. }
+                        | Identity
+                        | Revision
+                        | Backup { .. }
+                        | StopLocal
+                        | Supervise {
+                            request: SupervisionRequest::List {}
+                                | SupervisionRequest::Revoke { .. }
+                        }
+                        | Shutdown
+                        | Rewards {
+                            request: RewardRequest::Status
+                                | RewardRequest::Disable
+                                | RewardRequest::Revoke
+                                | RewardRequest::ForgetStatement
+                        }
+                ),
+                "review the replacement computer before assigning work"
+            );
+        }
         match intent {
+            Supervise { request } => return self.supervise(request).await,
+            PhysicalLimits { expected, limits } => {
+                return self.physical_limits(expected.as_deref(), limits);
+            }
+            Farm { request } => return self.farm_request(request),
+            PublicWork { request } => return self.public_work(request),
+            Agent {
+                project,
+                agent,
+                action,
+                expected,
+            } => return self.agent_control(&project, &agent, action, expected.as_deref()),
+            Machine => return Ok(self.machine_status()),
+            ConfirmMachine { expected } => return self.update_machine(&expected, None),
+            TrackVolume { expected, enabled } => {
+                return self.update_machine(&expected, Some(enabled));
+            }
+            Rewards { request } => return self.rewards(request),
+            NetworkActivity => return self.network_activity().await,
+            Recap {
+                project,
+                include_read,
+                after,
+                mark_seen,
+            } => {
+                let rt = self.clone();
+                return tokio::task::spawn_blocking(move || {
+                    rt.recap(
+                        project.as_deref(),
+                        include_read,
+                        after.as_deref(),
+                        mark_seen.as_deref(),
+                    )
+                })
+                .await?;
+            }
             Outcome {
                 project,
                 objective,
@@ -959,7 +1131,47 @@ impl Runtime {
                 project,
                 objective,
                 challenge,
-            } => return self.attestation(&project, &objective, challenge),
+                public_listing,
+            } => {
+                return self.attestation_for_listing(
+                    &project,
+                    &objective,
+                    challenge,
+                    public_listing.as_deref(),
+                );
+            }
+            AttestFinding {
+                project,
+                candidate,
+                contribution,
+                challenge,
+            } => {
+                return Ok(serde_json::to_value(self.confirm_finding(
+                    &project,
+                    &candidate,
+                    &contribution,
+                    &challenge,
+                )?)?);
+            }
+            InspectBenchmark {
+                project,
+                repository,
+                skill,
+                variant,
+            } => {
+                return self
+                    .inspect_benchmark(&project, &repository, &skill, variant)
+                    .await;
+            }
+            Benchmark { request } => return self.benchmark(*request),
+            AuthorizeRoster {
+                project,
+                objective,
+                request,
+                approve,
+            } => {
+                return self.authorize_roster(&project, &objective, *request, approve.as_deref());
+            }
             Contribution { project, candidate } => {
                 let view = self.access(&project)?;
                 self.verify_witness(
@@ -981,6 +1193,15 @@ impl Runtime {
                 return self.dashboard_focused(project.as_deref(), focus.as_deref());
             }
             CheckRelease {} => return check_release().await,
+            MaintenanceStatus { project } => {
+                return self.maintenance_status(&self.access(&project)?);
+            }
+            RenewalWindow {
+                project,
+                terms,
+                approval,
+            } => return self.configure_renewals(&project, terms, approval.as_deref()),
+            StopRenewals { project, revision } => return self.stop_renewals(&project, &revision),
             InspectIntake { project, request } => {
                 return self.configure_intake(&project, request, None).await;
             }
@@ -1102,6 +1323,14 @@ impl Runtime {
                 expected,
             } => {
                 spec.require_pinned()?;
+                // Even an identical Project event would clear the shared
+                // snapshot, publication history, intake and renewal grants.
+                // Older clients can repeat an acknowledged save. Preserve
+                // their successful response after checking the current grant,
+                // revision and original example, without emitting an event.
+                if self.editable_spec(&project, &expected)? == spec {
+                    return Ok(json!({"ok":true}));
+                }
                 self.event(
                     &project,
                     Action::Project {
@@ -1130,6 +1359,7 @@ impl Runtime {
                 } else {
                     self.event(&project, action)?;
                 }
+                self.state.lock().interrupt_discovery(&project);
                 return Ok(json!({"objective":id}));
             }
             Steer {
@@ -1769,16 +1999,20 @@ impl Runtime {
                     prompts::full_name(&profile.name),
                     "spell out both a first and a last name, up to 72 bytes"
                 );
-                let mut a = self
-                    .access(&project)?
-                    .agents
-                    .get(&agent)
-                    .context("missing profile")?
-                    .clone();
+                let view = self.access(&project)?;
+                ensure!(
+                    !view.retired_agents.contains_key(&agent)
+                        && !incarnation::Registry::load(&self.db)?.retired(&agent),
+                    "retired profiles are read-only"
+                );
+                let mut a = view.agents.get(&agent).context("missing profile")?.clone();
                 ensure!(
                     a.node == self.db.identity().id(),
                     "profile belongs to another node"
                 );
+                // Legacy editors can omit a personality. Preserve the
+                // model's original choice when editing a name or portrait.
+                profile.personality = a.profile.personality.clone().or(profile.personality);
                 a.profile = profile.clone();
                 a.check()?;
                 self.db
@@ -1798,6 +2032,7 @@ impl Runtime {
                 roots,
                 replicated,
                 approved_spec,
+                expected_limits,
                 validation,
                 while_active,
             } => {
@@ -1807,6 +2042,7 @@ impl Runtime {
                         roots,
                         replicated,
                         approved_spec,
+                        expected_limits,
                         validation,
                         recommended: false,
                     },
@@ -1820,6 +2056,7 @@ impl Runtime {
                 roots,
                 replicated,
                 approved_spec,
+                expected_limits,
                 validation,
                 drafts,
                 while_active,
@@ -1839,6 +2076,7 @@ impl Runtime {
                         roots,
                         replicated,
                         approved_spec,
+                        expected_limits,
                         validation,
                         recommended: false,
                     },
@@ -1852,6 +2090,7 @@ impl Runtime {
                 roots,
                 replicated,
                 approved_spec,
+                expected_limits,
                 validation,
                 while_active,
                 team,
@@ -1863,6 +2102,7 @@ impl Runtime {
                         roots,
                         replicated,
                         approved_spec,
+                        expected_limits,
                         validation,
                         recommended: true,
                     },
@@ -1889,6 +2129,11 @@ impl Runtime {
                 policy,
             } => return self.set_trials(&project, &expected, policy),
             ChangeTrial { project, change } => return self.change_trial(&project, change),
+            RetestLocal {
+                project,
+                expected,
+                test,
+            } => return self.change_retest(&project, &expected, test),
             ModelTrials { project } => {
                 return self.trial_report(&self.access(&project)?, &self.settings());
             }
@@ -1937,6 +2182,7 @@ impl Runtime {
             }
             CancelInstall { id } => self.cancel_install(&id)?,
             CodexLogin => self.change_login(false).await?,
+            CursorAuth { request } => return self.cursor_access(request).await,
             CodexLogout => self.change_login(true).await?,
             CancelLogin => self.cancel_login(),
             ProviderModels { source } => return self.provider_models(&source).await,

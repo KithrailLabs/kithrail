@@ -55,6 +55,16 @@ pub(super) struct PeerWork {
     objective: Option<Id>,
 }
 
+/// One snapshot for both the workforce display and the local focus estimate.
+/// Nothing here is a claim, a grant, a reviewer vote or a persisted balance.
+#[derive(Default)]
+pub(super) struct Activity {
+    pub reports: Vec<PeerWork>,
+    pub agents: Map<Priority>,
+    pub planning: BTreeSet<Id>,
+    pub occupied: BTreeSet<Id>,
+}
+
 impl Peers {
     pub fn read(links: &Map<Link>, v: &View, p: &Policy) -> Self {
         let mut current = Vec::new();
@@ -77,30 +87,70 @@ impl Peers {
         Self(current)
     }
 
-    /// Reconstruct a public label only for a current matching operation. This
-    /// uses the same eligibility and freshness tests as dispatch. No extra
-    /// metadata needs to be shared with the reporting node.
-    pub fn reports(&self, v: &View, p: &Policy) -> Vec<PeerWork> {
-        let mut reports = Vec::new();
+    /// Reconstruct the visible label and priority locally. The reporting node
+    /// cannot choose its own weight or disclose a private assistance target.
+    pub fn activity(&self, v: &View, p: &Policy) -> Activity {
+        let mut activity = Activity::default();
         if v.paused || v.epoch != p.epoch || !self.0.iter().any(|(_, h)| h.started) {
-            return reports;
+            return activity;
         }
         let spec = digest(&v.spec);
-        let mut show = |op: Operation, task: Option<&Id>, objective: Option<&Id>| {
+        let mut show = |op: Operation,
+                        task: Option<&Id>,
+                        objective: Option<&Id>,
+                        kind: Option<Priority>| {
             let step = key(v, &spec, &op);
+            let mut occupied = BTreeSet::new();
             for (node, hint) in &self.0 {
-                if hint.started && hint.step == step && seat(v, p, &op, node, hint).is_some() {
-                    reports.push(PeerWork {
-                        node: node.clone(),
-                        agent: hint.agent.clone(),
-                        label: op.label(),
-                        task: task.cloned(),
-                        objective: objective.cloned(),
-                    });
+                if !hint.started || hint.step != step {
+                    continue;
+                }
+                if let Some(task) = task
+                    && matches!(
+                        v.state(&v.tasks[task], now()),
+                        State::Blocked | State::Superseded | State::Cancelled | State::Completed
+                    )
+                {
+                    continue;
+                }
+                let Some(slot) = seat(v, p, &op, node, hint) else {
+                    continue;
+                };
+                activity.reports.push(PeerWork {
+                    node: node.clone(),
+                    agent: hint.agent.clone(),
+                    label: op.label(),
+                    task: task.cloned(),
+                    objective: objective.cloned(),
+                });
+                // An authorized collaborator can show what they are doing.
+                // Only trusted executors influence allocation between projects.
+                // Bound simultaneous reports by the same independent seats as
+                // dispatch, even when multiple devices report one operator.
+                if !p.grants.get(node).is_some_and(|g| g.trusted) {
+                    continue;
+                }
+                let limit = capacity(v, &op).unwrap_or_default();
+                if occupied.len() >= limit || !occupied.insert(slot.identity) {
+                    continue;
+                }
+                if let (Some(agent), Some(kind)) = (&hint.agent, kind) {
+                    activity.agents.entry(agent.clone()).or_insert(kind);
+                }
+                if occupied.len() == limit {
+                    match &op {
+                        Operation::Plan { objective, .. } => {
+                            activity.planning.insert(objective.clone());
+                        }
+                        Operation::Review { candidate } | Operation::Validate { candidate } => {
+                            activity.occupied.insert(candidate.clone());
+                        }
+                        _ => {}
+                    }
                 }
             }
         };
-        for o in v.objectives.values().filter(|o| v.needs_plan(o)) {
+        for o in v.objectives.values().filter(|o| goals::can_plan(v, o)) {
             show(
                 Operation::Plan {
                     objective: o.id.clone(),
@@ -108,9 +158,16 @@ impl Peers {
                 },
                 None,
                 Some(&o.id),
+                Some(o.priority),
             );
         }
         for c in v.candidates.values() {
+            let Some(task) = v.tasks.get(&c.task) else {
+                continue;
+            };
+            if task.round != c.round {
+                continue;
+            }
             let op = match c.gate(v.epoch, &v.spec) {
                 Gate::Review => Operation::Review {
                     candidate: c.id.clone(),
@@ -123,21 +180,34 @@ impl Peers {
                 },
                 _ => continue,
             };
-            show(op, Some(&c.task), None);
+            show(op, Some(&c.task), None, Some(task.priority));
         }
         for m in v.unanswered() {
+            let Channel::Assistance(task) = &m.channel else {
+                continue;
+            };
+            let Some(t) = v.tasks.get(task) else { continue };
+            if matches!(v.state(t, now()), State::Blocked) {
+                continue;
+            }
             show(
                 Operation::Assist {
                     message: m.id.clone(),
                 },
                 None,
                 None,
+                Some(t.priority),
             );
         }
-        if let Some(basis) = v.discovery_basis() {
-            show(Operation::Discover { basis }, None, None);
+        if let Some(basis) = v.maintenance_basis(now()) {
+            show(
+                Operation::Discover { basis },
+                None,
+                None,
+                Some(Priority::Improvement),
+            );
         }
-        reports
+        activity
     }
 
     pub fn available(&self, v: &View, p: &Policy, spec: &str, op: &Operation) -> usize {
@@ -243,6 +313,7 @@ fn seat(v: &View, p: &Policy, op: &Operation, node: &str, hint: &ActivityHint) -
             let id = hint.agent.as_ref()?;
             let agent = v.agents.get(id)?;
             if agent.node != node
+                || v.retired_agents.contains_key(id)
                 || !v.spec.allowed_providers.contains(&agent.provider)
                 || v.spec.check_agent_license(agent).is_err()
             {
@@ -410,6 +481,7 @@ mod tests {
 
     fn add(rt: &Runtime, project: &str, skill: &str) -> Result<Id> {
         let a = Agent {
+            generation: None,
             provider: "local".into(),
             node: rt.db.identity().id(),
             model: "planner".into(),
@@ -418,6 +490,7 @@ mod tests {
             context: 8192,
             capabilities: [skill.into()].into(),
             profile: Profile {
+                personality: None,
                 name: "Fixture Worker".into(),
                 presentation: "neutral".into(),
                 avatar: Avatar::default(),
@@ -565,14 +638,16 @@ mod tests {
         );
         assert!(
             Peers::read(&links, &v, policy)
-                .reports(&v, policy)
+                .activity(&v, policy)
+                .reports
                 .is_empty()
         );
         let mut next = v.clone();
         next.epoch += 1;
         assert!(
             Peers::read(&worker.state.lock().links, &next, policy)
-                .reports(&next, policy)
+                .activity(&next, policy)
+                .reports
                 .is_empty()
         );
         assert_eq!(
@@ -583,7 +658,7 @@ mod tests {
         let mut spoof = Peers::read(&worker.state.lock().links, &v, policy);
         spoof.0[0].0 = worker.db.identity().id();
         assert_eq!(spoof.available(&v, policy, &spec, &plan), 1);
-        assert!(spoof.reports(&v, policy).is_empty());
+        assert!(spoof.activity(&v, policy).reports.is_empty());
         drop(first);
         worker.sync_one(&ea).await?;
         assert_eq!(slots(&plan), 1);

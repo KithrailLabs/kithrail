@@ -6,6 +6,14 @@ const COLORS: &[&str] = &[
     "cyan", "violet", "amber", "pink", "teal", "blue", "red", "lime",
 ];
 const PRESENTATIONS: &[&str] = &["androgynous", "neutral", "feminine", "masculine"];
+const PERSONALITIES: &[&str] = &[
+    "curious",
+    "pragmatic",
+    "reflective",
+    "methodical",
+    "inventive",
+    "collaborative",
+];
 // Canonical order of the version 1 SVG parts and editor swatches.
 const PARTS: &[(&str, &[&str])] = &[
     ("face", &["soft", "round", "angular"]),
@@ -130,12 +138,13 @@ pub(crate) fn connection_prompt(provider: &str, model: &str, node: &str) -> Prom
     }
     Prompt {
         system: format!(
-            "{} Select an outfit, colors and a presentation that suit you. Return just your JSON character.",
+            "{} Choose your personality, outfit, colors and presentation. Return just your JSON character.",
             naming_cue(provider, &id())
         ),
         prompt: context(provider, model, &hint),
         schema: Some(object(json!({
             "first_name":name_field(provider), "last_name":name_field(provider), "presentation":choices(PRESENTATIONS,seed >> 28),
+            "personality":choices(PERSONALITIES,seed>>13),
             "avatar":object(avatar)
         }))),
         max_tokens: 240,
@@ -187,12 +196,14 @@ pub fn connection_profile(text: &str) -> Result<Profile> {
         first_name: String,
         last_name: String,
         presentation: String,
+        personality: AgentPersonality,
         avatar: Value,
     }
     let Choice {
         first_name,
         last_name,
         presentation,
+        personality,
         mut avatar,
     } = serde_json::from_str(text)?;
     let name = FullName {
@@ -215,6 +226,7 @@ pub fn connection_profile(text: &str) -> Result<Profile> {
     }
     Ok(Profile {
         name,
+        personality: Some(personality),
         presentation,
         avatar: serde_json::from_value(avatar)?,
     })
@@ -226,7 +238,7 @@ pub(crate) fn sample_profile(name: &str) -> Value {
     for &(field, labels) in PARTS {
         avatar[field] = json!(labels[0]);
     }
-    json!({"first_name":name,"last_name":"Fixture","presentation":"neutral","avatar":avatar})
+    json!({"first_name":name,"last_name":"Fixture","presentation":"neutral","personality":"curious","avatar":avatar})
 }
 
 #[cfg(test)]
@@ -293,6 +305,25 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn new_connections_must_choose_a_personality_without_rewriting_legacy_profiles() {
+        let mut choice = sample_profile("Test");
+        let mut prior = connection_profile(&choice.to_string()).unwrap();
+        assert_eq!(prior.personality, Some(AgentPersonality::Curious));
+        choice.as_object_mut().unwrap().remove("personality");
+        assert!(connection_profile(&choice.to_string()).is_err());
+        for invalid in [Value::Null, json!("unlisted")] {
+            choice["personality"] = invalid;
+            assert!(connection_profile(&choice.to_string()).is_err());
+        }
+        prior.personality = None;
+        let wire = serde_json::to_vec(&prior).unwrap();
+        let legacy: Profile = serde_json::from_slice(&wire).unwrap();
+        assert!(legacy.personality.is_none());
+        assert_eq!(serde_json::to_vec(&legacy).unwrap(), wire);
+        assert!(!String::from_utf8(wire).unwrap().contains("personality"));
     }
 
     #[test]

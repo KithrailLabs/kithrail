@@ -2,6 +2,8 @@ use super::*;
 use kithrail_isolation::Report;
 use kithrail_project::{ChangeSet, DraftEdits, Edit, Proposal, Tree};
 
+mod review_scope;
+
 pub(super) fn numeric(spec: &ProjectSpec) -> GoalInput {
     GoalInput {
         expected: digest(spec),
@@ -19,6 +21,7 @@ pub(super) fn profile(db: &Store, project: &str, binding: &Binding) -> Result<Id
         binding,
         &db.identity().id(),
         Profile {
+            personality: None,
             name: "Fixture Worker".into(),
             presentation: "neutral".into(),
             avatar: Avatar::default(),
@@ -448,6 +451,202 @@ fn example_tree() -> Result<Tree> {
     )
 }
 
+#[test]
+fn one_line_edit_keeps_acceptance_and_checks_on_one_task() -> Result<()> {
+    let tree = example_tree()?;
+    let (spec, _, _) = kithrail_project::example()?;
+    let title = "In repository demo, replace seats with places in boarding.py. Keep the definition on one line.";
+    assert!(prompts::single_line_edit(title, &tree));
+    assert!(prompts::single_line_edit(
+        "Please correct the single-line message in boarding.py.",
+        &tree
+    ));
+    let work = prompts::rule_plan(title, &prompts::rules(title), &spec)?;
+    assert_eq!(work.len(), 1);
+    assert!(work[0].criteria.iter().any(|s| s.contains("one line")));
+    assert!(work[0].criteria.iter().any(|s| s.contains("required")));
+    Ok(())
+}
+
+#[test]
+fn ambiguous_or_sensitive_requests_keep_normal_planning() -> Result<()> {
+    let tree = example_tree()?;
+    for title in [
+        "Replace one line.",
+        "Change one line in missing.py.",
+        "Update one line in check_boarding.py.",
+        "Replace one line in boarding.py, check_boarding.py.",
+        "Update the boarding.py interface.",
+        "Update one line in boarding.py and write a guide.",
+        "Change one line in boarding.py. Then add a migration.",
+        "Change one line in boarding.py to decrypt personal data.",
+        "Design a route service. Keep boarding.py on one line.",
+        "Edit boarding.py. Do not limit the change to one line.",
+    ] {
+        assert!(!prompts::single_line_edit(title, &tree), "{title}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_peer_draft_is_pinned_to_the_replacement_claim() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (owner, p, task, author) = fixture(dir.path(), false)?;
+    let db = Store::open(dir.path().join("replacement"), Identity::generate())?;
+    let ticket = owner.invite(
+        &p,
+        Grant {
+            device: db.identity().device(),
+            role: Role::Executor,
+            trusted: true,
+            expires: 0,
+        },
+        600,
+    )?;
+    db.join(&owner.identity().id(), &ticket)?;
+    db.ingest(&p, &owner.records(&p, &owner.record_ids(&p)?)?)?;
+    let worker = profile(&db, &p, &local(&p, &["implement", "review"]))?;
+    let rt = Runtime::new(db.clone(), dir.path().into(), None)?;
+    let tree = example_tree()?;
+    let mut draft = DraftEdits::pinned(&tree, &task, 0);
+    draft.stage(&tree, vec![boarding()]).await?;
+    let artifact = owner.put(&p, &serde_json::to_vec(&draft)?)?;
+
+    // A signed writer chain with a fixed lease in the past. The original
+    // writer disappears after saving its first edit, without suspending.
+    let charter = db.charter(&p)?;
+    let initial = db.recent(&p, 1)?.pop().unwrap();
+    let initial_view = db.view(&p)?;
+    let basis = initial_view.tasks[&task].basis(&initial_view.spec);
+    let signed = |seq, time, parent: &kithrail_identity::Record, action| {
+        owner.identity().sign(
+            "event",
+            Event {
+                project: p.clone(),
+                epoch: initial_view.epoch,
+                policy: charter.head(),
+                author: owner.identity().id(),
+                seq,
+                time,
+                parents: vec![parent.hash()],
+                lamport: parent.value.lamport + 1,
+                action,
+            },
+        )
+    };
+    let lease = |until| Action::Claim {
+        task: task.clone(),
+        agent: author.clone(),
+        attempt: "original".into(),
+        score: 85_000,
+        until,
+        basis: Some(basis.clone()),
+    };
+    let end = now() - 60;
+    let first = signed(1, end - 180, &initial, lease(end));
+    let start = signed(
+        2,
+        end - 179,
+        &first,
+        Action::Start {
+            attempt: "original".into(),
+        },
+    );
+    let edit = signed(3, end - 5, &start, save("original", &artifact, None, false));
+    db.ingest(&p, &[first, start, edit.clone()])?;
+    // Give the late owner records lower clocks than the replacement, while
+    // keeping them outside the replacement's causal history.
+    for n in 0..2 {
+        db.append(
+            &p,
+            Action::Message {
+                channel: Channel::Task(task.clone()),
+                agent: None,
+                text: format!("Checking progress {n}."),
+            },
+        )?;
+    }
+    let mut before = db.view(&p)?;
+    assert_eq!(before.state(&before.tasks[&task], end - 1), State::Running);
+    assert_eq!(before.state(&before.tasks[&task], end), State::Ready);
+    let new_claim = db.append(
+        &p,
+        Action::Claim {
+            task: task.clone(),
+            agent: worker.clone(),
+            attempt: "new".into(),
+            score: 95_000,
+            until: now() + 300,
+            basis: Some(basis.clone()),
+        },
+    )?;
+    let mut early = new_claim.value.clone();
+    early.time = end - 1;
+    before.apply("early", &early, charter.current())?;
+    before.apply("renewed", &new_claim.value, charter.current())?;
+    assert!(
+        before.claim_drafts.is_empty(),
+        "renewal cannot take a draft"
+    );
+    db.append(
+        &p,
+        Action::Start {
+            attempt: "new".into(),
+        },
+    )?;
+    let claimed = db.view(&p)?;
+    let t = &claimed.tasks[&task];
+    assert!(
+        rt.recover_work(&claimed, t, &tree, Some("new"))
+            .await?
+            .is_none()
+    );
+    db.accept_packet(&p, &artifact, &owner.packet(&p, &artifact)?)?;
+    let (prior, _) = rt
+        .recover_work(&claimed, t, &tree, Some("new"))
+        .await?
+        .unwrap();
+    assert_eq!(prior.id, "original");
+    assert_eq!(prior.artifact.as_ref(), Some(&artifact));
+
+    let renewal = signed(4, end - 3, &edit, lease(end + 180));
+    let other = digest("work saved independently on the partition");
+    let later = signed(5, end - 1, &renewal, save("original", &other, None, false));
+    db.ingest(&p, &[later, renewal])?;
+    let fork = db.view(&p)?;
+    assert_eq!(fork.attempts["original"].artifact.as_ref(), Some(&other));
+    assert!(!fork.attempts["original"].suspended);
+    assert!(db.references(&p)?.contains(&artifact));
+    assert!(
+        db.append(&p, save("new", &other, Some("original"), false))
+            .is_err()
+    );
+    db.append(&p, save("new", &artifact, Some("original"), false))?;
+    let change = draft.candidate(&tree, "Finish the boarding check".into())?;
+    db.append(
+        &p,
+        Action::Submit {
+            attempt: "new".into(),
+            changes: change.repositories(),
+            artifact: db.put(&p, &serde_json::to_vec(&change)?)?,
+            coauthors: Default::default(),
+            usage: Usage::default(),
+            rebased_from: None,
+        },
+    )?;
+    db.rebuild(&p)?;
+    let result = db.view(&p)?;
+    assert!(result.conflicts.is_empty(), "{:?}", result.conflicts);
+    assert!(result.claim_drafts.is_empty());
+    let candidate = result.candidates.values().next().unwrap();
+    assert_eq!(
+        candidate.authors,
+        std::collections::BTreeSet::from([worker, author])
+    );
+    assert_eq!(result.attempts_used(&result.tasks[&task]), 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_continuation_cannot_smuggle_a_ready_submission_or_an_empty_edit() -> Result<()> {
     let tree = example_tree()?;
@@ -474,7 +673,7 @@ async fn a_continuation_cannot_smuggle_a_ready_submission_or_an_empty_edit() -> 
         let t = &v.tasks[&task];
         assert!(workflow::Inputs::local(&rt.db, &v)?.task(&v, t));
         assert_eq!(
-            rt.recover_work(&v, t, &tree).await.is_ok(),
+            rt.recover_work(&v, t, &tree, None).await.is_ok(),
             shape == "valid",
             "{shape}"
         );
@@ -631,6 +830,104 @@ fn submit_boarding(db: &Store, p: &str, task: &str, agent: &str) -> Result<Id> {
 }
 
 #[test]
+fn interrupted_review_proofs_survive_collection_only_within_their_private_scope() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, p, task, author) = fixture(dir.path(), false)?;
+    let candidate = submit_boarding(&db, &p, &task, &author)?;
+    let mut binding = local(&p, &["review"]);
+    binding.model = "qwen3-1.7b-q8".into();
+    if let Endpoint::Local { worker } = &mut binding.endpoint {
+        worker.model.clone_from(&binding.model);
+    }
+    let agent = profile(&db, &p, &binding)?;
+    let v = db.view(&p)?;
+    let artifact = &v.candidates[&candidate].artifact;
+    let check = test_report(&db, &v, artifact, "110", None)?;
+    db.append(
+        &p,
+        Action::Validate {
+            candidate: candidate.clone(),
+            checks: vec![check.clone()],
+        },
+    )?;
+    let rerun = test_report(&db, &v, artifact, "110", Some(&agent))?;
+    // Only their hashes are used. These inert fixture files cannot start a guest.
+    let vm = Config {
+        image: dir.path().into(),
+        helper: dir.path().join("helper"),
+        scratch: dir.path().join("guests"),
+        limits: Limits::default(),
+        diagnostics: false,
+    };
+    std::fs::write(vm.image.join("image.json"), b"fixture")?;
+    std::fs::write(&vm.helper, b"helper")?;
+    let assignment = Assignment::new(v.spec.clone());
+    let settings = Settings {
+        vm: Some(vm.clone()),
+        projects: Map::from([(p.clone(), assignment.clone())]),
+        bindings: Map::from([(binding.id.clone(), binding)]),
+        ..Default::default()
+    };
+    db.set_local("settings", &settings)?;
+    // Include the legacy on-disk representation from before collection
+    // retained private proofs. No signed vote is present yet.
+    let key = format!("review-checkpoint/{}", digest(&(&p, &agent)));
+    let scope = digest(&(
+        "review checks/v1",
+        env!("CARGO_PKG_VERSION"),
+        &p,
+        v.epoch,
+        &candidate,
+        artifact,
+        &agent,
+        &vm,
+        kithrail_isolation::hash_path(&vm.image.join("image.json"))?,
+        kithrail_isolation::hash_path(&vm.helper)?,
+        None::<Value>,
+        assignment,
+    ));
+    let mut saved = json!({"finished":now(),"scope":scope,"proofs":[&rerun.proof]});
+    db.set_local(&key, &saved)?;
+    let loose = db.put(&p, b"unused")?;
+    let owner = db.identity().clone();
+    drop(db);
+    let rt = Runtime::new(
+        Store::open(dir.path().join("db"), owner)?,
+        dir.path().into(),
+        None,
+    )?;
+    let db = &rt.db;
+    assert_eq!(rt.collect_project_objects(&p)?, 1);
+    assert!(db.get(&p, &loose).is_err());
+    assert!(db.get(&p, &rerun.proof).is_ok());
+    assert!(
+        !db.advertised_objects(&p)?
+            .iter()
+            .any(|(id, _)| id == &rerun.proof)
+    );
+    assert!(db.view(&p)?.candidates[&candidate].reviews.is_empty());
+
+    saved["candidate"] = json!(&candidate);
+    db.set_local(&key, &saved)?;
+    assert_eq!(rt.collect_project_objects(&p)?, 0);
+    saved["finished"] = json!(now() - 1800);
+    db.set_local(&key, &saved)?;
+    assert_eq!(rt.collect_project_objects(&p)?, 1);
+    assert!(db.get(&p, &rerun.proof).is_err());
+    assert!(db.get(&p, &check.proof).is_ok());
+
+    let fresh = test_report(db, &v, artifact, "110", Some(&agent))?;
+    assert_eq!(fresh.proof, rerun.proof);
+    saved["finished"] = json!(now());
+    db.set_local(&key, &saved)?;
+    std::fs::write(&vm.helper, b"different helper")?;
+    assert_eq!(rt.collect_project_objects(&p)?, 1);
+    assert!(db.get(&p, &rerun.proof).is_err());
+    assert!(db.get(&p, &check.proof).is_ok());
+    Ok(())
+}
+
+#[test]
 fn correction_keeps_the_blocker_after_replay_without_rewriting_the_vote() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (db, p, task, agent) = fixture(dir.path(), false)?;
@@ -755,7 +1052,7 @@ fn reopening_a_rejected_change_alone_cannot_spend_a_continuation() -> Result<()>
     Ok(())
 }
 
-fn test_report(
+pub(super) fn test_report(
     db: &Store,
     v: &View,
     artifact: &str,
@@ -784,6 +1081,247 @@ fn test_report(
         proof: db.put(&v.project, &serde_json::to_vec(&r)?)?,
         passed: true,
     })
+}
+
+#[tokio::test]
+async fn carried_rejection_keeps_only_its_diagnosis_and_requires_fresh_review() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path().join("db"), Identity::generate())?;
+    let mut tree = example_tree()?;
+    tree.spec.repos[0].inputs.push("time.txt".into());
+    tree.spec.repos[0].writable.push("time.txt".into());
+    let p = db.create(tree.spec.clone())?;
+    let author = profile(&db, &p, &local(&p, &["implement", "review"]))?;
+    let mut panel = Vec::new();
+    for model in ["qwen3-1.7b-q8", "qwen3-4b-q4"] {
+        let mut binding = local(&p, &["review"]);
+        binding.model = model.into();
+        if let Endpoint::Local { worker } = &mut binding.endpoint {
+            worker.model.clone_from(&binding.model);
+        }
+        panel.push(profile(&db, &p, &binding)?);
+    }
+    db.append(
+        &p,
+        goals::objective(
+            "goal".into(),
+            1,
+            REQUEST.into(),
+            Priority::Directed,
+            numeric(&tree.spec).resolve(&tree.spec)?,
+        ),
+    )?;
+    let task = plan(&db, &p, "goal", true)?;
+    let sibling = task_id("goal", 1, "additional");
+    let submit = |tree: &Tree, task: &str, attempt: &str, edit: Edit| -> Result<Id> {
+        start_attempt(&db, &p, task, &author, attempt)?;
+        let cs = ChangeSet::create(
+            tree,
+            task,
+            Proposal {
+                summary: format!("Update the {} behavior", edit.path),
+                edits: vec![edit],
+            },
+        )?;
+        db.append(
+            &p,
+            Action::Submit {
+                attempt: attempt.into(),
+                changes: cs.repositories(),
+                artifact: db.put(&p, &serde_json::to_vec(&cs)?)?,
+                coauthors: Default::default(),
+                usage: Usage::default(),
+                rebased_from: None,
+            },
+        )?;
+        Ok(db.view(&p)?.attempts[attempt].result.clone().unwrap())
+    };
+    let validate = |id: &str| -> Result<()> {
+        let v = db.view(&p)?;
+        db.append(
+            &p,
+            Action::Validate {
+                candidate: id.into(),
+                checks: vec![test_report(
+                    &db,
+                    &v,
+                    &v.candidates[id].artifact,
+                    "110",
+                    None,
+                )?],
+            },
+        )?;
+        Ok(())
+    };
+    let review = |id: &str, worker: &str, problem: Option<&str>| -> Result<()> {
+        let v = db.view(&p)?;
+        let mut run = test_report(&db, &v, &v.candidates[id].artifact, "110", Some(worker))?;
+        if let Some(problem) = problem {
+            let mut report: Report = serde_json::from_slice(&db.get(&p, &run.proof)?)?;
+            report.status = 1;
+            report.stdout.clear();
+            report.stderr = format!("Reproduced in isolated check. {problem}");
+            run.proof = db.put(&p, &serde_json::to_vec(&report)?)?;
+            run.passed = false;
+        }
+        db.append(
+            &p,
+            Action::Review {
+                candidate: id.into(),
+                reviewer: worker.into(),
+                approve: problem.is_none(),
+                blocking: problem.is_some(),
+                evidence: problem
+                    .unwrap_or("This edit correctly preserves the destination label.")
+                    .into(),
+                suggestion: None,
+                reruns: vec![run],
+            },
+        )?;
+        Ok(())
+    };
+    // Two failures at the very same base. Only the second one was recovered.
+    let unrelated = submit(
+        &tree,
+        &task,
+        "first",
+        Edit {
+            content: "def board(seats): return False\n".into(),
+            ..boarding()
+        },
+    )?;
+    validate(&unrelated)?;
+    review(
+        &unrelated,
+        &panel[0],
+        Some("The earlier version never permits entry."),
+    )?;
+    let rejected = submit(&tree, &task, "rejected", boarding())?;
+    validate(&rejected)?;
+    review(&rejected, &panel[0], None)?;
+    let issue = "Boarding with a closed door still succeeds with one free seat.";
+    review(&rejected, &panel[1], Some(issue))?;
+
+    let landed = submit(
+        &tree,
+        &sibling,
+        "other",
+        Edit {
+            path: "time.txt".into(),
+            content: "18:30\n".into(),
+            ..boarding()
+        },
+    )?;
+    validate(&landed)?;
+    for reviewer in &panel {
+        review(&landed, reviewer, None)?;
+    }
+    db.append(
+        &p,
+        Action::Adopt {
+            candidate: landed.clone(),
+            commits: vec![ExternalCommit {
+                repo: "demo".into(),
+                base: tree.spec.repos[0].revision.clone(),
+                commit: "a".repeat(40),
+                tree: "b".repeat(40),
+            }],
+        },
+    )?;
+    db.rebuild(&p)?;
+    let rt = Runtime::new(db.clone(), dir.path().into(), None)?;
+    let v = db.view(&p)?;
+    let read = db.clone();
+    let scope = p.clone();
+    let tree = tree
+        .advance(
+            vec![&v.candidates[&landed]],
+            Arc::new(move |id| read.get(&scope, id)),
+            65536,
+        )
+        .await?;
+    let t = &v.tasks[&task];
+    let (old, _) = rt.recover_work(&v, t, &tree, None).await?.unwrap();
+    assert_eq!(old.id, "rejected");
+    let notes = rt.previous_findings(&v, t);
+    assert_eq!(notes.len(), 2);
+    assert!(
+        notes
+            .iter()
+            .all(|s| s.starts_with("Prior base only.") && s.ends_with(issue))
+    );
+    assert!(notes[1].contains("Reproduced in isolated check"));
+    assert_eq!(v.candidates[&rejected].gate(v.epoch, &v.spec), Gate::Stale);
+    assert!(v.winner(&task).is_none());
+    assert!(review(&rejected, &author, None).is_err());
+    for reason in ["round", "policy", "path", "receipt", "unrelated"] {
+        let mut altered = v.clone();
+        match reason {
+            "round" => altered.tasks.get_mut(&task).unwrap().round += 1,
+            "policy" => altered.epoch += 1,
+            "path" => altered.publication_order.clear(),
+            "receipt" => altered.candidates.get_mut(&landed).unwrap().adopted.clear(),
+            _ => {
+                altered.recovery_points.insert(task.clone(), "other".into());
+            }
+        }
+        assert!(
+            rt.previous_findings(&altered, &altered.tasks[&task])
+                .is_empty(),
+            "{reason}"
+        );
+    }
+    let mut mismatched = v.clone();
+    let other = v.candidates[&unrelated].reviews[&panel[0]].reruns[0]
+        .proof
+        .clone();
+    mismatched
+        .candidates
+        .get_mut(&rejected)
+        .unwrap()
+        .reviews
+        .get_mut(&panel[1])
+        .unwrap()
+        .reruns[0]
+        .proof = other;
+    assert_eq!(rt.previous_findings(&mismatched, t), notes[..1]);
+
+    // Cancellation after opening the draft must not replace the recovery point.
+    start_attempt(&db, &p, &task, &author, "paused")?;
+    let mut draft = DraftEdits::pinned(&tree, &task, t.round);
+    draft.stage(&tree, vec![boarding()]).await?;
+    let saved = db.put(&p, &serde_json::to_vec(&draft)?)?;
+    db.append(&p, save("paused", &saved, Some(&old.id), false))?;
+    db.append(&p, save("paused", &saved, None, true))?;
+    db.rebuild(&p)?;
+    assert_eq!(rt.previous_findings(&db.view(&p)?, t), notes);
+
+    let fresh = submit(
+        &tree,
+        &task,
+        "fixed",
+        Edit {
+            content: "def board(seats, open): return open and seats > 0\n".into(),
+            ..boarding()
+        },
+    )?;
+    let state = |gate| -> Result<()> {
+        let v = db.view(&p)?;
+        assert_eq!(v.candidates[&fresh].gate(v.epoch, &v.spec), gate);
+        Ok(())
+    };
+    state(Gate::Tests)?;
+    validate(&fresh)?;
+    state(Gate::Review)?;
+    assert!(review(&fresh, &author, None).is_err());
+    review(&fresh, &panel[0], None)?;
+    state(Gate::Review)?;
+    review(&fresh, &panel[1], None)?;
+    state(Gate::Approved)?;
+    let completed = db.view(&p)?;
+    rt.verify(&completed, &completed.candidates[&fresh])?;
+    assert!(rt.previous_findings(&completed, t).is_empty());
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

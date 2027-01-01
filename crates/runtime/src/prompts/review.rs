@@ -14,6 +14,8 @@ enum Sources {
         excerpts: Vec<String>,
         supplied: Vec<String>,
         outputs: Vec<String>,
+        explain_behavior: bool,
+        first_attempt: bool,
     },
 }
 
@@ -37,13 +39,52 @@ enum Verdict {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CodeReading {
-    evidence: String,
+    #[serde(default, deserialize_with = "supplied_string")]
+    evidence: Option<String>,
+    #[serde(default, deserialize_with = "supplied_string")]
+    behavior_explanation: Option<String>,
     source_line: usize,
     verdict: Verdict,
-    #[serde(default)]
-    follow_up: String,
-    #[serde(default)]
-    verification: String,
+    #[serde(default, deserialize_with = "supplied_string")]
+    follow_up: Option<String>,
+    #[serde(default, deserialize_with = "supplied_string")]
+    verification: Option<String>,
+}
+
+// Distinguish a deliberately empty response from an omitted field. Null
+// and other non-string values remain format errors.
+fn supplied_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+// A reviewer can decline a suggestion in one field and leave the other
+// blank. Accept only complete, unambiguous phrases already recognized by
+// intake. The broader intake filter can match prefixes in signed history.
+fn declined_extra(idea: &Suggestion) -> bool {
+    let text = match (idea.title.as_str(), idea.verification.as_str()) {
+        ("", text) | (text, "") => text,
+        _ => return false,
+    };
+    valid_hash(&idea.grant)
+        && !idea.requests_work()
+        && matches!(
+            text.strip_suffix('.')
+                .unwrap_or(text)
+                .to_ascii_lowercase()
+                .as_str(),
+            "none"
+                | "not applicable"
+                | "nothing to do"
+                | "no follow-up"
+                | "no follow-up needed"
+                | "no follow-up is needed"
+                | "no changes needed"
+                | "no changes are needed"
+                | "no further changes needed"
+                | "no further changes are needed"
+                | "no verification needed"
+                | "no verification is needed"
+        )
 }
 
 /// Only these fixed reasons may reach a retry prompt or the local activity
@@ -80,7 +121,7 @@ impl ReviewProblem {
                 "Choose one of the numbered edits or passages actually supplied. Use its reference number, not a file line number or array offset."
             }
             Self::CopiedSource => {
-                "Do not quote the source in evidence. Explain a specific effect of the selected passage in your own words. The broker supplies the quote separately."
+                "Explain a specific effect of the selected passage in your own words. The broker supplies the quote separately."
             }
             Self::NoObservation => {
                 "Give an independent observation about the change. Describe a specific behavior or omission and its consequence. Do not repeat the request, criteria or author summary."
@@ -125,8 +166,17 @@ impl Readings {
     }
 
     pub fn with_suggestions(mut self, grant: Option<&str>) -> Self {
+        // The bounded retry exists to recover independent evidence. Even
+        // after a restart, don't make the reviewer fill two optional fields
+        // again when it has only one chance left to assess this section.
         if let Some(grant) = grant
-            && matches!(self.sources, Sources::Code { .. })
+            && matches!(
+                self.sources,
+                Sources::Code {
+                    first_attempt: true,
+                    ..
+                }
+            )
         {
             let schema = self
                 .prompt
@@ -162,24 +212,38 @@ impl Readings {
                 excerpts,
                 supplied,
                 outputs,
+                explain_behavior,
+                ..
             } => {
                 let r: CodeReading =
                     serde_json::from_str(reply).map_err(|_| ReviewProblem::Format)?;
+                // Check the exact field requested even for providers without
+                // constrained decoding. Both modes use the same evidence gates.
+                let evidence = match (*explain_behavior, r.evidence, r.behavior_explanation) {
+                    (false, Some(text), None) | (true, None, Some(text)) => text,
+                    _ => return Err(ReviewProblem::Format),
+                };
+                let title = r.follow_up.as_deref().unwrap_or_default().trim();
+                let verification = r.verification.as_deref().unwrap_or_default().trim();
                 let suggestion = if matches!(r.verdict, Verdict::Approve)
-                    && !(r.follow_up.trim().is_empty() && r.verification.trim().is_empty())
+                    && !(title.is_empty() && verification.is_empty())
                 {
                     let idea = Suggestion {
                         grant: self.grant.clone().ok_or(ReviewProblem::FollowUp)?,
-                        title: r.follow_up.trim().to_owned(),
-                        verification: r.verification.trim().to_owned(),
+                        title: title.to_owned(),
+                        verification: verification.to_owned(),
                     };
-                    idea.check().map_err(|_| ReviewProblem::FollowUp)?;
-                    idea.requests_work().then_some(idea)
+                    if r.follow_up.is_some() && r.verification.is_some() && declined_extra(&idea) {
+                        None
+                    } else {
+                        idea.check().map_err(|_| ReviewProblem::FollowUp)?;
+                        idea.requests_work().then_some(idea)
+                    }
                 } else {
                     None
                 };
-                let explanation = normalized(&r.evidence);
-                if !(48..=1100).contains(&r.evidence.trim().chars().count()) {
+                let explanation = normalized(&evidence);
+                if !(48..=1100).contains(&evidence.trim().chars().count()) {
                     return Err(ReviewProblem::Length);
                 }
                 if outputs
@@ -196,7 +260,7 @@ impl Readings {
                         approve: matches!(r.verdict, Verdict::Approve),
                         blocking: matches!(r.verdict, Verdict::Reject),
                         suggestion,
-                        evidence: r.evidence,
+                        evidence,
                     },
                     r.source_line,
                     excerpts,
@@ -283,6 +347,14 @@ fn numbered_change(body: &str) -> Result<(String, Vec<String>)> {
 }
 
 pub fn review_code(data: &Value, max_tokens: u32) -> Result<Readings> {
+    review_code_after(data, max_tokens, None)
+}
+
+pub(crate) fn review_code_after(
+    data: &Value,
+    max_tokens: u32,
+    previous: Option<ReviewProblem>,
+) -> Result<Readings> {
     let body = data["change"].as_str().context("missing change")?;
     let (change, excerpts) = numbered_change(body)?;
     // A model can copy an entire diff (including the broker's numbers)
@@ -321,13 +393,28 @@ pub fn review_code(data: &Value, max_tokens: u32) -> Result<Readings> {
         outputs.push(output);
     }
     let ids = (1..=excerpts.len()).collect::<Vec<_>>();
+    // Some small models interpret "evidence" as a request to paste
+    // verbatim excerpts. Ask for behavior on their existing retry only.
+    let explain_behavior = matches!(
+        previous,
+        Some(ReviewProblem::CopiedSource | ReviewProblem::CopiedCheck)
+    );
+    let field = if explain_behavior {
+        "behavior_explanation"
+    } else {
+        "evidence"
+    };
     let schema = object(json!({
-        "evidence":{"type":"string","minLength":48,"maxLength":1100},
+        (field):{"type":"string","minLength":48,"maxLength":1100},
         "source_line":{"type":"integer","enum":ids},
         "verdict":options(&["approve","reject","incomplete"])
     }));
     let prompt = make(
-        "Review this code change on its merits. The diff shows removed lines (-) and added lines (+). Focus on what the new code actually does. In evidence, name the changed operation and explain whether it implements every requirement. Account for missing conditions. Check failing results and exceptions, even when a happy path passed. Explain in your own words without copying the change, task or test output. Cite one of the numbered edits in source_line. Set verdict last. Use approve only for a complete, correct change, reject for failing tests or incorrect behavior, and incomplete for missing evidence.",
+        if explain_behavior {
+            "Review the patch independently. Removed lines (-) are gone. Trace a concrete input or boundary through the added lines (+). In behavior_explanation write two original sentences in plain English. Explain what happens for that input and why it meets or misses the goal. For a test, explain which defect it catches or misses. Do not transcribe code, requirements or logs. Check missing conditions and exceptions even if checks passed. Cite one numbered edit in source_line. Set verdict last. Use approve only for a complete, correct change, reject for failing tests or incorrect behavior, and incomplete for missing evidence."
+        } else {
+            "Review this code change on its merits. The diff shows removed lines (-) and added lines (+). Focus on what the new code actually does. In evidence, name the changed operation and explain whether it implements every requirement. Account for missing conditions. Check failing results and exceptions, even when a happy path passed. Explain in your own words without copying the change, task or test output. Cite one of the numbered edits in source_line. Set verdict last. Use approve only for a complete, correct change, reject for failing tests or incorrect behavior, and incomplete for missing evidence."
+        },
         &input,
         max_tokens.min(1024),
         schema,
@@ -338,6 +425,8 @@ pub fn review_code(data: &Value, max_tokens: u32) -> Result<Readings> {
             excerpts,
             supplied,
             outputs,
+            explain_behavior,
+            first_attempt: previous.is_none(),
         },
         grant: None,
     })
@@ -373,6 +462,122 @@ mod tests {
                 request.decode(&reply.to_string()).err(),
                 Some(ReviewProblem::CopiedCheck)
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_retry_omits_optional_work_even_with_a_live_grant() -> Result<()> {
+        use ReviewProblem::*;
+        let data = json!({"change":"+fn available() -> bool { true }","reproduction":[]});
+        let grant = digest("follow-up permission");
+        let first = review_code_after(&data, 512, None)?.with_suggestions(Some(&grant));
+        let properties = &first.prompt.schema.as_ref().unwrap()["properties"];
+        assert!(properties.get("follow_up").is_some());
+        assert!(properties.get("verification").is_some());
+        for problem in [
+            CopiedSource,
+            CopiedCheck,
+            FollowUp,
+            Format,
+            Length,
+            Citation,
+            NoObservation,
+            ConflictingVote,
+        ] {
+            let retry =
+                review_code_after(&data, 512, Some(problem))?.with_suggestions(Some(&grant));
+            let schema = retry.prompt.schema.as_ref().unwrap();
+            assert_eq!(
+                schema["properties"].as_object().unwrap().len(),
+                3,
+                "{problem}"
+            );
+            assert!(retry.grant.is_none());
+            assert!(!retry.prompt.system.contains("follow_up"));
+            assert_eq!(retry.prompt.max_tokens, first.prompt.max_tokens);
+            let field = if matches!(problem, CopiedSource | CopiedCheck) {
+                "behavior_explanation"
+            } else {
+                "evidence"
+            };
+            let mut vote = json!({(field):OBSERVATION,"source_line":1,"verdict":"approve"});
+            let (assessment, _) = retry.decode(&vote.to_string())?;
+            assert!(assessment.approve && assessment.suggestion.is_none());
+            // An unconstrained provider cannot smuggle a new work request
+            // through the final evidence turn.
+            vote["follow_up"] = json!("Document the behavior in the public API.");
+            vote["verification"] = json!("Check the generated reference contains the example.");
+            assert_eq!(retry.decode(&vote.to_string()).err(), Some(FollowUp));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn copied_material_retry_changes_the_question_but_keeps_every_evidence_check() -> Result<()> {
+        use ReviewProblem::*;
+        let source =
+            "fn free(capacity: usize, booked: usize) -> usize { capacity.saturating_sub(booked) }";
+        let data =
+            json!({"change":format!("+{source}"),"reproduction":[{"passed":true,"output":RESULT}]});
+        let original = review_code(&data, 512)?;
+        let reply = |line, text: &str, verdict: &str| json!({"behavior_explanation":text,"source_line":line,"verdict":verdict});
+        let mut wrong = reply(1, OBSERVATION, "approve");
+        let valid = wrong.clone();
+        wrong["evidence"] = json!(OBSERVATION);
+        let old = json!({"evidence":OBSERVATION,"source_line":1,"verdict":"approve"});
+        assert_eq!(original.decode(&valid.to_string()).err(), Some(Format));
+        assert!(original.decode(&old.to_string()).is_ok());
+        let grant = digest("review");
+        for reason in [CopiedSource, CopiedCheck] {
+            let retry = review_code_after(&data, 512, Some(reason))?.with_suggestions(Some(&grant));
+            assert_eq!(retry.prompt.prompt, original.prompt.prompt);
+            assert_eq!(retry.prompt.max_tokens, original.prompt.max_tokens);
+            let schema = retry.prompt.schema.as_ref().unwrap();
+            assert!(schema["properties"].get("evidence").is_none());
+            assert_eq!(
+                schema["properties"]["behavior_explanation"],
+                original.prompt.schema.as_ref().unwrap()["properties"]["evidence"]
+            );
+            assert_eq!(schema["properties"]["source_line"]["enum"], json!([1]));
+            for (reply, expected) in [
+                (old.clone(), Format),
+                (wrong.clone(), Format),
+                (json!({"verdict":"reject","source_line":1}), Format),
+                (
+                    json!({"verdict":"reject","source_line":1,"behavior_explanation":null}),
+                    Format,
+                ),
+                (reply(0, OBSERVATION, "approve"), Citation),
+                (reply(1, "Looks good", "approve"), Length),
+                (reply(1, &source.to_uppercase(), "reject"), CopiedSource),
+                (reply(1, RESULT, "approve"), CopiedCheck),
+            ] {
+                assert_eq!(retry.decode(&reply.to_string()).err(), Some(expected));
+            }
+            for verdict in ["approve", "reject", "incomplete"] {
+                let mut answer = reply(1, OBSERVATION, verdict);
+                answer["follow_up"] = json!("");
+                answer["verification"] = json!("");
+                let (assessment, citation) = retry.decode(&answer.to_string())?;
+                assert_eq!(assessment.evidence, OBSERVATION);
+                assert_eq!(citation, format!("+{source}"));
+                assert_eq!(assessment.approve, verdict == "approve");
+                assert_eq!(assessment.blocking, verdict == "reject");
+                assert!(assessment.suggestion.is_none());
+            }
+        }
+        for reason in [
+            Format,
+            Length,
+            FollowUp,
+            Citation,
+            NoObservation,
+            ConflictingVote,
+        ] {
+            let ordinary = review_code_after(&data, 512, Some(reason))?;
+            assert_eq!(ordinary.prompt.schema, original.prompt.schema);
+            assert_eq!(ordinary.prompt.system, original.prompt.system);
         }
         Ok(())
     }
@@ -442,12 +647,84 @@ mod tests {
         let (declined, _) = reading.decode(&vote.to_string())?;
         assert!(declined.approve && !declined.blocking && declined.suggestion.is_none());
         vote["verification"] = json!("");
+        vote["follow_up"] = json!("Improve the seat count tooltip");
         assert_eq!(
             reading.decode(&vote.to_string()).err(),
             Some(ReviewProblem::FollowUp)
         );
         vote["follow_up"] = json!("");
         assert!(reading.decode(&vote.to_string())?.0.suggestion.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_decline_preserves_only_an_independently_grounded_review() -> Result<()> {
+        use ReviewProblem::*;
+        let title = "Keep available seats at zero when capacity is exceeded.";
+        let work = issue_plan(title, &rules(title), &kithrail_project::example()?.0)?.remove(0);
+        let data = json!({"change":"+cap.saturating_sub(n)","reproduction":[{"passed":true,"output":RESULT}]});
+        let grant = digest("intake");
+        let reading = review_code(&data, 512)?.with_suggestions(Some(&grant));
+        let assess = |reply: &Value| reading.assess(&reply.to_string(), &work, "");
+        let mut reply = json!({"verdict":"approve","source_line":1,"evidence":OBSERVATION,
+            "follow_up":"No further changes are needed.", "verification":""});
+        let answer = reply.to_string();
+        assert_eq!(
+            review_code(&data, 512)?.decode(&answer).err(),
+            Some(FollowUp)
+        );
+        assert_eq!(
+            review_code(&data, 512)?
+                .with_suggestions(Some("bad"))
+                .decode(&answer)
+                .err(),
+            Some(FollowUp)
+        );
+        for (field, value, problem) in [
+            ("evidence", json!(""), Length),
+            ("evidence", json!(RESULT), CopiedCheck),
+            ("evidence", json!(title), NoObservation),
+            ("source_line", json!(0), Citation),
+            ("verification", Value::Null, Format),
+        ] {
+            let mut invalid = reply.clone();
+            invalid[field] = value;
+            assert_eq!(assess(&invalid).err(), Some(problem));
+        }
+        let mut missing = reply.clone();
+        missing.as_object_mut().unwrap().remove("verification");
+        assert_eq!(assess(&missing).err(), Some(FollowUp));
+        for (idea, check) in [
+            ("No further changes are needed.", ""),
+            ("", "No verification needed."),
+            ("None", ""),
+            ("", ""),
+        ] {
+            reply["follow_up"] = json!(idea);
+            reply["verification"] = json!(check);
+            let (vote, quote) = assess(&reply)?;
+            assert!(vote.approve && !vote.blocking && vote.suggestion.is_none());
+            assert_eq!(vote.evidence, OBSERVATION);
+            assert_eq!(quote, "+cap.saturating_sub(n)");
+        }
+        for (idea, check) in [
+            ("...", ""),
+            ("Nothing else to report", ""),
+            ("No changes needed. Add a badge.", ""),
+            ("None, except for a new tooltip", ""),
+            ("", "No verification needed. Add a badge."),
+            ("Improve the seat count tooltip", ""),
+            ("", "Check zero remaining seats."),
+            (
+                "Change membership permissions",
+                "Verify access on all accounts.",
+            ),
+            ("Add a tooltip", "Verify the release credentials."),
+        ] {
+            reply["follow_up"] = json!(idea);
+            reply["verification"] = json!(check);
+            assert_eq!(assess(&reply).err(), Some(FollowUp), "{idea} / {check}");
+        }
         Ok(())
     }
 

@@ -2,6 +2,7 @@
 //! checksums are eligible. The host never opens the archive or runs Cargo.
 //! All project and package code executes inside the existing private guest.
 use super::*;
+use crate::workflow::setup::Hold;
 use kithrail_isolation::Session;
 use kithrail_project::{CargoPlan, Package, Tree};
 use std::collections::BTreeSet;
@@ -107,29 +108,48 @@ impl Transfer {
     }
 }
 
-const REQUIRED: &str =
-    "Prepare Rust dependencies in Projects for the selected workspace packages on this computer.";
-
-// A package selection explicitly requires an approved offline registry.
-// Planning and inspection need only the repository index. Recheck the
-// committed lockfile object IDs against the actual tree at materialization.
 impl Runtime {
+    // Dispatch is synchronous. Remember only a proven mismatch, not every
+    // change of revision. An unrelated publication can reuse the same locks.
     pub(crate) fn cargo_problem(&self, v: &View) -> Result<Option<&'static str>> {
-        if v.spec.cargo_roots.is_empty() {
-            return Ok(None);
+        let Some(layer) = self.db.cargo_layer::<Layer>(&v.project)? else {
+            return Ok((!v.spec.cargo_roots.is_empty()).then_some(Hold::CargoRequired.message()));
+        };
+        let stale = layer.plan.locks.is_empty()
+            || layer.plan.roots != v.spec.cargo_roots
+            || layer
+                .plan
+                .roots
+                .keys()
+                .any(|p| !layer.plan.locks.contains_key(p))
+            || self
+                .stale_cargo
+                .lock()
+                .get(&v.project)
+                .is_some_and(|(spec, id)| id == &layer.id && *spec == digest(&v.spec));
+        Ok(stale.then_some(Hold::CargoStale.message()))
+    }
+
+    // Use the exact authorized tree, including replicated inputs and signed
+    // integrations. Never use the working copy or the checkout's current HEAD.
+    fn checked_layer(&self, v: &View, tree: &Tree) -> Result<Option<Layer>> {
+        ensure!(tree.spec == v.spec, "pinned workspace changed");
+        let layer = self.db.cargo_layer::<Layer>(&v.project)?;
+        if let Some(layer) = &layer {
+            if !layer.plan.applicable(tree) {
+                self.stale_cargo
+                    .lock()
+                    .insert(v.project.clone(), (digest(&v.spec), layer.id.clone()));
+                bail!(Hold::CargoStale);
+            }
+        } else if !tree.spec.cargo_roots.is_empty() {
+            bail!(Hold::CargoRequired);
         }
-        let prepared = self
-            .db
-            .cargo_layer::<Layer>(&v.project)?
-            .is_some_and(|layer| {
-                layer.plan.roots == v.spec.cargo_roots
-                    && layer
-                        .plan
-                        .roots
-                        .keys()
-                        .all(|path| layer.plan.locks.contains_key(path))
-            });
-        Ok((!prepared).then_some(REQUIRED))
+        Ok(layer)
+    }
+
+    pub(super) fn preflight_cargo(&self, v: &View, tree: &Tree) -> Result<()> {
+        self.checked_layer(v, tree).map(drop)
     }
     /// There is deliberately no network path in materialization. A model or
     /// project edit to a lockfile can never trigger automatic downloads.
@@ -139,11 +159,7 @@ impl Runtime {
         v: &View,
         tree: &Tree,
     ) -> Result<()> {
-        if let Some(layer) = self.db.cargo_layer::<Layer>(&v.project)? {
-            ensure!(
-                layer.plan.applicable(tree),
-                "the authorized Cargo.lock files or package selections changed. Refresh or remove the offline registry"
-            );
+        if let Some(layer) = self.checked_layer(v, tree)? {
             let mut groups = Map::<Vec<u8>>::new();
             for p in &layer.plan.packages {
                 let (line, archive) = self
@@ -168,8 +184,6 @@ impl Runtime {
                     .await?;
             }
             session.seed(".cargo/config.toml", CONFIG, false).await?;
-        } else {
-            ensure!(tree.spec.cargo_roots.is_empty(), "{REQUIRED}");
         }
         session.materialize(tree).await
     }
@@ -303,6 +317,7 @@ impl Runtime {
             "project changed during preparation"
         );
         self.db.install_layer(p, Some(&layer), &hashes)?;
+        self.stale_cargo.lock().remove(p);
         self.db.remove_local(&format!("baseline/{p}"))?;
         drop(state);
         self.bump("");
@@ -320,6 +335,7 @@ impl Runtime {
         );
         self.db
             .install_layer::<Layer>(project, None, &BTreeSet::new())?;
+        self.stale_cargo.lock().remove(project);
         self.db.remove_local(&format!("baseline/{project}"))?;
         drop(state);
         self.bump("");

@@ -10,11 +10,16 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
-from soak import Node, converge
-from verify_local_team import stage
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from soak import Node, converge, private_home
+from trial_repository import stage
 from verify_distributed_team import state,wait_for
+from verify_install import verify_reward_choice, verify_wallet_free
 
 OBJECTIVE = """Write a short station notice for the Sunrise express train from Alder station to Birch station.
 Write a short station notice for the Moonrise express train from Birch station to Cedar station.
@@ -105,6 +110,8 @@ def run(args,root,stack):
     for name in ["owner","writer","reviews"]:
         node=Node(root,binary,name,mode="local")
         stack.callback(node.stop)
+        if args.decline_rewards:
+            verify_reward_choice(node.rpc("status"), node.rpc, decline_only=True)
         nodes.append(node)
     owner=nodes[0]
     project=owner.rpc("create",spec={"version":1,"name":"Valley express","vision":"Write clear, accurate passenger information for a railway.","allowed_providers":["local"]})["project"]
@@ -143,6 +150,9 @@ def run(args,root,stack):
     seen=set()
     while time.monotonic()-start<args.timeout:
         snapshots=[state(n,project) for n in nodes]
+        if args.decline_rewards:
+            for snapshot in snapshots:
+                verify_wallet_free(snapshot)
         current=snapshots[0]
         view=current["view"]
         summary=([[(j["label"],(j["task"] or "").split("/")[-1]) for j in s["jobs"]] for s in snapshots],
@@ -256,6 +266,8 @@ def run(args,root,stack):
         n.stop()
         n.start()
         latest=state(n,project)
+        if args.decline_rewards:
+            verify_wallet_free(latest)
         for i in (0,1,2):
             out=root/f'export-{n.device["id"]}-{i}.txt'
             result=subprocess.run(n.command+["document",project,before[i],str(out)],capture_output=True,timeout=10)
@@ -263,6 +275,8 @@ def run(args,root,stack):
                 raise RuntimeError("Restored device cannot distinguish an obsolete document from the accepted one")
         if latest["states"].get(c["id"])!="blocked" or not latest["view"]["paused"]:
             raise RuntimeError("Invalidation lost at restart")
+    if args.decline_rewards:
+        print("All three nodes retained reward opt-out after restart.", flush=True)
     print(json.dumps({"parallel":True,"concurrent_writers":len(overlap),"writers":len(writers),
                       "tasks":3,"approvals":approvals,"assessments":assessments,
                       "integrated_documents":3,"regression_reopened":1,"dependents_invalidated":1,
@@ -277,12 +291,14 @@ def main():
     parser.add_argument("--interrupt",action="store_true",help="Stop one node mid-task and require recovery on another")
     from verify_install import add_activity_option
     add_activity_option(parser)
+    parser.add_argument("--decline-rewards", action="store_true",
+                        help="Decline KITH on each new node and verify the choice through work and restarts")
     parser.add_argument("--timeout", type=int, help="Overall work deadline, including idle time")
     args=parser.parse_args()
     if args.timeout is None:
         args.timeout = 1800 if args.while_active else 2400
-    with tempfile.TemporaryDirectory(prefix="kr-objective-") as tmp, ExitStack() as stack:
-        run(args,Path(tmp).resolve(),stack)
+    with tempfile.TemporaryDirectory(prefix="kr-objective-") as tmp, private_home(tmp) as root, ExitStack() as stack:
+        run(args,root,stack)
 
 
 if __name__=="__main__":

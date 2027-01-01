@@ -1,0 +1,131 @@
+use super::*;
+use kithrail_identity::Identity;
+
+// Both projects know the same reviewer. Control link observations directly so
+// neither network timing nor a provider is needed to exercise the dashboard.
+fn share(db: &Store, peer: &Store, name: &str) -> Result<Id> {
+    let project = db.create(ProjectSpec::observe(name, "Check a timetable"))?;
+    let invite = db.invite(
+        &project,
+        Grant {
+            device: peer.identity().device(),
+            role: Role::Executor,
+            trusted: true,
+            expires: 0,
+        },
+        600,
+    )?;
+    peer.join(&db.identity().id(), &invite)?;
+    peer.ingest(&project, &db.records(&project, &db.record_ids(&project)?)?)?;
+    let agent = prompts::agent(
+        &crate::tests::local(&project, &["review"]),
+        &peer.identity().id(),
+        Profile {
+            name: "Fixture Reviewer".into(),
+            personality: None,
+            presentation: "neutral".into(),
+            avatar: Avatar::default(),
+        },
+    )?;
+    let profile = peer.append(&project, Action::Profile { agent })?;
+    db.ingest(&project, &[profile])?;
+    Ok(project)
+}
+
+fn link(peer: &Device, project: &str, last_sync: u64, online: bool) -> (Id, Link) {
+    (
+        format!("{project}/{}", peer.endpoint),
+        Link {
+            project: project.into(),
+            endpoint: peer.endpoint.clone(),
+            last_sync,
+            online,
+            ..Link::default()
+        },
+    )
+}
+
+#[test]
+fn peer_presence_spans_projects_but_reviewers_stay_project_scoped() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    let db = Store::open(home.path().join("db"), Identity::generate())?;
+    let peer = Store::open(other.path().join("db"), Identity::generate())?;
+    let local = db.identity().device();
+    let remote = peer.identity().device();
+    let a = share(&db, &peer, "East")?;
+    let b = share(&db, &peer, "West")?;
+    let rt = Runtime::new(db, home.path().into(), None)?;
+    let initial = rt.dashboard(None)?;
+    assert_eq!(
+        initial["peers"][&local.id],
+        json!({"endpoint":local.endpoint, "online":true, "last_sync":0})
+    );
+    assert_eq!(
+        initial["peers"][&remote.id],
+        json!({"endpoint":remote.endpoint, "online":false, "last_sync":0})
+    );
+
+    let at = now();
+    for (active, other) in [(&a, &b), (&b, &a)] {
+        rt.state.lock().links = Map::from([link(&remote, active, at, true)]);
+        let selected = rt.dashboard(Some(active))?;
+        assert_eq!(selected["local_team"]["reviewers"], 1);
+        let missing = rt.dashboard(Some(other))?;
+        assert_eq!(missing["local_team"]["reviewers"], 0);
+        assert_eq!(missing["peers"], selected["peers"]);
+        assert_eq!(
+            missing["peers"][&remote.id],
+            json!({"endpoint":remote.endpoint, "online":true, "last_sync":at})
+        );
+        rt.state
+            .lock()
+            .links
+            .extend([link(&remote, other, at - 300, true)]);
+        let stale = rt.dashboard(Some(other))?;
+        assert_eq!(stale["peers"], missing["peers"]);
+        assert_eq!(stale["local_team"]["reviewers"], 0);
+        assert_eq!(stale["links"].as_object().unwrap().len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_failed_and_revoked_links_do_not_keep_a_device_online() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let db = Store::open(home.path().join("db"), Identity::generate())?;
+    let peer = Identity::generate().device();
+    let grant = Grant {
+        device: peer.clone(),
+        role: Role::Executor,
+        trusted: true,
+        expires: 0,
+    };
+    let a = db.create(crate::tests::project())?;
+    let b = db.create(crate::tests::project())?;
+    db.invite(&a, grant.clone(), 600)?;
+    db.invite(&b, grant, 600)?;
+    let rt = Runtime::new(db, home.path().into(), None)?;
+    let at = now();
+    rt.state.lock().links = Map::from([link(&peer, &a, at, false), link(&peer, &b, at - 60, true)]);
+    let offline = rt.dashboard(Some(&b))?;
+    assert_eq!(
+        offline["peers"][&peer.id],
+        json!({"endpoint":peer.endpoint, "online":false, "last_sync":at})
+    );
+    rt.state.lock().links.extend([link(&peer, &a, at, true)]);
+    assert_eq!(rt.dashboard(Some(&b))?["peers"][&peer.id]["online"], true);
+    rt.db.revoke(&a, &peer.id)?;
+    let partial = rt.dashboard(Some(&b))?;
+    assert_eq!(
+        partial["peers"][&peer.id],
+        json!({"endpoint":peer.endpoint, "online":false, "last_sync":at - 60})
+    );
+    assert_eq!(partial["links"].as_object().unwrap().len(), 1);
+    rt.db.revoke(&b, &peer.id)?;
+    let removed = rt.dashboard(Some(&a))?;
+    assert!(removed["peers"].get(&peer.id).is_none());
+    assert_eq!(removed["links"], json!({}));
+    assert_eq!(removed["peers"][rt.db.identity().id()]["online"], true);
+    Ok(())
+}

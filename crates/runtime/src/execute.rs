@@ -1,15 +1,15 @@
 mod feedback;
-pub(crate) use feedback::{EditProblem, blockers};
+pub(crate) use feedback::{EditProblem, blockers, blocking_ids, same_outputs};
 pub(super) mod findings;
 mod rebase;
-mod recovery;
+pub(crate) mod recovery;
 mod review_checkpoint;
 pub(crate) mod steering;
 mod turns;
 use super::*;
 use crate::{
     prompts::*,
-    workflow::{directed, discovery_key, profile_key},
+    workflow::{directed, profile_key, setup::Hold as SetupHold},
 };
 use kithrail_isolation::{Report, Session};
 use kithrail_project::{
@@ -19,7 +19,7 @@ use kithrail_protocol::Reply;
 use kithrail_publisher::{Enrollment, Journal, Outcome};
 use std::{collections::BTreeSet, time::Instant};
 
-fn text_budget(b: &kithrail_providers::Binding, max: u32) -> usize {
+pub(super) fn text_budget(b: &kithrail_providers::Binding, max: u32) -> usize {
     b.context
         .saturating_sub(max)
         .saturating_sub(1024)
@@ -178,7 +178,12 @@ impl Runtime {
         self.assemble_tree(v, None, limit).await
     }
 
-    async fn assemble_tree(&self, v: &View, local: Option<Assignment>, limit: u64) -> Result<Tree> {
+    pub(crate) async fn assemble_tree(
+        &self,
+        v: &View,
+        local: Option<Assignment>,
+        limit: u64,
+    ) -> Result<Tree> {
         let db = self.db.clone();
         let project = v.project.clone();
         let objects: kithrail_project::ReadObject = Arc::new(move |hash| db.get(&project, hash));
@@ -229,6 +234,9 @@ impl Runtime {
     }
     async fn guest(&self, job: &Job, v: &View, tree: Option<&Tree>) -> Result<Session> {
         self.permitted(job, v)?;
+        if let Some(tree) = tree {
+            self.preflight_cargo(v, tree)?;
+        }
         let vm = self
             .state
             .lock()
@@ -450,6 +458,7 @@ impl Runtime {
         let deadline = account
             .into_iter()
             .chain((grant.expires != 0).then_some(grant.expires))
+            .chain(self.public_expiry(&job.project))
             .min();
         let Some(end) = deadline else {
             return self.perform_authorized(job).await;
@@ -472,6 +481,7 @@ impl Runtime {
     async fn perform_authorized(self: &Arc<Self>, job: &Job) -> Result<()> {
         let mut v = self.db.view(&job.project)?;
         self.permitted(job, &v)?;
+        self.record_reward_start(job, &v)?;
         let notice = self.coordinate(job, &v).await?;
         ensure!(!job.token.is_cancelled(), "job interrupted");
         if notice.is_some() {
@@ -527,18 +537,29 @@ impl Runtime {
             .map(|a| a.profile.clone());
         let profile = match saved.clone().or(known) {
             Some(p) if full_name(&p.name) => p,
-            Some(mut p) => {
-                // Keep the exact appearance of older agents. The ordinary
-                // connection path enforces the same grant, billing and slot
-                // limits as a first introduction.
-                let prompt = name_prompt(b.endpoint.kind(), &b.model, &node);
-                let reply = self.generate(job, &prompt, false).await?;
-                p.name = serde_json::from_str::<FullName>(&reply.text)?.display()?;
-                p
-            }
-            None => {
-                let reply = self.generate(job, &onboard(b, &node), false).await?;
-                connection_profile(&reply.text).context("invalid profile from connection test")?
+            prior => {
+                let prompt = if prior.is_some() {
+                    name_prompt(b.endpoint.kind(), &b.model, &node)
+                } else {
+                    onboard(b, &node)
+                };
+                let decode = move |reply: Completion| match prior {
+                    // Preserve the exact appearance of older agents.
+                    Some(mut p) => {
+                        p.name = serde_json::from_str::<FullName>(&reply.text)?.display()?;
+                        Ok(p)
+                    }
+                    None => connection_profile(&reply.text)
+                        .context("invalid profile from connection test"),
+                };
+                if b.payment.account().is_some() {
+                    // A name can meet the provider schema but be unusable.
+                    // Keep its shared hold until the owner reconciles it.
+                    self.generate_checked(job, &prompt, CallPlan::single(false), &[], None, decode)
+                        .await?
+                } else {
+                    decode(self.generate(job, &prompt, false).await?)?
+                }
             }
         };
         self.permitted(job, &self.db.view(&job.project)?)?;
@@ -574,30 +595,27 @@ impl Runtime {
         let tree = self.context_tree(v).await?;
         let mut guest = self.guest(job, v, None).await?;
         let mut classification = rules(&o.title);
-        let abilities = &v.agents[job.worker()?].capabilities;
+        let agent = &v.agents[job.worker()?];
+        let binding = job.provider.as_ref().context("no model")?.binding();
         // A generalist follows just one path. Don't spend an extra model
         // turn on classification before generating a complete plan.
-        let classify_only = routing::classify_only(v, o, &v.agents[job.worker()?], job.local());
+        let route = routing::Planning::route(
+            agent,
+            routing::simple(v, o),
+            &o.title,
+            self.settings().max_tokens,
+        );
         let mut classified = false;
-        if classify_only
-            && let Ok(c) = self
-                .generate_in(&mut guest, job, &classify(&o.title), urgent)
-                .await
+        let classifier = (route == routing::Planning::Classify
+            && self.classification_available(&binding.endpoint))
+        .then(|| classify(&o.title))
+        .filter(|prompt| routing::Planning::fits(prompt, binding.context));
+        if let Some(prompt) = &classifier
+            && let Ok(c) = self.generate_in(&mut guest, job, prompt, urgent).await
         {
-            classified = serde_json::from_str::<Classification>(&c.text).is_ok();
-            classification = refine(&o.title, &c.text);
+            (classification, classified) = assessed_advice(&o.title, &c.text);
         }
-        let max = self.settings().max_tokens.min(3072);
-        let mut data = self.context(job, v, &o.title, &tree, max).await?;
-        data["objective"] = json!(o.title);
-        if o.revision == 1
-            && let Some(origin) = v.origins.get(objective)
-        {
-            data["untrusted_origin"] = json!(origin);
-        }
-        if let Some(target) = v.goals.get(objective).and_then(|g| g.target.as_ref()) {
-            data["combined_result"] = json!(target.description());
-        }
+        let target = v.goals.get(objective).and_then(|g| g.target.as_ref());
         let report = v.issue_title(o);
         // Keep the full report for classification and model context. Only
         // the headline carries explicit structure for the fallback parser.
@@ -606,16 +624,45 @@ impl Runtime {
         } else {
             None
         };
-        if let Some(pattern) = pattern {
-            data["project_guidance"] = json!(pattern.reason);
-        }
+        let approved = pattern
+            .map(|_| rule_plan(&o.title, &classification, &v.spec))
+            .transpose()?;
+        let single_edit = o.priority == Priority::Directed
+            && report.is_none()
+            && pattern.is_none()
+            && classification.risk == Risk::Routine
+            && single_line_edit(&o.title, &tree);
         let mut rejection = String::from("invalid structured output");
         let mut model_plan = None;
-        let plan_with_model = !classify_only && abilities.contains("plan");
-        if plan_with_model {
+        let mut attempted_plan = false;
+        if let routing::Planning::Model(max) = route
+            && !single_edit
+        {
+            let mut data = self.context(job, v, &o.title, &tree, max).await?;
+            data["objective"] = json!(o.title);
+            if o.revision == 1
+                && let Some(origin) = v.origins.get(objective)
+            {
+                data["untrusted_origin"] = json!(origin);
+            }
+            if let Some(target) = target {
+                data["combined_result"] = json!(target.description());
+            }
+            if let Some(pattern) = pattern {
+                data["project_guidance"] = json!(pattern.reason);
+            }
             let retry = job.local() && pattern.is_none() && self.settings().max_generations >= 2;
+            let scope = report.map_or_else(
+                || direct_title(&o.title, &v.spec),
+                std::borrow::Cow::Borrowed,
+            );
+            let parse = if report.is_some() {
+                parse_scoped_plan
+            } else {
+                parse_plan
+            };
             for generation in 0..=usize::from(retry) {
-                let mut prompt = plan(report.unwrap_or(&o.title), &data, max);
+                let mut prompt = plan(&scope, &data, max);
                 if report.is_some() {
                     prompt.system.push_str(" Treat the original issue as a report of the desired behavior. Do not turn reproduction steps, logs, examples or quoted messages into separate deliverables.");
                 }
@@ -624,15 +671,31 @@ impl Runtime {
                     self.progress_label(job, "Correcting task dependencies", false);
                     prompt.system.push_str(&format!("\nRevise the previous plan. Validation requires you to {rejection}. Use separate keys for deliverables that can be worked on concurrently. Refer to all prerequisite keys in depends. Provide measurable criteria for each deliverable."));
                 }
+                if !routing::Planning::fits(&prompt, binding.context) {
+                    break;
+                }
+                attempted_plan = true;
                 match self.generate_in(&mut guest, job, &prompt, urgent).await {
                     Ok(result) => {
-                        match parse_plan(
+                        match parse(
                             report.unwrap_or(&o.title),
                             &result.text,
                             &classification,
                             &v.spec,
                         ) {
-                            Ok(parsed) if pattern.is_none_or(|p| covers_pattern(&parsed.0, p)) => {
+                            Ok(parsed) if target.is_some() && !Work::room_for_target(&parsed.0) => {
+                                rejection = "reserve one criterion for the objective target".into();
+                                break;
+                            }
+                            Ok(parsed) if !fits_plan_record(&parsed.0) => {
+                                rejection = "fit the plan in a single signed record".into();
+                                break;
+                            }
+                            Ok(parsed)
+                                if approved
+                                    .as_deref()
+                                    .is_none_or(|p| covers_pattern(&parsed.0, p)) =>
+                            {
                                 model_plan = Some(parsed);
                                 break;
                             }
@@ -657,8 +720,16 @@ impl Runtime {
                             }
                         }
                     }
-                    Err(e) if job.local() && e.is::<kithrail_providers::InvalidOutput>() => break,
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        // A completed, malformed plan has already used its turn.
+                        // Use the same rules as for an invalid graph, preserving
+                        // any outstanding charge. Never retry a hosted call here.
+                        if job.token.is_cancelled() || !e.is::<kithrail_providers::InvalidOutput>()
+                        {
+                            return Err(e);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -666,18 +737,34 @@ impl Runtime {
         let (tasks, reason, alternatives) = if let Some(x) = model_plan {
             x
         } else {
-            if plan_with_model {
+            if attempted_plan {
                 self.activity(&v.project,format!("The proposed plan did not pass validation ({rejection}). Using the objective and project rules to define tasks."),false);
+            } else if !single_edit
+                && agent.capabilities.contains("plan")
+                && route != routing::Planning::Classify
+            {
+                self.activity(
+                    &v.project,
+                    "The planning request exceeds this model's context budget. Using the objective and project rules to define tasks.",
+                    false,
+                );
             }
             (
                 if let Some(headline) = report {
                     issue_plan(headline, &classification, &v.spec)?
+                } else if let Some(tasks) = approved {
+                    tasks
                 } else {
                     rule_plan(&o.title, &classification, &v.spec)?
                 },
-                pattern.map(|p| p.reason.clone()).unwrap_or_else(|| {
-                    "Used deterministic task boundaries and the mandatory project checks.".into()
-                }),
+                if single_edit {
+                    "The request specifies one line in one writable file. Keep the edit and its required checks together.".into()
+                } else {
+                    pattern.map(|p| p.reason.clone()).unwrap_or_else(|| {
+                        "Used deterministic task boundaries and the mandatory project checks."
+                            .into()
+                    })
+                },
                 vec![],
             )
         };
@@ -702,9 +789,9 @@ impl Runtime {
                 links,
             },
         )?;
-        if plan_with_model {
+        if attempted_plan {
             self.record_check(job, routing::Check::Plan, proposed);
-        } else if classify_only {
+        } else if classifier.is_some() {
             self.record_check(job, routing::Check::Classify, classified);
         }
         self.bump(&v.project);
@@ -746,12 +833,13 @@ impl Runtime {
         if a.failure.is_some() || a.result.is_some() || a.suspended {
             return;
         }
-        if cancelled {
+        let hold = error.downcast_ref::<SetupHold>();
+        if cancelled || hold.is_some() {
             let _ = self.checkpoint(
                 &job.project,
                 attempt,
-                a.checkpoint
-                    .as_deref()
+                hold.map(|reason| reason.message())
+                    .or(a.checkpoint.as_deref())
                     .unwrap_or("Interrupted. Recreate from the approved snapshot."),
                 a.artifact.clone(),
                 true,
@@ -854,12 +942,16 @@ impl Runtime {
             )?;
             return Ok(());
         }
-        self.event(
-            &v.project,
-            Action::Start {
-                attempt: attempt.into(),
-            },
-        )?;
+        if !self.start_implementation(job, attempt)? {
+            self.checkpoint(
+                &v.project,
+                attempt,
+                "Rechecking the assignment after the available work changed.",
+                None,
+                true,
+            )?;
+            return Ok(());
+        }
         self.checkpoint(
             &v.project,
             attempt,
@@ -867,23 +959,73 @@ impl Runtime {
             None,
             false,
         )?;
-        let execution = self.attempt(job, &current, task, attempt);
+        self.run_claimed(job, self.attempt(job, &current, task, attempt), || {
+            let latest = self.db.view(&v.project)?;
+            self.permitted(job, &latest)?;
+            if !self.defer_displaced(job, &latest) {
+                self.event(&v.project, claim())?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn run_claimed<T>(
+        &self,
+        job: &Job,
+        execution: impl std::future::Future<Output = Result<T>>,
+        renew: impl Fn() -> Result<()>,
+    ) -> Result<T> {
+        use futures_util::FutureExt;
         tokio::pin!(execution);
         loop {
-            tokio::select! {
-                result=&mut execution=>return result,
-                _=job.token.cancelled()=>bail!("work interrupted"),
-                _=tokio::time::sleep(Duration::from_secs(60))=>{
-                    self.permitted(job,&self.db.view(&v.project)?)?;
-                    self.event(&v.project,claim())?;
+            let lease = tokio::select! {
+                biased;
+                _ = job.token.cancelled() => Err(anyhow::anyhow!("work interrupted")),
+                result = &mut execution => return result,
+                _ = tokio::time::sleep(Duration::from_secs(60)) => renew(),
+            };
+            if let Err(error) = lease {
+                // Let a cancelled adapter acknowledge a preflight that never
+                // reached dispatch. No grace timer, no retry and no waiting
+                // for a provider. Pending or ambiguous calls stay reserved.
+                let final_poll = job.token.is_cancelled()
+                    && self
+                        .state
+                        .lock()
+                        .inflight
+                        .values()
+                        .any(|key| key == &job.key);
+                if final_poll {
+                    let _ = execution.as_mut().now_or_never();
                 }
+                return Err(error);
             }
         }
     }
     async fn attempt(self: &Arc<Self>, job: &Job, v: &View, t: &Task, attempt: &str) -> Result<()> {
         let start = Instant::now();
-        let tree = self.tree(v).await?;
-        let mut session = self.guest(job, v, Some(&tree)).await?;
+        let tree = self.tree(v).await.map_err(|error| {
+            if self.assigned(v).is_ok_and(|a| SetupHold::missing(&a)) {
+                error.context(SetupHold::Checkout)
+            } else {
+                error
+            }
+        })?;
+        // The Git index can take long enough for disk headroom to change.
+        // Boot still independently verifies the image and enforces its limits.
+        let vm = self.state.lock().dispatch_settings().vm;
+        if let Some(vm) = vm
+            && kithrail_isolation::free_mib(&vm.scratch).is_ok_and(|free| {
+                free < u64::from(vm.limits.disk_mib) + u64::from(vm.limits.min_free_mib)
+            })
+        {
+            bail!(SetupHold::Capacity);
+        }
+        let mut session = self
+            .guest(job, v, Some(&tree))
+            .await
+            .map_err(SetupHold::boot_error)?;
         let settings = self.settings();
         let max = t.work.needs.tokens.min(settings.max_tokens);
         let mut data = self.context(job, v, &t.work.title, &tree, max).await?;
@@ -910,7 +1052,7 @@ impl Runtime {
         let mut checkpoint = None;
         let mut prepared = false;
         let mut revisit = false;
-        let resumed = match self.recover_work(v, t, &tree).await {
+        let resumed = match self.recover_work(v, t, &tree, Some(attempt)).await {
             Ok(value) => value,
             Err(problem) => {
                 job.token.cancel();
@@ -925,7 +1067,8 @@ impl Runtime {
         };
         if let Some((old, work)) = resumed {
             let _lease = self.db.preserve();
-            let correcting = v.correction(old).is_some();
+            let ci = v.ci_source(t).is_some_and(|c| c.attempt == old.id);
+            let correcting = ci || v.correction(old).is_some();
             let moved = !old.basis.is_empty() && old.basis != job.spec;
             let mut skipped = 0;
             match work {
@@ -936,33 +1079,7 @@ impl Runtime {
                 }
                 recovery::Work::Draft { edits, changed } => {
                     skipped = changed.len();
-                    let next = v.next_step(old);
-                    if let Some(step) = next {
-                        data["next_step"] = json!(step);
-                    }
-                    revisit = v.persistent(t)
-                        && (moved || correcting || next.is_some() || v.failed_attempts(t) > 0);
-                    data["resumed"] = if moved {
-                        data["changed_inputs"] = json!(
-                            changed
-                                .iter()
-                                .take(4)
-                                .map(|p| p.chars().take(160).collect::<String>())
-                                .collect::<Vec<_>>()
-                        );
-                        json!(format!(
-                            "A teammate integrated another change. Only edits against identical files were carried forward. {skipped} conflicting edits were left out. Inspect current sources including changed_inputs and finish the task against the new revisions. All checks and reviews must run again."
-                        ))
-                    } else if correcting {
-                        data["rejected_draft"] = json!(true);
-                        json!(
-                            "The rejected source edits are staged. Inspect them and address the previous findings. All checks and reviews will run again."
-                        )
-                    } else {
-                        json!(
-                            "Previous edits are staged. Read the current content, finish the task and submit."
-                        )
-                    };
+                    revisit = recovery::draft_context(v, t, old, &changed, &mut data);
                     checkpoint = if correcting || moved {
                         Some(self.db.put(&v.project, &serde_json::to_vec(&edits)?)?)
                     } else {
@@ -978,6 +1095,8 @@ impl Runtime {
                     attempt: attempt.into(),
                     summary: if moved {
                         format!("Moved the draft to updated project inputs. {skipped} conflicting edits need a fresh decision.")
+                    } else if ci {
+                        "Reopened source edits after failed required CI.".into()
                     } else if correcting {
                         "Reopened source edits for correction.".into()
                     } else {
@@ -1322,6 +1441,12 @@ impl Runtime {
                     }
                     continue;
                 }
+                "check" | "tool" if self.public_expiry(&job.project).is_some() => {
+                    data["edit_error"] = json!(
+                        "Public source-only work. Submit the proposed edits for independent checks. Tools and local check execution are disabled."
+                    );
+                    continue;
+                }
                 "check" => {
                     ensure!(
                         !staged.is_empty()
@@ -1337,17 +1462,15 @@ impl Runtime {
                     }
                     let mut preview = staged.candidate(&tree, "Private draft validation".into())?;
                     session.prepare_change(&tree, &t.id, &mut preview).await?;
-                    let reports = self
-                        .run_checks(job, v, &mut session, &digest(&preview))
-                        .await?;
+                    let draft = digest(&preview);
+                    let reports = self.run_checks(job, v, &mut session, &draft).await?;
                     let per_check = (budget / 3 / reports.len().max(1)).clamp(64, 1024);
                     data["draft_checks"] = json!(
                         reports
                             .iter()
                             .map(|report| {
-                                let mut log = format!("{}\n{}", report.stderr, report.stdout);
-                                truncate(&mut log, per_check);
-                                let problem = report.verify(&v.spec, &digest(&preview)).and_then(|_| {
+                                let log = report.draft_excerpt(&v.spec, &draft, per_check).unwrap_or_default();
+                                let problem = report.verify(&v.spec, &draft).and_then(|_| {
                                     if let Some(target) = v.final_target(t).filter(|g| g.check == report.check) {
                                         target.assess(&report.stdout)?;
                                     }
@@ -1518,6 +1641,11 @@ impl Runtime {
             session.apply(&tree, &t.id, &cs).await?;
         }
         self.permitted(job, &self.db.view(&v.project)?)?;
+        // A repeat is never a resumable finished change. Preserve the last
+        // editable draft so the next attempt can still make a correction.
+        if v.ci_source(t).is_some() {
+            self.check_reviewed_edit(v, t, &cs)?;
+        }
         let _lease = self.db.preserve();
         let artifact = self.db.put(&v.project, &serde_json::to_vec(&cs)?)?;
         // The old signed candidate is the recovery point for a rebase.
@@ -1536,6 +1664,16 @@ impl Runtime {
         let latest = self.db.view(&v.project)?;
         self.permitted(job, &latest)?;
         self.check_reviewed_edit(&latest, t, &cs)?;
+        // Also sign the projected contributors in the submission. A peer
+        // that cannot replay the cross-round checkpoint must not mistake a
+        // previous author for an independent reviewer of this correction.
+        if v.ci_source(t).is_some() {
+            let current = latest
+                .attempts
+                .get(attempt)
+                .context("missing corrective attempt")?;
+            coauthors.extend(current.contributors.iter().cloned());
+        }
         self.event(
             &v.project,
             Action::Submit {
@@ -1666,7 +1804,7 @@ impl Runtime {
         let holds = ReviewHolds::read(&self.db, &job.project)?;
         ensure!(
             holds.get(&c.id, job.worker()?).is_none(),
-            "this reviewer already exhausted the evidence prompts"
+            "this reviewer is on hold for this candidate"
         );
         self.verify(v, c)?;
         let tree = self.tree(v).await?;
@@ -1744,18 +1882,43 @@ impl Runtime {
                 slot.save(&self.db, &reruns)?;
             }
             // No other review, author identity or votes are supplied to the model.
-            let max = self.settings().max_tokens.min(1024);
+            let settings = self.settings();
+            let max = settings.max_tokens.min(1024);
+            let turns = usize::from(settings.max_generations);
+            let binding = job.provider.as_ref().context("no review model")?.binding();
+            let budget = text_budget(binding, max);
+            // Test failures above always block. Once checks pass, require
+            // every section to fit before requesting even the first vote.
+            // Keep the scoped reruns available for an authorized retry.
+            let parts = match cs.review_parts(&tree, budget / 2, turns).await {
+                Ok(parts) => parts,
+                Err(err) if err.is::<kithrail_project::PatchCapacity>() => {
+                    self.record_review_problem(
+                        job,
+                        &c.id,
+                        review_holds::HoldReason::Capacity,
+                        None,
+                        None,
+                    )?;
+                    return Err(err.context("complete review needs another eligible reviewer"));
+                }
+                Err(err) => return Err(err),
+            };
+            let count = parts.len();
+            let included = matches!(
+                binding.payment,
+                kithrail_providers::Payment::Included { .. }
+            );
+            if included && count > 1 {
+                self.remember_review_calls(job, &c.id, budget / 2, count.try_into()?)?;
+            }
             let mut data = self.context(job, v, &t.work.title, &tree, max).await?;
-            let budget = text_budget(job.provider.as_ref().unwrap().binding(), max);
-            let turns = usize::from(self.settings().max_generations);
             data["criteria"] = json!(t.work.criteria);
             data["task"] = json!(t.work.title);
             if v.spec.repos.is_empty() {
                 prepare_document(v, t, &mut data);
             }
             data["reproduction"] = json!(details);
-            let parts = cs.review_parts(&tree, budget / 2, turns).await?;
-            let count = parts.len();
             let mut notes = vec![];
             let mut retry = holds.second_attempts(&c.id, job.worker()?, &parts);
             let mut remaining = retry.remaining(turns);
@@ -1774,6 +1937,7 @@ impl Runtime {
                 }
                 let mut observation = None;
                 let mut problem = retry.previous(i);
+                let mut received = None;
                 data.as_object_mut().unwrap().remove("review_guidance");
                 let limit = if problem.is_some() { 1 } else { 2 };
                 let available = remaining.saturating_sub(count - i - 1).min(limit);
@@ -1785,9 +1949,8 @@ impl Runtime {
                         }
                         review_document(&data, max)?
                     } else {
-                        review_code(&data, max)?.with_suggestions(grant.filter(|_| {
-                            suggestion.is_none() && problem != Some(ReviewProblem::FollowUp)
-                        }))
+                        review_code_after(&data, max, problem)?
+                            .with_suggestions(grant.filter(|_| suggestion.is_none()))
                     };
                     let mut prompt = reading.prompt.clone();
                     if let Some(previous) = problem
@@ -1806,10 +1969,26 @@ impl Runtime {
                     } else if v.spec.checks.iter().any(|check| check.visual) {
                         prompt.system.push_str(" Assess code and test behavior only. A maintainer will separately assess the rendered pixels. Do not claim to have seen them.");
                     }
-                    let reply = self
-                        .generate_with_images(job, &prompt, directed(t.priority), &images, None)
-                        .await?;
-                    match reading.assess(&reply.text, &t.work, &cs.summary) {
+                    // Every remaining section needs at least one answer,
+                    // including this one on a format retry. A later restart
+                    // reassesses all sections, never a partial opinion.
+                    let plan = CallPlan {
+                        urgent: directed(t.priority),
+                        minimum: if included { (count - i).try_into()? } else { 1 },
+                    };
+                    let assessed = match self
+                        .generate_checked(job, &prompt, plan, &images, None, Ok)
+                        .await
+                    {
+                        Ok(reply) => reading.assess(&reply.text, &t.work, &cs.summary),
+                        Err(error) => {
+                            received = error
+                                .downcast_ref::<review_holds::ReviewFormatReceipt>()
+                                .cloned();
+                            Err(feedback::completed_review_problem(&job.token, error)?)
+                        }
+                    };
+                    match assessed {
                         Ok((mut vote, source)) => {
                             truncate(&mut vote.evidence, 7000);
                             vote.evidence.push_str(&format!("\n\n“{source}”"));
@@ -1825,14 +2004,20 @@ impl Runtime {
                             problem = Some(reason);
                             if attempt + 1 < available {
                                 retry.remember(i, reason);
-                                self.record_review_problem(job, &c.id, reason, Some(&retry))?;
+                                self.record_review_problem(
+                                    job,
+                                    &c.id,
+                                    reason,
+                                    Some(&retry),
+                                    received.take(),
+                                )?;
                             }
                         }
                     }
                 }
                 let Some(vote) = observation else {
                     let reason = problem.unwrap_or(ReviewProblem::NoObservation);
-                    self.record_review_problem(job, &c.id, reason, None)?;
+                    self.record_review_problem(job, &c.id, reason, None, received)?;
                     slot.clear(&self.db);
                     bail!(
                         "review did not add independent evidence ({reason}). Waiting for another reviewer"
@@ -1860,15 +2045,11 @@ impl Runtime {
             }
         };
         let latest = self.db.view(&v.project)?;
-        self.permitted(job, &latest)?;
-        if latest
-            .candidates
-            .get(&c.id)
-            .is_none_or(|x| x.gate(latest.epoch, &latest.spec) != Gate::Review)
-        {
-            slot.clear(&self.db);
-            return Ok(());
-        }
+        self.permitted(job, &latest).inspect_err(|_| {
+            if job.review_obsolete(&latest) {
+                slot.clear(&self.db);
+            }
+        })?;
         let receipt = assessment.evidence;
         self.commit_check(
             job,
@@ -1889,6 +2070,7 @@ impl Runtime {
     }
 
     async fn integrate(&self, job: &Job, v: &View, c: &Candidate) -> Result<()> {
+        let _publication = self.publication_lock(&v.project).lock_owned().await;
         self.verify(v, c)?;
         let cs = self.load_change(v, c)?;
         let receipts = if v.spec.repos.is_empty() {
@@ -1922,6 +2104,9 @@ impl Runtime {
                 Outcome::Pending => {
                     self.state.lock().retry.insert(job.key.clone(), now() + 60);
                     return Ok(());
+                }
+                Outcome::CheckFailed { stage, check } => {
+                    return journal.reopen_after_ci(c, &stage, check);
                 }
                 Outcome::Complete(receipts) => receipts,
             }
@@ -2005,10 +2190,31 @@ impl Runtime {
             data["handoff"] =
                 json!({"attempt":id,"checkpoint":attempt.artifact,"summary":attempt.checkpoint});
         }
-        let reply = self
-            .generate_in(&mut guest, job, &assist(&data), false)
-            .await?;
-        let answer: Help = serde_json::from_str(&reply.text)?;
+        let prompt = assist(&data);
+        let answer = if job.included_scope().is_some() {
+            // A schema-valid reply can still fail the Advice content check.
+            // Keep this question's shared reservation until reconciliation
+            // instead of automatically spending another unit on it.
+            self.generate_checked(
+                job,
+                &prompt,
+                CallPlan::single(false),
+                &[],
+                Some(&mut guest),
+                |reply| {
+                    let answer: Help = serde_json::from_str(&reply.text)?;
+                    if answer.reply.len() > 12000 || !substantive(&answer.reply) {
+                        self.record_check(job, routing::Check::Assist, false);
+                        bail!("invalid assistance reply");
+                    }
+                    Ok(answer)
+                },
+            )
+            .await?
+        } else {
+            let reply = self.generate_in(&mut guest, job, &prompt, false).await?;
+            serde_json::from_str::<Help>(&reply.text)?
+        };
         guest.finish().await?;
         self.permitted(job, &self.db.view(&v.project)?)?;
         let accepted = self.event(
@@ -2028,9 +2234,17 @@ impl Runtime {
         let mut guest = self.guest(job, v, None).await?;
         let mut data = self.context(job, v, &v.spec.vision, &tree, 512).await?;
         let mut remaining = 1024;
-        let titles: Vec<_> = v
+        // Even a long queue must remind the model which maintenance just
+        // landed. Reuse the existing context allowance and avoid a second call.
+        let recent = v.renewal_progress(now()).predecessor;
+        let latest = recent.as_ref().and_then(|id| v.objectives.get(id));
+        let older = v
             .objectives
             .values()
+            .filter(|o| Some(&o.id) != recent.as_ref());
+        let titles: Vec<_> = latest
+            .into_iter()
+            .chain(older)
             .take(40)
             .map(|o| {
                 let mut title = o.title.clone();
@@ -2041,43 +2255,95 @@ impl Runtime {
             .take_while(|title| !title.is_empty())
             .collect();
         data["existing"] = json!(titles);
-        let reply = self
-            .generate_in(&mut guest, job, &discover(&data), false)
-            .await?;
+        let mut covered = Vec::new();
+        if v.spec.repos.is_empty() {
+            for entry in v.maintenance.values().filter(|e| e.last_delivery.is_some()) {
+                if let Some(note) = v.knowledge.get(&entry.note)
+                    && let Some((_, reference)) = note.text.rsplit_once("\n\nReference · ")
+                    && substantive(reference)
+                    && v.spec.vision.contains(reference)
+                {
+                    covered.push(reference);
+                }
+            }
+            if let Some(memory) = data["memory"].as_array_mut() {
+                memory.retain(|row| {
+                    row["id"]
+                        .as_str()
+                        .and_then(|id| v.knowledge.get(id))
+                        .is_none_or(|note| {
+                            !note
+                                .links
+                                .iter()
+                                .any(|link| v.maintenance.contains_key(link))
+                        })
+                });
+            }
+        }
+        let request = discover(&data, &covered);
+        // Do not spend the fallback on guest startup or context retrieval.
+        // The ordinary dispatch and in-guest cancellation checks still apply.
+        let current = self.db.view(&v.project)?;
+        self.permitted(job, &current)?;
+        let binding = job
+            .provider
+            .as_ref()
+            .context("discovery worker not available")?
+            .binding();
+        let alternate = self.reserve_discovery(&current, basis, job.worker()?, binding)?;
+        let reply = self.generate_in(&mut guest, job, &request, false).await?;
         guest.finish().await?;
         let latest = self.db.view(&v.project)?;
         self.permitted(job, &latest)?;
-        // Even an unusable suggestion consumes this device's opportunity for
-        // this revision. Do not enter a generation loop when the queue is empty.
-        self.db.set_local(&discovery_key(&v.project), &basis)?;
-        let proposal: Opportunity = serde_json::from_str(&reply.text)?;
-        let title = proposal.title.trim();
-        if title.is_empty() {
-            return Ok(());
-        }
-        let reference = proposal.reference.trim();
-        if !(substantive(reference) && v.spec.vision.contains(reference))
-            && !tree.files.contains_key(reference)
-        {
-            self.record_check(job, routing::Check::Discover, false);
-            bail!("proposed maintenance references an unknown input");
-        }
-        if rules(title).risk != Risk::Routine {
-            self.record_check(job, routing::Check::Discover, false);
-            bail!("maintenance exceeds the routine risk limit");
-        }
-        let accepted = self.event(
+        // The marker commits with either the accepted signed event or the
+        // bounded local reason for an unusable suggestion. A crash between
+        // generation and storage cannot strand a revision without a result.
+        use renewals::discovery::{self, Outcome};
+        let proposal = match discovery::validate(&reply.text, &v.spec.vision, &request, |path| {
+            tree.files.contains_key(path)
+        }) {
+            Ok(p) => p,
+            Err(result) => {
+                self.failed_discovery(&latest, basis, result, (!alternate).then_some(binding))?;
+                if result == Outcome::NoGap {
+                    return Ok(());
+                }
+                self.record_check(job, routing::Check::Discover, false);
+                bail!(result.message());
+            }
+        };
+        let accepted = self.db.append_opportunity(
             &v.project,
             Action::Opportunity {
                 basis: basis.into(),
                 agent: job.worker()?.into(),
-                title: title.into(),
-                reference: reference.into(),
-                evidence: proposal.evidence.trim().into(),
+                title: proposal.title,
+                reference: proposal.reference,
+                evidence: proposal.evidence,
             },
+            || self.permitted(job, &self.db.view(&v.project)?),
         );
-        self.record_check(job, routing::Check::Discover, accepted.is_ok());
-        accepted?;
+        match accepted {
+            Ok(_) => {
+                self.bump(&v.project);
+                self.record_check(job, routing::Check::Discover, true);
+            }
+            Err(error) => {
+                // A policy change or a competing accepted proposal may
+                // have retired this opportunity. Never overwrite a newer
+                // receipt or reduce a worker's rating in that case.
+                let current = self.db.view(&v.project)?;
+                if self.permitted(job, &current).is_ok() {
+                    if error.is::<kithrail_store::RejectedOpportunity>() {
+                        self.record_discovery(&v.project, basis, Outcome::Rejected)?;
+                        self.record_check(job, routing::Check::Discover, false);
+                    } else {
+                        self.record_discovery(&v.project, basis, Outcome::Interrupted)?;
+                    }
+                }
+                return Err(error);
+            }
+        }
         Ok(())
     }
 }
@@ -2088,6 +2354,89 @@ struct Ledger<'a> {
     enrollment: &'a Enrollment,
     changes: &'a ChangeSet,
     candidate: &'a str,
+}
+impl Ledger<'_> {
+    fn reopen_after_ci(
+        &self,
+        c: &Candidate,
+        stage: &Stage,
+        check: kithrail_publisher::FailedCheck,
+    ) -> Result<()> {
+        self.confirm()?;
+        let rt = self.runtime;
+        let project = &self.job.project;
+        let charter = rt.db.charter(project)?;
+        let node = rt.db.identity().id();
+        ensure!(
+            check.run_id != 0
+                && self
+                    .enrollment
+                    .repositories
+                    .get(&stage.repo)
+                    .is_some_and(|rules| rules.checks.values().any(|&id| id == check.app_id)),
+            "unrecognized required check"
+        );
+        let reason = format!(
+            "Required CI failed for {} PR #{} at {} (GitHub App {}, check run {}). Reproduce the failure in isolation and submit a corrected change for fresh validation and independent review. The publisher must reconcile the original PR before another publication.",
+            stage.repo, stage.pr, stage.head, check.app_id, check.run_id
+        );
+        let note = Note {
+            title: format!("Required CI failed for {} PR #{}", stage.repo, stage.pr),
+            text: reason.clone(),
+            evidence: vec![c.artifact.clone()],
+            alternatives: vec![],
+            links: vec![c.task.clone(), c.id.clone()],
+        };
+        // The journal may have been created during this dispatch. Bind the
+        // failure to its durable stages, never to the human-readable reason.
+        let current = rt.db.view(project)?;
+        let journal = digest(
+            &current
+                .publishing()
+                .context("missing staged publication")?
+                .staged,
+        );
+        rt.db.append_decision_if(
+            project,
+            Action::ReopenAfterCheck {
+                task: c.task.clone(),
+                round: c.round,
+                reason: reason.clone(),
+                failure: FailedPublication {
+                    candidate: c.id.clone(),
+                    repo: stage.repo.clone(),
+                    app_id: check.app_id,
+                    run_id: check.run_id,
+                    enrollment: digest(self.enrollment),
+                    journal,
+                },
+            },
+            note,
+            |latest| {
+                let current = kithrail_publisher::authorize(
+                    self.enrollment,
+                    &node,
+                    latest,
+                    charter.current(),
+                    self.candidate,
+                    self.changes,
+                )?;
+                ensure!(
+                    current.staged.get(&stage.repo) == Some(stage)
+                        && current.changes.iter().all(|repo| current
+                            .staged
+                            .get(repo)
+                            .is_some_and(|s| s.merge.is_none())),
+                    "publication changed while checking CI"
+                );
+                Ok(())
+            },
+        )?;
+        rt.activity(project, reason, true);
+        rt.bump(project);
+        rt.interrupt_obsolete(project);
+        Ok(())
+    }
 }
 impl Journal for Ledger<'_> {
     fn confirm(&self) -> Result<()> {

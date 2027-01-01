@@ -31,6 +31,7 @@ pub(super) async fn run() -> Result<()> {
         matches!(
             experiment.as_str(),
             "standard"
+                | "behavior"
                 | "retry"
                 | "blind"
                 | "trace"
@@ -54,8 +55,11 @@ pub(super) async fn run() -> Result<()> {
     };
     let grant = std::env::var_os("KITHRAIL_REVIEW_SUGGESTIONS").map(|_| digest("fixture"));
     for (case, data, edit, correct) in cases {
-        let mut request = review_code(&data, if rust || priority { 1024 } else { 384 })?;
-        if experiment == "result" {
+        let max = if rust || priority { 1024 } else { 384 };
+        let mut request = review_code(&data, max)?;
+        if experiment == "behavior" {
+            request = review_code_after(&data, max, Some(ReviewProblem::CopiedSource))?;
+        } else if experiment == "result" {
             request.prompt.system = format!("{RULES}\n{RESULT}");
         } else if experiment == "compare" {
             // Keep the same test summaries, budget, schema and answer key.
@@ -94,6 +98,13 @@ pub(super) async fn run() -> Result<()> {
         }
         let base = request.prompt.system.len();
         let mut request = request.with_suggestions(grant.as_deref());
+        if experiment == "behavior" {
+            request.prompt.system.push(' ');
+            request
+                .prompt
+                .system
+                .push_str(ReviewProblem::CopiedSource.guidance());
+        }
         if experiment == "optional" {
             ensure!(
                 grant.is_some(),

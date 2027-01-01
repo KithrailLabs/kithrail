@@ -4,16 +4,29 @@
 use super::*;
 mod coverage;
 mod efficiency;
+pub(crate) mod network_activity;
 mod review;
+mod subscriptions;
+#[cfg(test)]
+mod tests;
 use crate::workflow::{capacity, identity};
 use kithrail_inference::Contribution;
-use kithrail_scheduler::{experience, matched_queue};
+use kithrail_scheduler::ProjectHistory;
 use std::collections::BTreeSet;
+
+#[derive(Serialize)]
+struct PeerStatus {
+    endpoint: Id,
+    online: bool,
+    last_sync: u64,
+}
 
 #[derive(Serialize)]
 pub struct ProjectSummary {
     pub id: Id,
     pub name: String,
+    /// A joined project can have an empty event queue before its first spec arrives.
+    pub spec_ready: bool,
     pub pending: usize,
     pub tasks: usize,
     pub done: usize,
@@ -167,7 +180,11 @@ impl Runtime {
             let i = self.state.lock();
             (
                 i.settings.clone(),
-                i.health.clone(),
+                if i.fresh_reading(now()) {
+                    i.health.clone()
+                } else {
+                    Health::pending()
+                },
                 i.jobs.clone(),
                 i.reservations.clone(),
                 i.focus.clone(),
@@ -205,8 +222,13 @@ impl Runtime {
         };
         let mut selected_view = None;
         let mut selected_policy = None;
+        let mut selected_setup = None;
+        let mut peer_work = Vec::new();
+        let mut screening = trials::ReviewRestrictions::default();
+        let mut local_roles = BTreeSet::new();
         let mut validation = false;
-        let mut peers = Map::new();
+        let mut peers = Map::<PeerStatus>::new();
+        let mut visible_links = BTreeSet::new();
         for p in self.db.projects()? {
             let charter = self.db.charter(&p)?;
             let policy = charter.current();
@@ -221,11 +243,30 @@ impl Runtime {
                 .collect();
             let pending = self.db.pending(&p)?;
             let reason = focus::skipped(&settings, &view, grant, pending);
-            allocation_preview.observe(&view, &allocation.policy, &jobs, projected_at, reason);
-            let coverage = inventory.inspect(&view, grant, policy);
+            let setup = if reason.is_none() {
+                workflow::setup::Hold::active(&self.db, &p, &settings.projects[&p], projected_at)
+                    .map(workflow::setup::Hold::message)
+            } else {
+                None
+            };
+            let activity = coordination::Peers::read(&links, &view, policy).activity(&view, policy);
+            allocation_preview.observe(
+                &view,
+                &allocation.policy,
+                &jobs,
+                &activity,
+                projected_at,
+                reason.or(setup),
+            );
+            let local_screening = self.review_restrictions(&view, &settings);
+            let coverage = inventory.inspect(&view, grant, policy, &local_screening);
             let select = selected == Some(p.as_str()) || selected_view.is_none();
             if select {
+                selected_setup = setup;
+                peer_work = activity.reports;
                 validation = coverage.validation;
+                screening = local_screening;
+                local_roles = coverage.available.clone();
             }
             projects.push(ProjectSummary {
                 id: p.clone(),
@@ -235,32 +276,33 @@ impl Runtime {
                     view.spec.name.clone()
                 },
                 role: grant.role,
+                spec_ready: view.spec.version != 0,
                 coverage,
                 pending,
                 paused: view.paused,
                 tasks: current.len(),
                 done: current.iter().filter(|t| t.accepted.is_some()).count(),
             });
-            for member in policy.grants.values().filter(|g| g.active(now())) {
-                let key = member.device.id.clone();
-                let endpoint = &member.device.endpoint;
-                let online = key == node
-                    || links.values().any(|l| {
-                        l.project == *p
-                            && l.endpoint == *endpoint
-                            && l.online
-                            && now().saturating_sub(l.last_sync) < 60
+            // Presence spans shared projects. Reviews and work still consult
+            // the individual links, restricted to current memberships.
+            for member in policy.grants.values().filter(|g| g.active(projected_at)) {
+                let device = &member.device;
+                let peer = peers
+                    .entry(device.id.clone())
+                    .or_insert_with(|| PeerStatus {
+                        endpoint: device.endpoint.clone(),
+                        online: device.id == node,
+                        last_sync: 0,
                     });
-                let last = links
-                    .values()
-                    .filter(|l| l.project == *p && l.endpoint == *endpoint)
-                    .map(|l| l.last_sync)
-                    .max()
-                    .unwrap_or_default();
-                peers.insert(
-                    key,
-                    json!({"endpoint":endpoint,"online":online,"last_sync":last}),
-                );
+                let key = format!("{p}/{}", device.endpoint);
+                if let Some(link) = links.get(&key)
+                    && link.project == p
+                    && link.endpoint == device.endpoint
+                {
+                    peer.online |= link.online && projected_at.saturating_sub(link.last_sync) < 60;
+                    peer.last_sync = peer.last_sync.max(link.last_sync);
+                    visible_links.insert(key);
+                }
             }
             if select {
                 compact = bytes > 2 * 1024 * 1024;
@@ -285,11 +327,11 @@ impl Runtime {
             }) {
                 Some("A baseline or benchmark is running on this computer")
             } else {
-                None
+                selected_setup
             }
         });
         let project_focus = allocation_preview.report(&node, allocation, last_focus);
-        links.retain(|_, link| projects.iter().any(|p| p.id == link.project));
+        links.retain(|key, _| visible_links.contains(key));
         let mut history = vec![];
         let mut states = Map::new();
         let mut active_attempts = Map::new();
@@ -307,6 +349,7 @@ impl Runtime {
         let mut pending_evidence = Map::new();
         let mut goal_status = Map::new();
         let mut offers = vec![];
+        let mut exploration_status = Value::Null;
         let mut waiting = Map::<Vec<String>>::new();
         let mut work_retries = Map::<u64>::new();
         let mut measurements = Outcomes::default();
@@ -338,7 +381,6 @@ impl Runtime {
             && settings.vm.is_some()
             && guest_issue.is_none()
             && guest_gaps.is_empty();
-        let mut capabilities = BTreeSet::new();
         if let Some(v) = &selected_view {
             if self.db.pending(&v.project)? == 0 {
                 for record in self.db.recent_bounded(&v.project, 80, 1024 * 1024)? {
@@ -399,6 +441,7 @@ impl Runtime {
             let holds = ReviewHolds::read(&self.db, &v.project)?;
             let reviews = review::ReviewContext {
                 holds: &holds,
+                screening: &screening,
                 dispatch_hold,
                 compatible,
                 inputs: &inputs,
@@ -419,14 +462,19 @@ impl Runtime {
             };
             for (id, c) in &v.candidates {
                 let gate = c.gate(v.epoch, &v.spec);
-                if gate == Gate::Tests
+                let active = v
+                    .tasks
+                    .get(&c.task)
+                    .is_some_and(|task| workflow::active_candidate(task, c, || states[&c.task]));
+                if active
+                    && gate == Gate::Tests
                     && (!compact
                         || focus == Some(id.as_str())
                         || preferred_candidates.get(&c.task) == Some(id))
                 {
                     validation_queue.insert(id.clone(), reviews.validation(c));
                 }
-                if gate == Gate::Review && (!compact || focus == Some(id.as_str())) {
+                if active && gate == Gate::Review && (!compact || focus == Some(id.as_str())) {
                     review_queue.insert(id.clone(), reviews.queue(c));
                 }
                 if !compact || focus == Some(id.as_str()) {
@@ -437,8 +485,14 @@ impl Runtime {
                 }
                 gates.insert(id.clone(), gate);
             }
+            let project_history = ProjectHistory::new(
+                v,
+                selected_policy.as_ref().context("missing project policy")?,
+                &node,
+                at,
+            );
             for (id, a) in &v.agents {
-                let history = experience(v, a, None);
+                let history = project_history.experience(a, None);
                 let binding = settings.bindings.values().find(|b| {
                     a.node == node && b.projects.contains(&v.project) && identity(&node, b) == *id
                 });
@@ -454,17 +508,6 @@ impl Runtime {
                     )?,
                 );
                 stats.insert(id.clone(), history);
-                if v.spec.check_agent_license(a).is_ok()
-                    && (a.node != node
-                        || settings.bindings.values().any(|b| {
-                            !b.disabled
-                                && identity(&node, b) == *id
-                                && b.projects.contains(&v.project)
-                                && settings.check_binding(b, &v.spec).is_ok()
-                        }))
-                {
-                    capabilities.extend(a.capabilities.iter().cloned());
-                }
             }
             measurements = Outcomes::measure(v, &stats);
             let execution = selected_policy
@@ -495,8 +538,12 @@ impl Runtime {
                         .map(|why| (identity(&node, b), why))
                 })
                 .collect();
+            let mut implementation = workflow::ImplementationHolds::new(&self.db, &settings, &node);
+            let (ticket, status) = self.state.lock().exploration.preview(&self.db, v)?;
+            let mut exploration = kithrail_scheduler::exploration::Offers::new(v, ticket);
+            exploration_status = status;
             for high in [true, false] {
-                let agents = settings
+                let mut agents = settings
                     .bindings
                     .values()
                     .filter_map(|b| {
@@ -543,6 +590,8 @@ impl Runtime {
                         );
                     } else if reviews.pending {
                         reasons.insert("Waiting for synchronization".into());
+                    } else if v.spec.read_only_checkout() {
+                        reasons.insert(workflow::READ_ONLY_CHECKOUT.into());
                     } else if let Some(reason) = dispatch_hold {
                         reasons.insert(reason.into());
                     } else if let Some(problem) = &guest_issue {
@@ -579,8 +628,15 @@ impl Runtime {
                             .iter()
                             .filter(|(a, _)| t.work.can_implement(&a.capabilities))
                         {
+                            let id = a.id();
+                            if implementation.held(&v.project, &t.id, &id) {
+                                reasons.insert(format!(
+                                    "{} · Reconcile the previous subscription call for this task in Resources",
+                                    a.profile.name
+                                ));
+                                continue;
+                            }
                             let Err(why) = eligible(cap, a, t) else {
-                                let id = a.id();
                                 let until = deferred.get(&id).copied().unwrap_or(0);
                                 next = Some(until.min(next.unwrap_or(u64::MAX)));
                                 if until == 0 {
@@ -597,6 +653,17 @@ impl Runtime {
                                 "node policy" => settings
                                     .contribution
                                     .automatic_guest_blocked(&health, now(), a.provider == "local")
+                                    .or_else(|| {
+                                        let binding = settings
+                                            .bindings
+                                            .values()
+                                            .find(|b| identity(&node, b) == a.id())?;
+                                        workflow::accelerator_hold(
+                                            &settings.contribution,
+                                            &health,
+                                            binding,
+                                        )
+                                    })
                                     .unwrap_or("Node unavailable")
                                     .into(),
                                 "budget" if t.work.needs.seconds > cap.seconds => format!(
@@ -664,22 +731,52 @@ impl Runtime {
                         waiting.insert(t.id.clone(), reasons.into_iter().take(6).collect());
                     }
                 }
-                offers.extend(
-                    matched_queue(v, &agents, at, v.attempts.len() as u64, &fit)
-                        .into_iter()
-                        .filter(|b| {
-                            !waiting_snapshot
-                                && !deferred.contains_key(&b.agent)
-                                && !held.contains_key(&b.agent)
-                                && !waiting.contains_key(&b.task)
-                                && workflow::directed(v.tasks[&b.task].priority) == high
-                                && inputs.task(v, &v.tasks[&b.task])
-                        })
-                        .take(128),
-                );
+                // Keep the retry deadlines for waiting tasks above. Dispatch
+                // excludes delayed bindings before ranking authors and counting
+                // independent reviewers, including review-only workers.
+                agents.retain(|(a, _)| {
+                    !settings.contribution.provider_slots.paused(&a.provider)
+                        && !deferred.contains_key(&a.id())
+                });
+                let mut bids = exploration.queue(|slot| {
+                    let mut bids = project_history.matched_queue(&agents, at, slot, &fit);
+                    bids.retain(|bid| {
+                        workflow::directed(v.tasks[&bid.task].priority) == high
+                            && !implementation.held(&v.project, &bid.task, &bid.agent)
+                    });
+                    if let Some(policy) = selected_policy.as_ref() {
+                        kithrail_scheduler::preserve_reviewers(
+                            v,
+                            policy,
+                            &node,
+                            &screening.capacity(&agents),
+                            at,
+                            &mut bids,
+                        );
+                    }
+                    bids
+                });
+                bids.retain(|b| {
+                    !waiting_snapshot
+                        && !held.contains_key(&b.agent)
+                        && !waiting.contains_key(&b.task)
+                        && inputs.task(v, &v.tasks[&b.task])
+                });
+                exploration.preview(&mut bids);
+                offers.extend(bids.into_iter().take(128));
             }
         }
         let mut accounts = self.db.allowances()?;
+        let subscription_holds = match (&selected_view, &selected_policy) {
+            (Some(view), Some(policy)) => self.subscription_holds(
+                view,
+                policy,
+                &settings,
+                &accounts,
+                subscriptions::Scope::Dashboard(&allowances),
+            )?,
+            _ => Default::default(),
+        };
         let mut bindings = vec![];
         for (id, b) in &settings.bindings {
             if let Some(key) = b.payment.account() {
@@ -713,7 +810,18 @@ impl Runtime {
                 .get(id)
                 .and_then(|p| p.retry_threads());
             let retry_at = retry.get(&format!("provider/{id}")).filter(|t| **t > now());
+            let connect_retry_at = selected_view
+                .as_ref()
+                .filter(|_| !registered)
+                .and_then(|v| {
+                    workflow::load_retry::until(
+                        &retry,
+                        &format!("{}/connect/{id}", v.project),
+                        now(),
+                    )
+                });
             bindings.push(json!({"retry_at":retry_at,"retry_threads":retry_threads,"id":id,"agent":agent,"registered":registered,"provider":b.endpoint.kind(),"model":b.model,"family":b.family,"context":b.context,
+                "accelerator_hold":workflow::accelerator_hold(&settings.contribution,&health,b),"connect_retry_at":connect_retry_at,
                 "personal_blocked":personal_blocked,"funding_hold":funding_hold,"skills":local_roles,"benchmark":self.measurement(&b.endpoint)?,
                 "edit_benchmark":self.edit_measurement(&b.endpoint,settings.max_tokens)?,
                 "review_benchmark":self.review_measurement(&b.endpoint,settings.max_tokens)?,"gpu":matches!(&b.endpoint,Endpoint::Local{worker} if worker.gpu),"disabled":b.disabled,"account":b.payment.account(),"budget":budget.general,"directed_budget":budget.directed,
@@ -738,26 +846,28 @@ impl Runtime {
             }
         }
         let jobs=jobs.values().filter(|j|projects.iter().any(|p|j.project==p.id)).map(|j|json!({"reserved":reservations.for_job(&j.key),"progress":progress.get(&j.key),"key":j.key,"provider":j.provider_kind(),"project":j.project,"task":j.task,"agent":j.agent,"started":j.start,"label":j.label(),"operation":j.op})).collect::<Vec<_>>();
-        let missing = ["classify", "plan", "implement", "review", "assist"]
-            .into_iter()
-            .filter(|k| !capabilities.contains(*k))
-            .collect::<Vec<_>>();
         let local_models = ollama::LocalModels::read(&self.db)?;
         let labels = local_models.labels();
         let models = &local_models.models;
         let active_spec = selected_view.as_ref().map(|v| &v.spec);
         let licenses = settings.license_report(active_spec, models);
-        let installed:Vec<_>=models.iter().filter(|m|self.model_storage(m).ok().and_then(|p|p.metadata().ok()).is_some_and(|info|info.is_file()&&info.len()==m.bytes) ||
-            settings.bindings.values().any(|b|matches!(&b.endpoint,Endpoint::Local{worker} if worker.model==m.name && worker.weights.is_file()))).map(|m|m.name.clone()).collect();
-        let recommendations = models
+        let installed: Vec<_> = models
             .iter()
-            .filter(|m| {
-                settings.check_model(m, active_spec).is_ok()
-                    && (!labels.contains_key(&m.name) || installed.contains(&m.name))
-                    && m.ram_mib as u64 <= health.total_mib
-                    && m.skills.iter().any(|s| missing.contains(&s.as_str()))
+            .filter(|model| {
+                let local = self.model_storage(model);
+                if local.is_ok_and(|p| doctor::weight_present(&p, model)) {
+                    return true;
+                }
+                model.source.starts_with("https://")
+                    && settings.bindings.values().any(|binding| {
+                        let Endpoint::Local { worker } = &binding.endpoint else {
+                            return false;
+                        };
+                        worker.model == model.name && doctor::weight_present(&worker.weights, model)
+                    })
             })
-            .collect::<Vec<_>>();
+            .map(|m| m.name.clone())
+            .collect();
         let active: Vec<_> = activity
             .into_iter()
             .filter(|a| a.project.is_empty() || projects.iter().any(|p| p.id == a.project))
@@ -809,7 +919,7 @@ impl Runtime {
         // Verify each signed comparison once per snapshot. The panels and
         // the local team picker must use the same evidence, even during sync.
         let (comparisons, model_holds) = if let Some(view) = &selected_view {
-            let (summary, holds) = self.trial_summary(view, &settings)?;
+            let (summary, holds) = self.trial_summary(view, &settings, models)?;
             (Some(summary), holds)
         } else {
             (None, trials::ModelHolds::default())
@@ -818,7 +928,7 @@ impl Runtime {
             .as_ref()
             .zip(selected_policy.as_ref())
             .map(|(view, policy)| {
-                self.recommend_team(trials::team::Recommendation {
+                self.team_selection(trials::team::Recommendation {
                     view,
                     policy,
                     holds: &model_holds,
@@ -835,11 +945,10 @@ impl Runtime {
                 })
             })
             .transpose()?;
-        let peer_work = selected_view
-            .as_ref()
-            .zip(selected_policy.as_ref())
-            .map(|(v, p)| coordination::Peers::read(&links, v, p).reports(v, p))
-            .unwrap_or_default();
+        let (missing, recommendations) = team.as_ref().map_or_else(
+            || (trials::team::ROLES.to_vec(), vec![]),
+            |selected| selected.gaps(&local_roles, models),
+        );
         let task_guidance = match (selected_view.as_ref(), focus) {
             (Some(view), Some(id)) => crate::execute::steering::focused(&self.db, view, id)?,
             _ => None,
@@ -870,6 +979,18 @@ impl Runtime {
             .as_ref()
             .and_then(|v| kithrail_sync::last_integrity(&self.db, v));
         let referenced_files = selected_view.as_ref().map_or(0, |v| Store::live(v).len());
+        let maintenance = selected_view
+            .as_ref()
+            .zip(selected_policy.as_ref())
+            .map(|(v, policy)| self.maintenance_snapshot(v, policy, &settings, &accounts))
+            .transpose()?;
+        // Check the snapshot and adopted revision before compacting them.
+        // Withdrawing local access does not make the shared example editable.
+        let sealed_example = if let Some(v) = selected_view.as_ref() {
+            kithrail_project::example_basis(v)?.is_some()
+        } else {
+            false
+        };
         let passed = if compact {
             selected_view
                 .as_mut()
@@ -889,7 +1010,12 @@ impl Runtime {
             view.evaluation_panels.clear();
             view.reproductions.clear();
         }
-        let model_usage = efficiency::report(&node, &model_usage, &stats);
+        let model_usage = efficiency::report(
+            &node,
+            &model_usage,
+            &stats,
+            selected_view.as_ref().map(|v| &v.agents),
+        );
         let mut dashboard = json!({
             "compact":compact,"focus":focus,"project_focus":project_focus,"passed_checks":passed,
             "publication":publication,"validation_queue":validation_queue,"review_queue":review_queue,"pending_evidence":pending_evidence,"version":1,"release":env!("CARGO_PKG_VERSION"),"revision":self.revision(),"time":now(),"device":self.db.identity().device(),"network":self.peer.is_some(),
@@ -901,22 +1027,51 @@ impl Runtime {
             "decision_count":decision_count,"decision_digest":decision_digest,
             "decision_limits":decision_limits
         });
+        dashboard["rewards"] = self
+            .dashboard_reward_status(selected_view.as_ref())
+            .unwrap_or_else(|_| json!({"state":"unavailable"}));
+        dashboard["machine"] = self.machine_status();
+        dashboard["physical_limits"] = self.db.physical_limits()?;
+        let power_hold = (dashboard["physical_limits"]["can_compute"] == false).then(|| {
+            if dashboard["physical_limits"]["power_clock_hold"] == true {
+                "Check the date. An electricity reservation is ahead of the clock"
+            } else {
+                "Daily electricity allowance exhausted"
+            }
+        });
+        dashboard["farm"] = self.state.lock().farm.status();
+        if let Some(v) = &selected_view {
+            dashboard["lifecycle"] = self.lifecycle(v, &settings)?;
+        }
         dashboard["task_guidance"] = task_guidance.unwrap_or(Value::Null);
         dashboard["idle_test_status"] = self.idle_test_status(limits.idle_benchmarks, now())?;
         dashboard["personal_providers"] = json!(["codex", "claude"]);
         dashboard["fit"] = json!(fit);
+        dashboard["exploration"] = exploration_status;
         dashboard["local_team"] = json!(team);
         if let Some(summary) = comparisons {
             dashboard["model_trials"] = summary;
         }
         dashboard["intake"] = json!(intake);
+        dashboard["maintenance"] = json!(maintenance);
         dashboard["volunteer"] = self.offer_status()?;
         dashboard["confirmations"] = json!(confirmations);
         dashboard["integrity"] = json!(integrity);
         dashboard["referenced_files"] = json!(referenced_files);
         dashboard["peer_work"] = json!(peer_work);
         dashboard["goal_status"] = json!(goal_status);
+        dashboard["subscription_holds"] = json!(subscription_holds);
         dashboard["resumptions"] = json!(resumptions);
+        if let Some(v) = &selected_view {
+            let affected = goals::cancelled_dependencies(
+                v.tasks
+                    .values()
+                    .filter(|t| states.get(&t.id) != Some(&State::Superseded)),
+            );
+            if !affected.is_empty() {
+                dashboard["cancelled_dependencies"] = json!(affected);
+            }
+        }
         let (installation, diagnostic_wait) = {
             let state = self.state.lock();
             let mib = resource_limits.guest.memory_mib;
@@ -940,17 +1095,17 @@ impl Runtime {
             .as_ref()
             .filter(|v| v.objectives.is_empty())
             .and_then(|v| kithrail_project::suggested_objective(&v.spec));
-        let example = if let Some(v) = selected_view.as_ref().filter(|_| replicated_input) {
-            kithrail_project::example_basis(v)?.is_some()
-        } else {
-            false
-        };
+        let example = replicated_input && sealed_example;
         dashboard["diagnostic_wait"] = diagnostic_wait;
+        dashboard["replicated_input"] = json!(replicated_input);
+        dashboard["example"] = json!(example);
+        dashboard["sealed_example"] = json!(sealed_example);
+        dashboard["suggested_objective"] = json!(suggested_objective);
+        dashboard["relocation"] = json!(settings.relocation()?);
         let local = json!({
-            "replicated_input":replicated_input,"example":example,"suggested_objective":suggested_objective,"relocation":settings.relocation()?,
             "installation":installation,"cargo":cargo,"cargo_problem":cargo_problem,"package_bytes":self.db.package_usage()?,"local_backend":self.local_backend(),"catalog":models,"ollama":labels,"model_licenses":licenses,"installed":installed,"upgrade_backup":self.db.upgrade_backup()?,"restored_at":self.db.local::<u64>("restored-at")?,"accounts":accounts,"account_usage":account_usage,"bindings":bindings,"contribution":limits,"validation":validation,"assigned":selected_view.as_ref().is_some_and(|v|settings.projects.contains_key(&v.project)),"enrolled":enrolled,"shared_sources":shared_sources,"vm":vm,"disk_bytes":storage,"artifact_bytes":self.db.cache_usage()?,"cache_disk_allowance":self.db.cache_disk_allowance()?,"cache_mib":settings.max_cache_mib,"sync_mib":settings.max_sync_mib,
-            "guest_tools":guest_tools,"guest_gaps":guest_gaps,"guest_issue":guest_issue,"host_limits":doctor::host_limits().ok().flatten(),"baseline":baseline,"baseline_key":baseline_key,"resource_limits":resource_limits,"limits_hash":settings.limits_hash(),"blocked":limits.blocked(&health,now(),true),
-            "automatic_guest_blocked":limits.automatic_guest_blocked(&health,now(),false),"missing":missing,"recommendations":recommendations
+            "guest_tools":guest_tools,"guest_gaps":guest_gaps,"guest_issue":guest_issue,"host_limits":doctor::host_limits().ok().flatten(),"baseline":baseline,"baseline_key":baseline_key,"resource_limits":resource_limits,"limits_hash":settings.limits_hash(),"blocked":limits.blocked(&health,now(),true).or(power_hold),
+            "automatic_guest_blocked":limits.automatic_guest_blocked(&health,now(),false).or(power_hold),"missing":missing,"recommendations":recommendations
         });
         let Value::Object(fields) = local else {
             unreachable!()
@@ -1051,6 +1206,7 @@ impl HistoryRow {
             Project { spec, .. } => format!("Project specification recorded · {}", spec.name),
             Snapshot { .. } => "Shared pinned project inputs".into(),
             Profile { agent } => format!("Recorded profile for {}", agent.profile.name),
+            RetireAgent { agent } => format!("Retired {}", v.agents.get(&agent)?.profile.name),
             Objective {
                 revision, title, ..
             }
@@ -1077,6 +1233,13 @@ impl HistoryRow {
             } => format!("Dismissed incoming request · {objective} revision {revision}"),
             FollowUp { candidate: k, .. } => format!("Queued review follow-up · {}", candidate(&k)),
             Opportunity { title, .. } => format!("Proposed maintenance · {title}"),
+            MaintenanceWindow { terms: Some(t), .. } => format!(
+                "Owner allowed up to {} more maintenance suggestions over {} hours",
+                t.count, t.hours
+            ),
+            MaintenanceWindow { terms: None, .. } => {
+                "Owner stopped extra maintenance suggestions".into()
+            }
             Plan { tasks, .. } => format!(
                 "Accepted a plan with {} {}",
                 tasks.len(),
@@ -1140,6 +1303,13 @@ impl HistoryRow {
             Adopt { candidate: k, .. } => format!("Verified external commit · {}", candidate(&k)),
             Accept { candidate: k, .. } => format!("Work accepted · {}", candidate(&k)),
             Reopen { task: k, .. } => format!("Reopened · {}", task(&k)),
+            ReopenAfterCheck { task: k, .. } => format!("Required CI failed · {}", task(&k)),
+            RejectRepeatedCorrection { candidate: k, .. } => {
+                format!("Correction repeated failed files · {}", candidate(&k))
+            }
+            ConfirmClosed { candidate: k, .. } => {
+                format!("Confirmed closed without merge · {}", candidate(&k))
+            }
             Handoff { attempt, .. } => format!(
                 "Requested help and saved work · {}",
                 task(&v.attempts.get(&attempt)?.task)

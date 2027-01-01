@@ -17,12 +17,30 @@ pub(crate) struct Installation {
     token: CancellationToken,
     #[serde(skip)]
     interrupted: Option<&'static str>,
+    #[serde(skip)]
+    trial_memory: Option<TrialMemory>,
+}
+#[derive(Clone)]
+struct TrialMemory {
+    before_mib: u64,
+    model_mib: u32,
 }
 pub(super) struct SetupGuard<'a> {
     runtime: &'a Runtime,
     id: Id,
 }
 impl Inner {
+    pub(super) fn interrupt_setup(&mut self, reason: &'static str) {
+        // Preserve the first stop cause, including an explicit owner cancellation.
+        if let Some(active) = self
+            .installation
+            .as_mut()
+            .filter(|s| !s.token.is_cancelled())
+        {
+            active.interrupted = Some(reason);
+            active.token.cancel();
+        }
+    }
     pub(super) fn testing_hardware(&self) -> bool {
         self.installation
             .as_ref()
@@ -33,7 +51,11 @@ impl Inner {
     fn test_blocked(&self) -> Option<&'static str> {
         let mut limits = self.settings.contribution.clone();
         limits.enabled = true;
-        limits.blocked(&self.health, now(), false)
+        let at = now();
+        if !self.fresh_reading(at) {
+            return Some(physical::WAITING_FOR_READING);
+        }
+        limits.blocked(&self.health, at, false)
     }
     // Report the same launch conditions in the dashboard and at reservation.
     // Check headroom once. A running guest already occupies its allocation.
@@ -51,6 +73,14 @@ impl Inner {
         self.installation
             .as_ref()
             .is_some_and(|i| i.kind == "trial")
+    }
+    /// Only consider the memory lost since the comparison began, up to
+    /// the model's estimate. A download cannot free a resident model.
+    pub(super) fn trial_worker(&self) -> Option<(CancellationToken, u64)> {
+        let active = self.installation.as_ref()?;
+        let memory = active.trial_memory.as_ref()?;
+        let used = memory.before_mib.saturating_sub(self.health.free_mib);
+        Some((active.token.clone(), used.min(u64::from(memory.model_mib))))
     }
     pub(super) fn interrupt_trial(&self, project: Option<&str>) {
         if let Some(active) = self
@@ -164,6 +194,7 @@ impl Runtime {
             bail!("Hardware test unavailable · {reason}")
         }
         let id = uuid::Uuid::new_v4().to_string();
+        self.db.prepay_compute()?;
         state.installation = Some(Installation {
             kind: if diagnostic_mib.is_some() {
                 "guest"
@@ -180,6 +211,7 @@ impl Runtime {
             phase: "preparing",
             token: token.clone(),
             interrupted: None,
+            trial_memory: None,
         });
         self.revision.fetch_add(1, Ordering::AcqRel);
         Ok(SetupGuard { runtime: self, id })
@@ -252,6 +284,21 @@ impl SetupGuard<'_> {
             item.model = model.into();
             item.received = 0;
             item.total = total;
+            item.trial_memory = None;
+        });
+    }
+    pub(super) fn trial_test(&self, model: &str, model_mib: u32) {
+        // Newly downloaded challengers have no registered binding yet.
+        let before_mib = self.runtime.state.lock().health.free_mib;
+        self.update(|item| {
+            item.phase = "testing";
+            item.model = model.into();
+            item.received = 0;
+            item.total = 0;
+            item.trial_memory = Some(TrialMemory {
+                before_mib,
+                model_mib,
+            });
         });
     }
     pub(super) fn ollama(&self, test: bool) {
@@ -275,7 +322,10 @@ impl SetupGuard<'_> {
         });
     }
     pub(super) fn finalizing(&self) {
-        self.update(|p| p.phase = "finalizing");
+        self.update(|p| {
+            p.phase = "finalizing";
+            p.trial_memory = None;
+        });
     }
 }
 impl Drop for SetupGuard<'_> {

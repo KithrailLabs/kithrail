@@ -39,7 +39,11 @@ In Dynamic, Kithrail adds up the weight of waiting items in each project, then d
 
 Within the chosen project, the same calculation uses the agents on each kind of work. A queue with four improvements at weight 3 and two active agents scores 4. A queue with one blocker at weight 8 and no agents scores 8. The blocker queue gets about twice as many starts while those conditions hold.
 
-Each open slot triggers a fresh comparison. A task with five eligible bids counts once. Each objective waiting for a plan counts once. A live local agent and its signed claim count once, too. The computer sees its own running jobs and the winning unexpired implementation claims it has received from peers. An offline peer can have newer information. Activity without a shared claim, such as a peer drafting a plan, may be invisible.
+Each open slot triggers a fresh comparison. A task with five eligible bids counts once. Each objective still waiting for a plan counts once. An active agent counts once per project. A local job takes precedence over a winning implementation claim, which takes precedence over a peer activity report.
+
+A trusted, connected peer can report work already underway, such as planning an objective or reviewing a change. The receiving node checks the project, step, agent and permissions. A reviewer fills one independent seat. If another review is required, the queue still shows work to do. Reservations alone add no active agents. Reports expire after 35 seconds without an update and can hold a step for at most 30 continuous minutes. If the peer disconnects, its live reports stop counting. A winning signed implementation claim can still count until the lease expires.
+
+For example, take two projects with equal work priorities. One has 20 waiting tasks and three agents already working. The other has ten waiting tasks and no active agents. Their scores are 20 ÷ 4 and 10 ÷ 1. The uncovered project gets about two thirds of the next starts while those conditions hold.
 
 Shares guide a running balance for each project and queue. At a contested start each eligible option earns its share. The option with the highest balance receives the start and pays one unit. A failed resource reservation earns or spends nothing. Balances survive a restart and reset on a preference change. This spreads starts over time. Longer jobs, token use and money can follow a different split.
 

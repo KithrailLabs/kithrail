@@ -27,10 +27,6 @@ impl<'a> Github<'a> {
             remote.split('/').count() == 2 && remote.split('/').all(valid_name),
             "choose an existing project repository"
         );
-        ensure!(
-            self.db.local::<u64>(RETRY)?.unwrap_or(0) <= now(),
-            "GitHub requested a delay before the next issue check"
-        );
         let client = Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -46,6 +42,7 @@ impl<'a> Github<'a> {
                 url.push_str("&labels=kithrail");
             }
         }
+        budget::reserve(self.db, now())?;
         let mut response = client
             .get(url)
             .header("Accept", "application/vnd.github+json")
@@ -54,32 +51,7 @@ impl<'a> Github<'a> {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("cannot connect to GitHub to check issues"))?;
-        let header = |key| {
-            response
-                .headers()
-                .get(key)?
-                .to_str()
-                .ok()?
-                .parse::<u64>()
-                .ok()
-        };
-        let exhausted = header("x-ratelimit-remaining") == Some(0);
-        if exhausted
-            || matches!(
-                response.status(),
-                StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
-            )
-        {
-            let retry = now()
-                .saturating_add(header("retry-after").unwrap_or(60))
-                .max(if exhausted {
-                    header("x-ratelimit-reset").unwrap_or(0)
-                } else {
-                    0
-                })
-                .clamp(now() + 60, now() + 86_400);
-            self.db.set_local(RETRY, &retry)?;
-        }
+        budget::observe(self.db, response.headers(), response.status(), now())?;
         ensure!(
             response.status() == StatusCode::OK,
             "public GitHub issue check returned HTTP {}",
@@ -134,42 +106,81 @@ pub(super) struct Report {
     pub body: String,
 }
 
-pub(super) fn parse(feed: &IssueFeed, data: &Value) -> Option<Report> {
+// Only a selected issue with the expected repository URL can produce a
+// numbered hint. There is no field for a rejected title, body or author.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub(super) enum Skipped {
+    Unavailable,
+    Unverified,
+    Filtered,
+    Duplicate,
+    TooLong { number: u64 },
+    InvalidText { number: u64 },
+    Reserved { number: u64 },
+}
+
+pub(super) fn parse(feed: &IssueFeed, data: &Value, v: &View) -> Result<(Report, String), Skipped> {
     if data.get("pull_request").is_some() || data["state"] != "open" || data["locked"] != false {
-        return None;
+        return Err(Skipped::Unavailable);
     }
     let issue = Issue {
         remote: feed.remote.clone(),
         repository_id: feed.repository_id.clone(),
-        issue_id: data["id"].as_u64()?.to_string(),
-        number: data["number"].as_u64()?,
-        labelled: data["labels"].as_array()?.iter().any(|v| {
-            v["name"]
-                .as_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case("kithrail"))
-        }),
+        issue_id: data["id"].as_u64().ok_or(Skipped::Unverified)?.to_string(),
+        number: data["number"].as_u64().ok_or(Skipped::Unverified)?,
+        labelled: data["labels"]
+            .as_array()
+            .ok_or(Skipped::Unverified)?
+            .iter()
+            .any(|v| {
+                v["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("kithrail"))
+            }),
         collaborator: matches!(
             data["author_association"].as_str(),
             Some("OWNER" | "MEMBER" | "COLLABORATOR")
         ),
     };
-    let url = format!("https://github.com/{}/issues/{}", feed.remote, issue.number);
-    if !issue.selected(feed) || !data["html_url"].as_str()?.eq_ignore_ascii_case(&url) {
-        return None;
+    let number = issue.number;
+    let url = format!("https://github.com/{}/issues/{number}", feed.remote);
+    if !data["html_url"]
+        .as_str()
+        .is_some_and(|link| link.eq_ignore_ascii_case(&url))
+    {
+        return Err(Skipped::Unverified);
     }
-    let title = data["title"].as_str()?.trim().to_string();
-    let body = match data.get("body")? {
+    if !issue.selected(feed) {
+        return Err(Skipped::Filtered);
+    }
+    if v.known_issue(&issue) {
+        return Err(Skipped::Duplicate);
+    }
+    let title = data["title"]
+        .as_str()
+        .ok_or(Skipped::Unverified)?
+        .trim()
+        .to_string();
+    let body = match data.get("body").ok_or(Skipped::Unverified)? {
         Value::Null => String::new(),
         Value::String(s) => s.replace("\r\n", "\n").trim().to_owned(),
-        _ => return None,
+        _ => return Err(Skipped::Unverified),
     };
-    issue.description(&title, &body).ok()?;
-    Some(Report { issue, title, body })
+    let description = issue
+        .checked_description(&title, &body)
+        .map_err(|reason| match reason {
+            IssueTextProblem::TooLong => Skipped::TooLong { number },
+            IssueTextProblem::Invalid => Skipped::InvalidText { number },
+            IssueTextProblem::Reserved => Skipped::Reserved { number },
+        })?;
+    Ok((Report { issue, title, body }, description))
 }
 
 pub(super) struct Page {
     pub scanned: usize,
     pub entries: Vec<Report>,
+    pub skipped: Vec<Skipped>,
     pub next: u32,
 }
 
@@ -183,21 +194,29 @@ pub(super) async fn page(
     let items = documents.as_array().context("missing issue list")?;
     ensure!(items.len() <= PAGE_SIZE, "unexpected number of issues");
     let mut entries: Vec<Report> = Vec::new();
+    // Preview and dispatch must agree on the first distinct reports, even
+    // when two separate GitHub issues describe the same objective.
+    let mut descriptions = std::collections::BTreeSet::new();
+    let mut skipped = Vec::new();
     for item in items {
-        if let Some(report) = parse(feed, item)
-            && !v.known_issue(&report.issue)
-        {
-            let description = report.issue.description(&report.title, &report.body)?;
-            if v.objectives
-                .values()
-                .any(|o| o.title.trim().eq_ignore_ascii_case(&description))
-                || entries.iter().any(|other| {
-                    other.issue.issue_id == report.issue.issue_id
-                        || other.issue.number == report.issue.number
-                })
-            {
+        let (report, description) = match parse(feed, item, v) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                skipped.push(reason);
                 continue;
             }
+        };
+        if v.objectives
+            .values()
+            .any(|o| o.title.trim().eq_ignore_ascii_case(&description))
+            || entries.iter().any(|other| {
+                other.issue.issue_id == report.issue.issue_id
+                    || other.issue.number == report.issue.number
+            })
+            || !descriptions.insert(description.to_ascii_lowercase())
+        {
+            skipped.push(Skipped::Duplicate);
+        } else {
             entries.push(report);
         }
     }
@@ -215,6 +234,7 @@ pub(super) async fn page(
     Ok(Page {
         scanned: items.len(),
         entries,
+        skipped,
         next,
     })
 }

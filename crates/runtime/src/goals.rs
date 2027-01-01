@@ -2,8 +2,64 @@
 //! project checks can supply measurements. An agent never supplies a verdict.
 use super::*;
 use kithrail_isolation::Report;
+use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Deserialize)]
+/// A cancelled task stays in the signed plan. Its unfinished descendants
+/// cannot resume until the owner revises that plan. Do not turn this into
+/// an objective-wide scheduling hold for unrelated tasks.
+pub(super) fn cancelled_dependencies<'a>(
+    tasks: impl Iterator<Item = &'a Task> + Clone,
+) -> BTreeSet<&'a str> {
+    let mut pending: Vec<_> = tasks
+        .clone()
+        .filter(|t| t.cancelled)
+        .map(|t| t.id.as_str())
+        .collect();
+    let mut blocked = BTreeSet::new();
+    if pending.is_empty() {
+        return blocked;
+    }
+    let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for t in tasks.filter(|t| !t.cancelled && t.accepted.is_none()) {
+        for dependency in &t.work.depends {
+            children.entry(dependency).or_default().push(&t.id);
+        }
+    }
+    while let Some(parent) = pending.pop() {
+        if let Some(ids) = children.remove(parent) {
+            for id in ids {
+                if blocked.insert(id) {
+                    pending.push(id);
+                }
+            }
+        }
+    }
+    blocked
+}
+
+/// Derive the hold from the current signed revision. Replaying old events
+/// on a new peer must give the same answer without a local retry counter.
+pub(super) fn problem(view: &View, objective: &Objective) -> Option<&'static str> {
+    view.goal_problem(objective).or_else(|| {
+        if !view.needs_plan(objective) {
+            None
+        } else if let Some(headline) = view.issue_title(objective) {
+            prompts::issue_problem(headline, &view.spec)
+        } else {
+            let measured = view
+                .goals
+                .get(&objective.id)
+                .is_some_and(|g| g.target.is_some());
+            prompts::outline_problem(&objective.title, &view.spec, measured)
+        }
+    })
+}
+
+pub(super) fn can_plan(view: &View, objective: &Objective) -> bool {
+    view.needs_plan(objective) && problem(view, objective).is_none()
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoalInput {
     pub expected: Id,
@@ -11,7 +67,7 @@ pub struct GoalInput {
     pub target: Option<MeasurementInput>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeasurementInput {
     pub check: Id,
@@ -101,13 +157,23 @@ pub(super) fn verify_coverage(view: &View, c: &Candidate) -> Result<()> {
 }
 
 pub(super) fn verify_report(view: &View, candidate: &Candidate, report: &Report) -> Result<()> {
-    report.verify(&view.spec, &candidate.artifact)?;
+    verify_report_on(&view.spec, candidate, report)
+}
+
+/// A carried draft may need an explanation of a failed measurement on its
+/// original inputs. Live gates always pass the current view to verify_report.
+pub(super) fn verify_report_on(
+    spec: &ProjectSpec,
+    candidate: &Candidate,
+    report: &Report,
+) -> Result<()> {
+    report.verify(spec, &candidate.artifact)?;
     if let Some(target) = candidate
         .measurement
         .as_ref()
         .filter(|t| t.check == report.check)
     {
-        target.check_recipe(&view.spec)?;
+        target.check_recipe(spec)?;
         target.assess(&report.stdout)?;
     }
     Ok(())
@@ -142,10 +208,14 @@ pub(super) fn summaries(
     preferred: &Map<Id>,
     inputs: &workflow::Inputs,
 ) -> Map<GoalStatus> {
-    view.goals
+    view.objectives
         .iter()
-        .filter_map(|(key, goal)| {
-            let objective = view.objectives.get(key)?;
+        .filter_map(|(key, objective)| {
+            let goal = view.goals.get(key);
+            let problem = problem(view, objective);
+            if goal.is_none() && problem.is_none() {
+                return None;
+            }
             let tasks: Vec<_> = view
                 .tasks
                 .values()
@@ -153,8 +223,7 @@ pub(super) fn summaries(
                 .collect();
             let has = |state| tasks.iter().any(|t| states.get(&t.id) == Some(&state));
             let pending: Vec<_> = tasks.iter().filter(|t| t.accepted.is_none()).collect();
-            let problem = view.goal_problem(objective);
-            let final_change = if goal.target.is_none() || problem.is_some() {
+            let final_change = if goal.is_none_or(|g| g.target.is_none()) || problem.is_some() {
                 None
             } else if pending.is_empty() {
                 view.publication_order

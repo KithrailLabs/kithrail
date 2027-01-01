@@ -39,15 +39,45 @@ pub(super) fn simple(view: &View, objective: &Objective) -> bool {
     title == objective.title && prompts::prefer_splitter(title, &view.spec)
 }
 
-pub(super) fn classify_only(
-    view: &View,
-    objective: &Objective,
-    agent: &Agent,
-    local: bool,
-) -> bool {
-    local
-        && agent.capabilities.contains("classify")
-        && (!agent.capabilities.contains("plan") || simple(view, objective))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Planning {
+    Model(u32),
+    Classify,
+    Rules,
+}
+
+impl Planning {
+    /// Reserve space for the instructions and the complete request before
+    /// ranking a planner. A short local context may still fit classification.
+    /// Use only the capabilities granted for this project.
+    pub(super) fn route(agent: &Agent, simple: bool, title: &str, limit: u32) -> Self {
+        let max = limit.min(3072);
+        let fits = |output: u32| title.len() + 1024 + output as usize <= agent.context as usize;
+        let classifier = agent.provider == "local" && agent.capabilities.contains("classify");
+        if agent.capabilities.contains("plan") && !(simple && classifier) && fits(max) {
+            Self::Model(max)
+        } else if classifier && fits(120) {
+            Self::Classify
+        } else {
+            Self::Rules
+        }
+    }
+
+    pub(super) fn preferred(self, simple: bool) -> bool {
+        matches!(self, Self::Model(_)) || (simple && self == Self::Classify)
+    }
+
+    /// The exact tokenizer belongs to the worker. Budget conservatively in
+    /// UTF-8 bytes for the assembled prompt, schema and chat framing. This
+    /// check runs before generation can reserve an account allowance.
+    pub(super) fn fits(prompt: &Prompt, context: u32) -> bool {
+        prompt.system.len()
+            + prompt.prompt.len()
+            + prompt.schema.as_ref().map_or(0, |s| s.to_string().len())
+            + 128
+            + prompt.max_tokens as usize
+            <= context as usize
+    }
 }
 
 pub(super) fn seed(fit: &mut Fit, model: &kithrail_inference::Model, documents: bool) {

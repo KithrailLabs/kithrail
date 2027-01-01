@@ -1,9 +1,15 @@
 //! Pure allocation and review decisions. Peers can independently reproduce a
 //! bid from a known history. Scores cannot grant permissions or bypass gates.
 use kithrail_core::*;
+pub mod exploration;
 pub mod focus;
 mod matching;
 pub use matching::{EditEvidence, EditScores, Fit, Rating};
+mod review_path;
+pub use review_path::{
+    ReviewPath, assistance_preferences, funded_local_agents, preserve_reviewers,
+    qualified_reviewer, remaining_reviewers,
+};
 mod priority;
 use priority::bid_urgency;
 pub use priority::{DispatchRank, WorkStep, urgency};
@@ -88,7 +94,12 @@ impl Experience {
     fn group(&mut self, agent: &Agent, id: &str, key: &str, other: &Agent) -> Option<&mut Stats> {
         if key == id {
             Some(&mut self.personal)
-        } else if other.family != agent.family {
+        } else if other.family != agent.family
+            || (other.node == agent.node
+                && other.provider == agent.provider
+                && other.model == agent.model
+                && other.generation != agent.generation)
+        {
             None
         } else if other.model == agent.model {
             Some(&mut self.version)
@@ -98,9 +109,74 @@ impl Experience {
     }
 }
 
+/// The historical record remains intact after an operator leaves. For live
+/// recommendations and bids, admit other agents' observations only under
+/// the current project grant. Being offline alone does not erase evidence.
+pub struct ProjectHistory<'a> {
+    view: &'a View,
+    sources: Option<BTreeSet<&'a str>>,
+}
+
+impl<'a> ProjectHistory<'a> {
+    pub fn new(view: &'a View, policy: &Policy, local: &str, at: u64) -> Self {
+        let mut sources = BTreeSet::new();
+        if policy.project == view.project && policy.epoch == view.epoch {
+            for (id, agent) in &view.agents {
+                if !view.retired_agents.contains_key(id)
+                    && view.spec.allowed_providers.contains(&agent.provider)
+                    && view.spec.check_agent_license(agent).is_ok()
+                    && policy
+                        .execution_grant(&agent.node, at)
+                        .is_ok_and(|g| g.trusted || agent.node == local)
+                {
+                    sources.insert(id.as_str());
+                }
+            }
+        }
+        Self {
+            view,
+            sources: Some(sources),
+        }
+    }
+
+    fn archive(view: &'a View) -> Self {
+        Self {
+            view,
+            sources: None,
+        }
+    }
+
+    pub fn experience(&self, agent: &Agent, domain: Option<&str>) -> Experience {
+        learn(self, agent, domain)
+    }
+
+    pub fn matched_queue(
+        &self,
+        agents: &[(Agent, Capacity)],
+        at: u64,
+        slot: u64,
+        fit: &Map<Fit>,
+    ) -> Vec<Bid> {
+        match_history(self, agents, at, slot, fit)
+    }
+}
+
+/// Full archival totals, including observations from former participants.
 pub fn experience(view: &View, agent: &Agent, domain: Option<&str>) -> Experience {
+    ProjectHistory::archive(view).experience(agent, domain)
+}
+
+fn learn(history: &ProjectHistory<'_>, agent: &Agent, domain: Option<&str>) -> Experience {
+    let view = history.view;
     let mut exp = Experience::default();
     let id = agent.id();
+    let usable = |source: &str| {
+        source == id
+            || history
+                .sources
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(source))
+    };
     let relevant = |task: &Id| domain.is_none_or(|s| s == view.tasks[task].work.domain);
     // A second proposal arriving earlier on a different clock is not a
     // correction. Use only actual failures or regressions on this task.
@@ -121,7 +197,9 @@ pub fn experience(view: &View, agent: &Agent, domain: Option<&str>) -> Experienc
         let Some(other) = view.agents.get(&a.agent) else {
             continue;
         };
-        if let Some(stats) = exp.group(agent, &id, &a.agent, other) {
+        if usable(&a.agent)
+            && let Some(stats) = exp.group(agent, &id, &a.agent, other)
+        {
             stats.learn(a, view, !corrections.contains(&a.task));
         }
         if a.agent == id
@@ -141,7 +219,9 @@ pub fn experience(view: &View, agent: &Agent, domain: Option<&str>) -> Experienc
             let Some(other) = view.agents.get(key) else {
                 continue;
             };
-            if let Some(stats) = exp.group(agent, &id, key, other) {
+            if usable(key)
+                && let Some(stats) = exp.group(agent, &id, key, other)
+            {
                 // The runtime terminates a review before prompting on a
                 // failed mandatory rerun. Preserve the signed agent credit
                 // without training the model's success estimate on that run.
@@ -246,6 +326,9 @@ pub struct Bid {
     pub continuing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_evidence: Option<EditEvidence>,
+    /// Prospective review capacity. This is a planning estimate only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_path: Option<ReviewPath>,
     pub estimated_tokens: u32,
     pub estimated_seconds: u32,
     pub urgency: u64,
@@ -297,6 +380,9 @@ pub fn score(
     at: u64,
     slot: u64,
 ) -> Result<Bid, &'static str> {
+    if view.spec.read_only_checkout() {
+        return Err("read-only checkout");
+    }
     eligible(cap, agent, t)?;
     let exp = experience(view, agent, Some(&t.work.domain));
     rank(
@@ -380,6 +466,7 @@ fn rank(
         agent: id,
         continuing,
         edit_evidence: None,
+        review_path: None,
         task: t.id.clone(),
         funding,
         first_pass: (first * 10000.) as u32,
@@ -438,7 +525,18 @@ pub fn matched_queue(
     slot: u64,
     fit: &Map<Fit>,
 ) -> Vec<Bid> {
-    if view.paused {
+    ProjectHistory::archive(view).matched_queue(agents, at, slot, fit)
+}
+
+fn match_history(
+    history: &ProjectHistory<'_>,
+    agents: &[(Agent, Capacity)],
+    at: u64,
+    slot: u64,
+    fit: &Map<Fit>,
+) -> Vec<Bid> {
+    let view = history.view;
+    if view.paused || view.spec.read_only_checkout() {
         return vec![];
     }
     let mut bids = vec![];
@@ -495,7 +593,7 @@ pub fn matched_queue(
             }
             let exp = profiles
                 .entry((index, &t.work.domain))
-                .or_insert_with(|| experience(view, a, Some(&t.work.domain)));
+                .or_insert_with(|| history.experience(a, Some(&t.work.domain)));
             if let Ok(mut bid) = rank(t, a, c, urgency, slot, exp, previous) {
                 if let Some(rating) = fit.get(&bid.agent) {
                     // Geometry exercises inform only matching 3D work. A
@@ -519,6 +617,11 @@ pub fn matched_queue(
             }
         }
     }
+    order(&mut bids);
+    bids
+}
+
+fn order(bids: &mut [Bid]) {
     bids.sort_by(|a, b| {
         b.urgency
             .cmp(&a.urgency)
@@ -526,7 +629,6 @@ pub fn matched_queue(
             .then(a.task.cmp(&b.task))
             .then(a.agent.cmp(&b.agent))
     });
-    bids
 }
 /// Used to decide whether introducing another model can fill a review
 /// vacancy. The actual vote still needs a registered, authorized reviewer.
@@ -545,9 +647,12 @@ pub fn can_review(c: &Candidate, a: &Agent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod exploration_budget;
     mod history;
+    mod paths;
     fn fixtures() -> (Agent, Capacity, Task) {
         let a = Agent {
+            generation: None,
             weight_license: None,
             node: "a".repeat(64),
             provider: "local".into(),
@@ -555,6 +660,7 @@ mod tests {
             family: "A".into(),
             context: 8192,
             profile: Profile {
+                personality: None,
                 name: kithrail_core::id(),
                 presentation: "neutral".into(),
                 avatar: Avatar::default(),
@@ -610,6 +716,48 @@ mod tests {
             assert_eq!(eligible(&cap, &agent, &task), Err("capability"));
         }
     }
+    #[test]
+    fn read_only_checkouts_decline_edits_but_documents_and_mixed_projects_bid() {
+        let (agent, capacity, task) = fixtures();
+        let agents = [(agent, capacity)];
+        let mut view = View {
+            spec: ProjectSpec::observe("Test", "Plan across two repositories"),
+            ..Default::default()
+        };
+        view.tasks.insert(task.id.clone(), task.clone());
+        view.objectives.insert(
+            task.objective.clone(),
+            Objective {
+                id: task.objective.clone(),
+                title: task.work.title.clone(),
+                priority: task.priority,
+                revision: task.revision,
+                created: task.created,
+                planned: true,
+            },
+        );
+        assert_eq!(queue(&view, &agents, 200, 0).len(), 1);
+        for name in ["library", "consumer"] {
+            view.spec.repos.push(Repository {
+                name: name.into(),
+                remote: format!("local/{name}"),
+                branch: "main".into(),
+                revision: "1".repeat(40),
+                inputs: vec!["src".into()],
+                writable: vec![],
+                excluded: vec![],
+                generated: vec!["generated".into()],
+            });
+            assert!(queue(&view, &agents, 200, 0).is_empty());
+            assert_eq!(
+                score(&view, &task, &agents[0].0, &agents[0].1, 200, 0),
+                Err("read-only checkout")
+            );
+        }
+        view.spec.repos[1].writable.push("src".into());
+        assert_eq!(queue(&view, &agents, 200, 0).len(), 1);
+    }
+
     #[test]
     fn specialties_affect_selection_without_becoming_permissions() {
         let (first, capacity, task) = fixtures();

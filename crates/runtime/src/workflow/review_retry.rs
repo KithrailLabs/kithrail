@@ -7,7 +7,12 @@ pub(crate) fn interrupted(delays: &mut Map<u64>, key: &str, at: u64) {
     // first interruption resume normally, including its private checks.
     let last = delays.insert(format!("review-interrupt/{key}"), at.saturating_add(1800));
     if last.is_some_and(|deadline| deadline > at) {
-        delays.insert(format!("review-alternate/{key}"), at.saturating_add(900));
+        let prior = delays.insert(format!("review-alternate/{key}"), at.saturating_add(900));
+        if prior.is_some_and(|deadline| deadline > at) {
+            // The second interruption already offered the review to a
+            // compatible alternative. Throttle only a repeated third load.
+            load_retry::pause(delays, key, at);
+        }
     }
 }
 

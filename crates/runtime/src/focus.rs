@@ -33,8 +33,11 @@ pub(super) struct Selection {
 #[derive(Default)]
 pub(super) struct Coverage(Map<Map<Priority>>);
 impl Coverage {
-    pub fn observe(&mut self, v: &View, jobs: &Map<Job>, at: u64) {
+    pub fn observe(&mut self, v: &View, jobs: &Map<Job>, peers: &coordination::Activity, at: u64) {
         let covered = self.0.entry(v.project.clone()).or_default();
+        // Advisory activity ranks below a winning signed lease or a local
+        // job. Count each agent once, even during a handoff between steps.
+        covered.extend(peers.agents.clone());
         // Claims can outlive a connection. Use the same winning lease,
         // expiry, revision and cancellation rules as the task board.
         for a in v
@@ -206,13 +209,14 @@ impl Runtime {
     /// A draft changes no credits or authority. Reuse the live board's
     /// projection without rebuilding the full dashboard on each keystroke.
     pub(super) fn project_focus(&self, preview: Option<Policy>) -> Result<Value> {
-        let (mut focus, last, jobs, settings) = {
+        let (mut focus, last, jobs, settings, links) = {
             let inner = self.state.lock();
             (
                 inner.focus.clone(),
                 inner.last_focus.clone(),
                 inner.jobs.clone(),
                 inner.settings.clone(),
+                inner.links.clone(),
             )
         };
         let expected = focus.policy.revision();
@@ -233,8 +237,13 @@ impl Runtime {
                 continue;
             };
             let view = self.db.view(&id)?;
-            let reason = skipped(&settings, &view, grant, self.db.pending(&id)?);
-            projection.observe(&view, &focus.policy, &jobs, at, reason);
+            let reason = skipped(&settings, &view, grant, self.db.pending(&id)?).or_else(|| {
+                workflow::setup::Hold::active(&self.db, &id, &settings.projects[&id], at)
+                    .map(workflow::setup::Hold::message)
+            });
+            let policy = charter.current();
+            let peers = coordination::Peers::read(&links, &view, policy).activity(&view, policy);
+            projection.observe(&view, &focus.policy, &jobs, &peers, at, reason);
         }
         if draft {
             focus
@@ -301,15 +310,16 @@ impl Preview {
         view: &View,
         policy: &Policy,
         jobs: &Map<Job>,
+        peers: &coordination::Activity,
         at: u64,
         reason: Option<&'static str>,
     ) {
         let mut coverage = Coverage::default();
-        coverage.observe(view, jobs, at);
+        coverage.observe(view, jobs, peers, at);
         let id = &view.project;
         let mut d = coverage.demand(id);
         let mut busy = BTreeSet::new();
-        let mut planning = BTreeSet::new();
+        let mut planning = peers.planning.iter().collect::<BTreeSet<_>>();
         for job in jobs.values().filter(|j| &j.project == id) {
             if let Some(task) = &job.task {
                 busy.insert(task);
@@ -321,14 +331,28 @@ impl Preview {
         for o in view
             .objectives
             .values()
-            .filter(|o| view.needs_plan(o) && !planning.contains(&o.id))
+            .filter(|o| !planning.contains(&o.id) && goals::can_plan(view, o))
         {
             d.add(&policy.mix, o.priority, at.saturating_sub(o.created));
         }
+        let can_edit = !view.spec.read_only_checkout();
         for t in view.tasks.values().filter(|t| !busy.contains(&t.id)) {
             let ready = match view.state(t, at) {
                 State::Ready | State::Reopened | State::Suspended | State::Rejected => {
-                    view.attempts_used(t) < ROUND_LIMIT
+                    can_edit && view.attempts_used(t) < ROUND_LIMIT
+                }
+                // One reviewer leaves a routine second seat open. A second
+                // candidate on the same task can also need independent work.
+                State::Review | State::Validation if !peers.occupied.is_empty() => {
+                    view.candidates.values().any(|c| {
+                        c.task == t.id
+                            && c.round == t.round
+                            && !peers.occupied.contains(&c.id)
+                            && matches!(
+                                c.gate(view.epoch, &view.spec),
+                                Gate::Review | Gate::Visual | Gate::Permission | Gate::Tests
+                            )
+                    })
                 }
                 State::Review | State::Validation | State::Integration => true,
                 _ => false,

@@ -145,6 +145,9 @@ async fn step(rt: &Arc<Runtime>, p: &str, task: &str, op: Operation, correct: bo
 async fn idle(rt: &Runtime) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(120), async {
         while !rt.state.lock().jobs.is_empty() {
+            if rt.state.lock().offer.is_some() {
+                volunteers::sample_while_idle(rt, 700);
+            }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     })
@@ -193,17 +196,34 @@ fn dishonest_pass(rt: &Runtime, p: &str, key: &str) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
 #[ignore = "five loopback nodes and private guests running the 1000-query corpus"]
 async fn search_rejection_credit_handoff_and_recovery() -> Result<()> {
-    exercise(None).await
+    exercise(None, None).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
 #[ignore = "driven by the optional Kithrail Network handoff test, using private guests and a local CPU model"]
 async fn verified_search_during_optional_outage() -> Result<()> {
     let exchange = super::exchange::directory()?;
-    exercise(Some(&exchange)).await
+    exercise(Some(&exchange), None).await
 }
 
-async fn exercise(exchange: Option<&Path>) -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+#[ignore = "uses private guests and a disposable local wallet before the first review"]
+async fn rejected_finding_before_repair() -> Result<()> {
+    exercise(None, Some(Enrollment::Disposable)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+#[ignore = "requires the optional private wallet fixture and short-lived search guests"]
+async fn paired_rejected_finding() -> Result<()> {
+    exercise(None, Some(Enrollment::Network)).await
+}
+
+enum Enrollment {
+    Disposable,
+    Network,
+}
+
+async fn exercise(exchange: Option<&Path>, enrollment: Option<Enrollment>) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let repo = dir.path().join("repo");
     let spec = fixture(&repo)?;
@@ -308,6 +328,24 @@ async fn exercise(exchange: Option<&Path>) -> Result<()> {
         .await?;
     let goal = response["objective"].as_str().unwrap();
     let briefing = owner.attestation(&p, goal, None)?;
+    let wallet = match &enrollment {
+        Some(Enrollment::Network) => Some(crate::rewards::tests::WalletFixture::pair(finder)?),
+        Some(Enrollment::Disposable) => {
+            crate::rewards::tests::pair_disposable(finder)?;
+            None
+        }
+        None => None,
+    };
+    if enrollment.is_some() {
+        let registration = finder.rewards(RewardRequest::Registration {
+            project: p.clone(),
+            agent: agents[1].clone(),
+        })?;
+        if let Some(wallet) = &wallet {
+            wallet.write("registration.json", &registration)?;
+            wallet.write("farm-brief.json", &briefing)?;
+        }
+    }
     let challenge = if let Some(dir) = exchange {
         write(dir, "brief.json", &briefing)?;
         signal(dir, "request").await?
@@ -358,6 +396,18 @@ async fn exercise(exchange: Option<&Path>) -> Result<()> {
     assert!(v.review_accuracy(c, &agents[1]).is_none());
     assert!(owner.verify(&v, c).is_err());
     assert!(attested(&owner).is_err());
+    let handoff = |rt: &Runtime, agent: &str, kind: ContributionKind, acknowledge_private| {
+        rt.rewards(RewardRequest::Handoff {
+            project: p.clone(),
+            candidate: bad.clone(),
+            agent: agent.into(),
+            kind: Some(kind),
+            contribution: None,
+            acknowledge_private,
+        })
+    };
+    let found = ContributionKind::FoundRegression;
+    assert!(handoff(finder, &agents[1], found, true).is_err());
     let reproduce = Operation::Reproduce {
         candidate: bad.clone(),
     };
@@ -379,6 +429,81 @@ async fn exercise(exchange: Option<&Path>) -> Result<()> {
     assert!(record.credited());
     assert_eq!(record.finder, agents[1]);
     assert_eq!(run.device, witness.db.identity().id());
+    if enrollment.is_some() {
+        sync(finder, &owner, &p).await?;
+        sync(witness, &owner, &p).await?;
+        assert!(handoff(finder, &agents[1], found, false).is_err());
+        assert!(handoff(finder, &agents[1], ContributionKind::Approved, true).is_err());
+        assert!(
+            handoff(
+                witness,
+                "device",
+                ContributionKind::ReproducedRegression,
+                true
+            )
+            .is_err()
+        );
+        let bundle = handoff(finder, &agents[1], found, true)?;
+        let envelope: WorkHandoff = serde_json::from_value(bundle.clone())?;
+        envelope.verify(&finder.db.identity().id())?;
+        assert_eq!(bundle, handoff(finder, &agents[1], found, true)?);
+        let contribution = bundle["receipt"]["value"]["contribution"]
+            .as_str()
+            .context("missing finder part")?;
+        let binding = if let Some(wallet) = &wallet {
+            wallet.write("handoff.json", &bundle)?;
+            wallet.roster(&owner, &p, goal)?;
+            wallet.challenge()?
+        } else {
+            "7".repeat(64)
+        };
+        let mut expected = None;
+        for (name, rt) in [("owner", &owner), ("finder", finder), ("witness", witness)] {
+            let observation = rt.confirm_finding(&p, &bad, contribution, &binding)?;
+            observation.verify(REGRESSION_DOMAIN, &rt.db.identity().id())?;
+            assert!(
+                observation
+                    .verify(ATTESTATION_DOMAIN, &rt.db.identity().id())
+                    .is_err()
+            );
+            let item = &observation.value;
+            let result = &item.result;
+            assert_eq!(
+                serde_json::to_value(&item.brief)?,
+                briefing["value"]["brief"]
+            );
+            assert_eq!(result.finder_proof, contribution);
+            assert_eq!(result.witness, witness.db.identity().id());
+            assert_eq!(result.finder, finder.db.identity().id());
+            assert_eq!(expected.get_or_insert_with(|| result.clone()), result);
+            assert!(item.validate(&"0".repeat(64), contribution).is_err());
+            assert!(item.validate(&binding, &"1".repeat(64)).is_err());
+            let mut affiliated = item.clone();
+            affiliated.brief.operators.insert(
+                result.witness.clone(),
+                item.brief.operators[&result.finder].clone(),
+            );
+            assert!(affiliated.validate(&binding, contribution).is_err());
+            let mut collusion = item.clone();
+            collusion.result.authors = vec![result.finder.clone()];
+            assert!(collusion.validate(&binding, contribution).is_err());
+            if let Some(wallet) = &wallet {
+                wallet.write(
+                    &format!("farm-{name}.json"),
+                    &serde_json::to_value(observation)?,
+                )?;
+            }
+        }
+        assert!(
+            owner
+                .confirm_finding(&p, &bad, &"f".repeat(64), &binding)
+                .is_err()
+        );
+        assert!(attested(&owner).is_err());
+        assert!(owner.db.view(&p)?.tasks[&task].accepted.is_none());
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, spec.repos[0].revision);
+        return Ok(());
+    }
     // The first review stopped at the failing guest check. The model was
     // never prompted. Keep recognition for the agent separate from the
     // model's measured decisions and from device-local usage.

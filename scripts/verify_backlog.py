@@ -59,6 +59,10 @@ def check_notice(route, text, candidate):
     require(not others.intersection(words) and not any(c.isnumeric() for c in text)
             and "write a short" not in text.lower() and "supplied facts" not in text.lower(),
             "Mixed route, invented figures or echoed assignment")
+    return verify_votes(text, candidate)
+
+
+def verify_votes(text, candidate):
     votes = candidate["reviews"]
     require(candidate["published"] and candidate["authors"] and 2 <= len(votes) <= 3,
             "Unapproved or unattributed notice")
@@ -75,7 +79,7 @@ def check_notice(route, text, candidate):
     return len(approved)
 
 
-def verify_documents(node, status, routes):
+def verify_documents(node, status, routes, check_text=check_notice):
     view = status["view"]
     project = view["project"]
     tasks = list(view["tasks"].values())
@@ -95,7 +99,7 @@ def verify_documents(node, status, routes):
             check="scope", accepted=True, spec=status["spec_hash"],
             artifact=candidate["artifact"], task=task["id"]), "Invalid check evidence")
         text = node.rpc("evidence", project=project, object=candidate["artifact"])["summary"]
-        approvals += check_notice(routes[task["objective"]], text, candidate)
+        approvals += check_text(routes[task["objective"]], text, candidate)
         completed_text[text.strip().casefold()] = task["id"]
     # Every route in this fixture is distinct. A later correction must not
     # hide reviews spent approving a copy of a different task's notice.
@@ -156,6 +160,29 @@ def describe_hold(view, task):
                            proposals=proposals))
 
 
+def verify_recap(node, projects, active_items):
+    """Check that independent review needs survive unrelated work and local acknowledgement."""
+    solo, active, held = projects
+    report = node.rpc("recap", include_read=True)
+    require(report["projects"] == 3 and report["total"] == len(active_items) + 3
+            and report["attention"] == 1 and report["next"] is None,
+            "The recap lost an objective or raised an unrelated alert")
+    rows = report["items"]
+    missing = rows[0]
+    require(missing["project"] == solo and missing["phase"] == "reviewer_shortage"
+            and missing["attention"] and missing["review"]["required"] == 2
+            and missing["review"]["eligible"] == 0,
+            "The single writer appeared to have independent review capacity")
+    require(sum(i["project"] == held and i["paused"] for i in rows) == 2,
+            "The paused requests disappeared from the recap")
+    accepted = {i["objective"] for i in rows
+                if i["project"] == active and i["phase"] == "accepted"
+                and i["counts"]["integrated"] == 0 and i["counts"]["reviews"] >= 2}
+    require(accepted == set(active_items),
+            "A document lacks reviews or was reported as a repository integration")
+    return report
+
+
 def run(node, args):
     started = time.monotonic()
     limits = node.rpc("status")["contribution"]
@@ -211,8 +238,13 @@ def run(node, args):
         raise RuntimeError(f"Timed out before all eligible objectives completed. Last state {last}")
     before = verify_documents(node, work, routes)
     verify_call_records(work, done, before)
+    recap = verify_recap(node, projects, routes)
+    marked = node.rpc("recap", include_read=True, mark_seen=recap["revision"])
+    require(marked["marked"] == recap["total"], "Local recap acknowledgement failed")
     node.stop(crash=True)
     node.start()
+    require(verify_recap(node, projects, routes)["changed"] == 0,
+            "A restart lost the local acknowledgement or changed a decision")
     for p, previous in zip(projects, snapshots, strict=True):
         restored = node.rpc("status", project=p)
         require(restored["view"] == previous["view"] and restored["states"] == previous["states"],
@@ -223,6 +255,7 @@ def run(node, args):
     node.rpc("stop_local")
     print(json.dumps(dict(result="passed", elapsed=round(time.monotonic() - started, 2),
                           completed=done, awaiting_review=1, paused=2, approvals=before,
+                          recap_seen=marked["marked"],
                           active=counters(work), pending=counters(blocked))), flush=True)
 
 

@@ -46,6 +46,12 @@ fn direction<'v>(
                 reason,
                 accepted,
             } => (task, round, reason, accepted.is_some()),
+            Action::ReopenAfterCheck {
+                task,
+                round,
+                reason,
+                ..
+            } => (task, round, reason, false),
             _ => continue,
         };
         ensure!(

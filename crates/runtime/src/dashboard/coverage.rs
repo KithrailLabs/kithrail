@@ -19,6 +19,15 @@ impl Allowance {
             directed: general || exposure(db, b, true).is_ok(),
         }
     }
+
+    // Assistance always uses the ordinary allowance, even on a human
+    // objective. Idle suggestions cannot draw on the reserve either.
+    fn covers(self, role: &str) -> bool {
+        match role {
+            "assist" | "discover" => self.general,
+            _ => self.directed,
+        }
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -49,8 +58,8 @@ impl Roles {
         self.covered = false;
     }
 
-    fn add(&mut self, agent: &Agent, trusted: bool, discover: bool) {
-        let has = |role: &str| agent.capabilities.contains(role);
+    fn add(&mut self, agent: &Agent, trusted: bool, discover: bool, budget: Allowance) {
+        let has = |role: &str| budget.covers(role) && agent.capabilities.contains(role);
         // Count general authors only. Domain specialists can still handle
         // matching tasks. Document drafting gets "implement" via scoped().
         let author = has("implement");
@@ -73,6 +82,8 @@ impl Roles {
 
 #[derive(Default, Serialize)]
 pub struct Coverage {
+    #[serde(skip)]
+    pub(super) available: BTreeSet<&'static str>,
     enrolled: bool,
     operator_reviews: bool,
     operator_missing: bool,
@@ -80,10 +91,14 @@ pub struct Coverage {
     visual_checks: bool,
     pending: usize,
     restricted: usize,
+    provider_paused: usize,
     delayed: usize,
     unfunded: usize,
+    review_test_needed: usize,
     pub general: Roles,
     pub directed: Roles,
+    /// The same ordinary allowance, without depending on a hosted provider.
+    pub local_models: Roles,
 }
 
 pub(super) struct Inventory<'a> {
@@ -96,7 +111,13 @@ pub(super) struct Inventory<'a> {
 }
 
 impl Inventory<'_> {
-    pub fn inspect(&self, v: &View, grant: &Grant, policy: &Policy) -> Coverage {
+    pub fn inspect(
+        &self,
+        v: &View,
+        grant: &Grant,
+        policy: &Policy,
+        screening: &trials::ReviewRestrictions,
+    ) -> Coverage {
         let mut report = Coverage {
             visual_checks: v.spec.checks.iter().any(|c| c.visual),
             ..Default::default()
@@ -127,6 +148,15 @@ impl Inventory<'_> {
                 report.restricted += 1;
                 continue;
             }
+            if self
+                .settings
+                .contribution
+                .provider_slots
+                .paused(b.endpoint.kind())
+            {
+                report.provider_paused += 1;
+                continue;
+            }
             let id = identity(self.node, b);
             let budget = self.allowances[&b.id];
             if !self.adapters.contains(&b.id) || !budget.directed {
@@ -145,20 +175,46 @@ impl Inventory<'_> {
                 report.pending += 1;
                 continue;
             };
+            if !budget.general
+                && !agent.capabilities.is_empty()
+                && !agent.capabilities.iter().any(|role| budget.covers(role))
+            {
+                report.unfunded += 1;
+                continue;
+            }
+            let held = reviewer
+                && agent.capabilities.contains("review")
+                && screening.reason(&id).is_some();
             if counted.insert(id) {
-                report.directed.add(agent, reviewer, assignment.discover);
+                report.review_test_needed += usize::from(held);
+                let reviewer = reviewer && !held;
+                report.available.extend(
+                    trials::team::available_roles(agent, reviewer, !report.operator_missing)
+                        .filter(|role| budget.covers(role)),
+                );
+                report
+                    .directed
+                    .add(agent, reviewer, assignment.discover, budget);
                 if budget.general {
-                    report.general.add(agent, reviewer, assignment.discover);
+                    report
+                        .general
+                        .add(agent, reviewer, assignment.discover, budget);
+                    if matches!(&b.endpoint, Endpoint::Local { .. }) {
+                        report
+                            .local_models
+                            .add(agent, reviewer, assignment.discover, budget);
+                    }
                 }
             }
         }
         if report.operator_reviews {
-            report
-                .general
-                .apply_operator_policy(!report.operator_missing);
-            report
-                .directed
-                .apply_operator_policy(!report.operator_missing);
+            for roles in [
+                &mut report.general,
+                &mut report.directed,
+                &mut report.local_models,
+            ] {
+                roles.apply_operator_policy(!report.operator_missing);
+            }
         }
         report
     }

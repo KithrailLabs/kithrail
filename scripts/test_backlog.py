@@ -2,10 +2,30 @@ import unittest
 from copy import deepcopy
 from unittest.mock import Mock
 
-from verify_backlog import check_notice, describe_hold, verify_call_records, verify_documents
+from verify_backlog import check_notice, describe_hold, verify_call_records, verify_documents, verify_recap
 
 
 class BacklogEvidence(unittest.TestCase):
+    def test_recap_requires_independent_review_and_distinguishes_accepted_documents(self):
+        node = Mock()
+        report = dict(projects=3, total=4, attention=1, next=None, items=[
+            dict(project="solo", phase="reviewer_shortage", review=dict(eligible=0, required=2), attention=True),
+            dict(project="active", phase="accepted", objective="o", counts=dict(reviews=2, integrated=0)),
+            dict(project="held", paused=True), dict(project="held", paused=True),
+        ])
+        node.rpc.return_value = report
+        projects = ("solo", "active", "held")
+        self.assertIs(verify_recap(node, projects, {"o"}), report)
+        for field, value in [("eligible", 1), ("required", 1), ("reviews", 1), ("integrated", 1)]:
+            wrong = deepcopy(report)
+            if field in ("reviews", "integrated"):
+                wrong["items"][1]["counts"][field] = value
+            else:
+                wrong["items"][0]["review"][field] = value
+            node.rpc.return_value = wrong
+            with self.assertRaises(RuntimeError):
+                verify_recap(node, projects, {"o"})
+
     def test_diagnostics_stay_with_the_objective_and_escape_model_text(self):
         view = dict(attempts={"a":dict(task="n", failure=None, suspended=True)},
                     agents={"agent":dict(model="reviewer")},

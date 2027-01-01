@@ -67,7 +67,7 @@ fn instruction(state: State) -> &'static str {
         State::Rejected => "Use the recorded findings to correct the proposal.",
         State::Reopened => "A later defect needs correction and a fresh review.",
         State::Superseded => "A newer instruction replaced this revision.",
-        State::Cancelled => "This task has been cancelled.",
+        State::Cancelled => "This task was cancelled. Revise the objective to replace it.",
     }
 }
 
@@ -241,6 +241,22 @@ impl Runtime {
             0
         };
         let available = workflow::Inputs::local(&self.db, &v)?;
+        let problem = goals::problem(&v, o);
+        let cancelled = tasks.iter().filter(|t| t.cancelled).count();
+        let blocked = goals::cancelled_dependencies(tasks.iter().copied());
+        let cancellation = (cancelled > 0 && !v.dismissed.contains(&o.id)).then(|| {
+            let independent = tasks.iter().filter(|t| {
+                !t.cancelled && t.accepted.is_none() && !blocked.contains(t.id.as_str())
+            }).count();
+            let next = if problem.is_some() {
+                "Revise the objective before work can continue."
+            } else if independent > 0 {
+                "Revise the objective to update the plan. Independent tasks can continue."
+            } else {
+                "Revise the objective to replace the cancelled work or change the plan."
+            };
+            json!({"cancelled":cancelled,"blocked":blocked.len(),"independent_remaining":independent,"next":next})
+        });
         let mut rows = vec![];
         let mut next = None;
         let mut referenced = BTreeSet::from([o.id.as_str()]);
@@ -317,11 +333,39 @@ impl Runtime {
                 "model":agent.map(|x|&x.model),"score":a.score,"suspended":a.suspended,"failure":a.failure.as_ref().map(|s|brief(s,250)),
                 "checkpoint":a.checkpoint.as_ref().map(|s|brief(s,250)),"result":a.result})
             }).collect::<Vec<_>>();
+            let lost_dependency = blocked.contains(t.id.as_str());
+            let closed = matches!(
+                state,
+                State::Completed | State::Cancelled | State::Superseded
+            ) || lost_dependency
+                || problem.is_some();
+            let question = if closed {
+                None
+            } else {
+                t.question.as_ref().map(|s| brief(s, 500))
+            };
+            let resume = if closed {
+                None
+            } else {
+                v.recovery(t).map(|a| &a.id)
+            };
+            let guidance = if let Some(problem) = problem.filter(|_| {
+                !matches!(
+                    state,
+                    State::Completed | State::Cancelled | State::Superseded
+                )
+            }) {
+                problem
+            } else if lost_dependency {
+                "A prerequisite was cancelled. Revise the objective to replace it or change the plan."
+            } else {
+                instruction(state)
+            };
             rows.push(
                 json!({"task":t.id,"title":brief(&t.work.title,350),"state":state,
-                "question":t.question.as_ref().map(|s|brief(s,500)),
-                "next":instruction(state),"depends":t.work.depends,
-                "resumable":v.recovery(t).map(|a|&a.id),"attempts":tries,
+                "question":question,
+                "next":guidance,"depends":t.work.depends,
+                "resumable":resume,"attempts":tries,
                 "results":results,"total_results":count}),
             );
             if offset + rows.len() < tasks.len() {
@@ -338,15 +382,20 @@ impl Runtime {
         }).take(8).collect::<Vec<_>>();
         let outcome = if v.dismissed.contains(&o.id) {
             "dismissed"
-        } else if v.goal_problem(o).is_some() {
+        } else if problem.is_some() {
             "needs_direction"
+        } else if cancelled > 0 {
+            "incomplete"
         } else if offset != 0 || next.is_some() {
             "paged"
         } else if rows.is_empty() {
             "planning"
         } else if held > 0 {
             "evidence_needed"
-        } else if tasks.iter().any(|t| t.question.is_some()) {
+        } else if tasks
+            .iter()
+            .any(|t| t.accepted.is_none() && t.question.is_some())
+        {
             "needs_direction"
         } else if let Some(status) = verified.summary(tasks.len()) {
             status
@@ -355,27 +404,43 @@ impl Runtime {
         } else {
             "in_progress"
         };
-        let mut accounts = BTreeSet::new();
+        let mut accounts = Map::new();
         let mut local_limits = vec![];
+        let sampled_at = now();
         for b in settings
             .bindings
             .values()
             .filter(|b| b.projects.contains(project))
         {
             if let Some(account) = b.payment.account()
-                && accounts.insert(account)
+                && let std::collections::btree_map::Entry::Vacant(slot) =
+                    accounts.entry(account.to_owned())
             {
                 let entry = self.db.allowance(account)?;
+                let budget = providers::LocalBudget::read(
+                    &entry,
+                    account,
+                    b.endpoint.kind(),
+                    &b.payment,
+                    sampled_at,
+                );
                 let pending = entry
                     .outstanding
                     .values()
                     .fold(0u64, |sum, e| sum.saturating_add(e.micros));
                 local_limits.push(json!({"provider":b.endpoint.kind(),"cap_micros":entry.cap_micros,
                     "billed_micros":entry.billed_micros,"held_micros":pending,"open":entry.outstanding.len(),
-                    "reset":entry.reset,"estimated":entry.estimated,"remaining":entry.available(now(),false).units,
-                    "directed":entry.available(now(),true).units}));
+                    "start":entry.start,"reset":entry.reset,"estimated":entry.estimated,
+                    "authorized":budget.authorized,"expires":budget.expires,
+                    "remaining":budget.routine.units,"directed":budget.directed.units}));
+                slot.insert(entry);
             }
         }
+        let planning_hold = if outcome == "planning" {
+            self.planning_hold(&v, policy.current(), &settings, &accounts, &o.id)?
+        } else {
+            None
+        };
         // Avoid sending project details after a revocation during a long read.
         let current = self.db.charter(project)?;
         current.current().grant(&self.db.identity().id(), now())?;
@@ -391,8 +456,9 @@ impl Runtime {
             .and_then(|target| baseline.as_ref()?.reading(target));
         Ok(
             json!({"project":v.project,"objective":o.id,"revision":o.revision,"title":brief(&o.title,900),
+            "origin":v.origins.get(&o.id),"maintenance":v.maintenance.get(&o.id),
             "snapshot":digest(&v),"checked_at":now(),"status":outcome,"deployment":"unobserved",
-            "paused":v.paused,"problem":v.goal_problem(o),"publication":route["route"],
+            "paused":v.paused,"problem":problem,"cancellation":cancellation,"planning_hold":planning_hold,"publication":route["route"],
             "total_tasks":tasks.len(),"tasks":rows,"offset":offset,"after":after,"next":next,"decisions":notes,
             "page_counts":{"attempts":trials,"suspensions":interrupted,"additional_proposals":repeats,
                 "implementation_tokens":tokens,"verified_proposals":verified.proposals,
@@ -479,9 +545,121 @@ mod tests {
         assert_eq!(last["tasks"].as_array().unwrap().len(), 1);
         assert!(last["next"].is_null());
         assert_eq!(first["snapshot"], last["snapshot"]);
+        let final_task = last["tasks"][0]["task"].as_str().unwrap().to_owned();
+        rt.event(
+            &project,
+            Action::Cancel {
+                task: final_task,
+                round: 0,
+            },
+        )?;
+        let changed = report(None)?;
+        assert_eq!(changed["status"], "incomplete");
+        assert_eq!(changed["cancellation"]["cancelled"], 1);
+        assert_eq!(changed["cancellation"]["independent_remaining"], PAGE);
+        assert_eq!(
+            report(Some(cursor))?["cancellation"],
+            changed["cancellation"]
+        );
         rt.event(&project, objective(2))?;
         assert!(report(Some(cursor)).is_err());
         assert_ne!(first["snapshot"], report(None)?["snapshot"]);
+        assert!(report(None)?["cancellation"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_reaches_only_the_unfinished_dependency_chain_after_replay() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Store::open(root.path().join("db"), Identity::generate())?;
+        let project = db.create(kithrail_project::example()?.0)?;
+        let rt = Runtime::new(db, root.path().into(), None)?;
+        let objective = |revision| Action::Objective {
+            id: "timetable".into(),
+            revision,
+            title: format!("Check timetable revision {revision}"),
+            priority: Priority::Directed,
+        };
+        rt.event(&project, objective(1))?;
+        rt.event(
+            &project,
+            Action::Plan {
+                objective: "timetable".into(),
+                revision: 1,
+                tasks: [
+                    ("line", vec![]),
+                    ("stops", vec!["line"]),
+                    ("times", vec!["line", "stops"]),
+                    ("map", vec!["stops"]),
+                    ("key", vec![]),
+                ]
+                .into_iter()
+                .map(|(key, depends)| Work {
+                    key: key.into(),
+                    title: format!("Check the {key}"),
+                    domain: "code".into(),
+                    criteria: vec!["Keep existing routes".into()],
+                    depends: depends.into_iter().map(String::from).collect(),
+                    risk: Risk::Routine,
+                    needs: Needs::default(),
+                })
+                .collect(),
+            },
+        )?;
+        let id = |key: &str| task_id("timetable", 1, key);
+        for key in ["line", "map"] {
+            rt.event(
+                &project,
+                Action::Question {
+                    task: id(key),
+                    round: 0,
+                    text: format!("Which {key} should we check?"),
+                },
+            )?;
+        }
+        rt.event(
+            &project,
+            Action::Cancel {
+                task: id("line"),
+                round: 0,
+            },
+        )?;
+        rt.db.rebuild(&project)?;
+        let v = rt.db.view(&project)?;
+        assert!(v.tasks[&id("line")].question.is_some());
+        assert!(v.tasks[&id("map")].question.is_some());
+        assert_eq!(v.state(&v.tasks[&id("key")], now()), State::Ready);
+        let report = rt.outcome(&project, Some("timetable"), None)?;
+        assert_eq!(report["status"], "incomplete");
+        let cancelled = &report["cancellation"];
+        assert_eq!(cancelled["cancelled"], 1);
+        assert_eq!(cancelled["blocked"], 3);
+        assert_eq!(cancelled["independent_remaining"], 1);
+        assert!(cancelled["next"].as_str().unwrap().contains("Independent"));
+        let blocked = BTreeSet::from([id("map"), id("stops"), id("times")]);
+        for row in report["tasks"].as_array().unwrap() {
+            assert!(row["question"].is_null());
+            if blocked.contains(row["task"].as_str().unwrap()) {
+                assert_eq!(row["state"], "blocked");
+                assert!(
+                    row["next"]
+                        .as_str()
+                        .unwrap()
+                        .contains("prerequisite was cancelled")
+                );
+            }
+        }
+        assert_eq!(
+            rt.recap(Some(&project), true, None, None)?["items"][0]["phase"],
+            "incomplete"
+        );
+        assert_eq!(
+            rt.dashboard(Some(&project))?["cancelled_dependencies"],
+            json!(blocked)
+        );
+        rt.event(&project, objective(2))?;
+        assert!(rt.dashboard(Some(&project))?["cancelled_dependencies"].is_null());
+        assert!(rt.outcome(&project, Some("timetable"), None)?["cancellation"].is_null());
         Ok(())
     }
 

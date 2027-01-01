@@ -9,6 +9,9 @@ use kithrail_publisher::Enrollment;
 use kithrail_store::Exposure;
 use std::collections::BTreeSet;
 
+#[cfg(test)]
+mod publisher_setup;
+
 pub(crate) const MAX_BINDINGS: usize = 128;
 
 /// What this installation can do on this project. A specialty is never an
@@ -66,7 +69,7 @@ impl Assignment {
         self.validation = true;
         self
     }
-    fn discovery_granted(&self) -> bool {
+    pub(super) fn discovery_granted(&self) -> bool {
         self.grants.values().any(|g| g.contains("discover"))
     }
     pub fn scoped(&self, b: &Binding) -> Binding {
@@ -83,6 +86,20 @@ impl Assignment {
         self.publication
             .as_ref()
             .filter(|_| self.publication_epoch == Some(v.epoch))
+    }
+    /// Local model and validation setup may retain an inspected enrollment.
+    /// The approved base may precede signed publication receipts, but cannot
+    /// be replaced with a new specification, even for the same Git remote.
+    fn check_retained_publisher(&self, node: &str, v: &View, policy: &Policy) -> Result<()> {
+        ensure!(
+            self.covers(v),
+            "Withdraw local publication before enrolling a different project specification."
+        );
+        policy.execution_grant(node, now())?;
+        self.publisher(v)
+            .context("Publisher policy changed. Withdraw local publication and inspect the current grant.")?
+            .check(node, v, policy)
+            .context("Check the publisher grant and project pause. Withdraw local publication before replacing an expired grant.")
     }
     pub fn covers(&self, v: &View) -> bool {
         if self.spec == v.spec {
@@ -141,7 +158,116 @@ pub struct ResourceLimits {
     pub max_sync_mib: u32,
     pub max_cache_mib: u32,
 }
+
+fn runtime_identity(b: &Binding) -> impl Serialize + '_ {
+    let imported = match &b.endpoint {
+        Endpoint::Local { worker } => worker.imported.as_ref().map(|p| p.candidate()),
+        _ => None,
+    };
+    (&b.generation, imported)
+}
+
+fn adapter_authority(b: &Binding) -> Id {
+    digest(&(b, runtime_identity(b)))
+}
+
 impl Settings {
+    /// Include node-local authorities that are intentionally omitted from
+    /// settings serialization when deciding whether a running job can stay.
+    pub(super) fn authority_hash(&self) -> Id {
+        let identities = self
+            .bindings
+            .values()
+            .map(runtime_identity)
+            .collect::<Vec<_>>();
+        digest(&(self, &self.allowed_model_licenses, identities))
+    }
+
+    /// Replay only new input enrollments onto the old snapshot. A changed
+    /// checkout, project scope, shared worker or device policy must instead
+    /// go through normal invalidation, even in a multi-project import.
+    pub(super) fn adds_projects_only(&self, next: &Self) -> bool {
+        if next.projects.len() <= self.projects.len() {
+            return false;
+        }
+        let mut replay = self.clone();
+        for (id, assignment) in &next.projects {
+            if self.projects.contains_key(id) {
+                continue;
+            }
+            if assignment.publication.is_some()
+                || assignment.publication_epoch.is_some()
+                || assignment.discover
+                || !assignment.grants.is_empty()
+                || next.bindings.values().any(|b| b.projects.contains(id))
+            {
+                return false;
+            }
+            replay.projects.insert(id.clone(), assignment.clone());
+        }
+        replay.authority_hash() == next.authority_hash()
+    }
+
+    /// Replay explicit new assignments to one already enrolled project. An
+    /// existing binding may gain that project, never new capabilities on its
+    /// previous projects. A changed shared binding still needs a fresh adapter.
+    pub(super) fn added_worker_project(
+        &self,
+        next: &Self,
+        payment: Option<&Payment>,
+    ) -> Option<Id> {
+        if self.projects.len() < 2 || next.projects.len() != self.projects.len() {
+            return None;
+        }
+        let (project, assignment) = next.projects.iter().find(|(id, a)| {
+            self.projects
+                .get(*id)
+                .is_some_and(|old| a.grants.len() > old.grants.len())
+        })?;
+        // An accompanying account grant must be the first one for these
+        // workers. Renewal of existing assignments has its own narrower path.
+        if let Some(authorization) = payment {
+            let alias = authorization.account()?;
+            if !matches!(authorization, Payment::Included { .. })
+                || self
+                    .bindings
+                    .values()
+                    .any(|b| b.payment.account() == Some(alias))
+            {
+                return None;
+            }
+        }
+        let mut replay = self.clone();
+        let prior = replay.projects.get_mut(project)?;
+        for (key, access) in &assignment.grants {
+            if prior.grants.contains_key(key) {
+                continue;
+            }
+            let worker = next.bindings.get(key)?;
+            if worker.disabled
+                || access.is_empty()
+                || !worker.projects.contains(project)
+                || !access.is_subset(&worker.skills)
+                || matches!(worker.payment, Payment::HardCap { .. })
+                || payment.is_some_and(|p| p != &worker.payment)
+            {
+                return None;
+            }
+            if let Some(old) = replay.bindings.get_mut(key) {
+                if !old.projects.insert(project.clone()) {
+                    return None;
+                }
+            } else {
+                if worker.projects.len() != 1 || worker.generation.is_some() {
+                    return None;
+                }
+                replay.bindings.insert(key.clone(), worker.clone());
+            }
+            prior.grants.insert(key.clone(), access.clone());
+        }
+        (replay.authority_hash() == next.authority_hash()).then(|| project.clone())
+    }
+
     /// A reviewed upgrade can switch existing local workers together. It
     /// cannot enroll another model, issue a call or grant idle discovery.
     pub(crate) fn match_existing_local(&mut self, view: &View, trusted: bool) -> Result<()> {
@@ -335,7 +461,8 @@ impl Settings {
                     .context("provider lacks node assignment")?;
                 ensure!(
                     a.spec.allowed_providers.contains(b.endpoint.kind()),
-                    "provider not allowed by project"
+                    "provider not allowed by project. Withdraw the {} model from this project in Local access or use kithraild detach PROJECT --binding BINDING before enrolling again",
+                    b.endpoint.kind()
                 );
             }
             if let Some(account) = b.payment.account()
@@ -384,6 +511,23 @@ pub(crate) fn quote(
     b: &Binding,
     urgent: bool,
 ) -> Result<(Exposure, kithrail_scheduler::Funding)> {
+    quote_for(db, b, urgent, None)
+}
+pub(crate) fn quote_for(
+    db: &Store,
+    b: &Binding,
+    urgent: bool,
+    work: Option<&str>,
+) -> Result<(Exposure, kithrail_scheduler::Funding)> {
+    quote_for_minimum(db, b, urgent, work, 1)
+}
+pub(crate) fn quote_for_minimum(
+    db: &Store,
+    b: &Binding,
+    urgent: bool,
+    work: Option<&str>,
+    minimum: u64,
+) -> Result<(Exposure, kithrail_scheduler::Funding)> {
     use kithrail_scheduler::Funding;
     let at = now();
     b.payment.validate(b.endpoint.kind(), at)?;
@@ -397,6 +541,10 @@ pub(crate) fn quote(
         return Ok((Exposure::default(), Funding::LOCAL));
     };
     let ledger = db.allowance(account)?;
+    ensure!(
+        work.is_none_or(|key| !ledger.pending_work.contains_key(key)),
+        "this account already has an unresolved request for the same work"
+    );
     let pressure = crate::providers::usage::window_pressure(db, b, &ledger, urgent, at)?;
     let mut cost = Exposure {
         units: 1,
@@ -416,13 +564,12 @@ pub(crate) fn quote(
         .reset
         .filter(|_| !ledger.estimated)
         .map(|end| (ledger.start, end));
-    let mut funding = Funding::account(
-        ledger.available(at, urgent).units,
-        ledger.capacity,
-        window,
-        at,
-        cost.micros != 0,
+    let available = ledger.available(at, urgent).units;
+    ensure!(
+        minimum <= 1 || available >= minimum,
+        "not enough included calls to finish this review"
     );
+    let mut funding = Funding::account(available, ledger.capacity, window, at, cost.micros != 0);
     funding.scarcity = funding.scarcity.max(pressure);
     let mut check = ledger;
     if let Some(limit) = batch {
@@ -475,6 +622,19 @@ impl Runtime {
         expected: Option<&CancellationToken>,
         account: Option<(providers::Authorization, kithrail_store::Allowance)>,
     ) -> Result<()> {
+        self.commit_settings(settings, expected, account, None)
+    }
+    fn commit_settings(
+        &self,
+        settings: Settings,
+        expected: Option<&CancellationToken>,
+        account: Option<(providers::Authorization, kithrail_store::Allowance)>,
+        retained_publisher: Option<(&str, Id)>,
+    ) -> Result<()> {
+        ensure!(
+            !self.machine.lock().review_required(),
+            "confirm this replacement computer before granting access"
+        );
         let (previous, prior) = {
             let state = self.state.lock();
             (state.settings.clone(), state.configuration.child_token())
@@ -482,15 +642,34 @@ impl Runtime {
         let mut settings = settings;
         settings.attach_model_authority(&self.db, Some(&self.home))?;
         settings.validate_change(&self.db, Some(&previous))?;
-        let adapters = adapters(&settings)?;
+        let mut registry = incarnation::Registry::load(&self.db)?;
+        let prior_registry = (account.is_some()
+            || settings.projects.len() > 1
+            || settings.projects.len() > previous.projects.len())
+        .then(|| registry.clone());
+        registry.apply(self.db.identity(), &self.machine.lock(), &mut settings)?;
+        let same_registry = prior_registry.as_ref() == Some(&registry);
+        let added_projects =
+            account.is_none() && same_registry && previous.adds_projects_only(&settings);
+        let added_workers = previous
+            .added_worker_project(&settings, account.as_ref().map(|(auth, _)| &auth.payment))
+            .filter(|_| {
+                prior_registry
+                    .as_ref()
+                    .is_some_and(|old| registry.preserves_agents(old))
+            });
+        let scoped = account.as_ref().and_then(|(auth, _)| {
+            let alias = auth.payment.account()?;
+            (same_registry && auth.payment_only(previous, &settings)).then(|| alias.to_owned())
+        });
+        let mut adapters = adapters(&self.db, &settings)?;
         let login = self.sign_in.lock();
         ensure!(
-            login.is_none()
-                || !settings
-                    .bindings
-                    .values()
-                    .any(|b| b.endpoint.kind() == "codex"),
-            "finish changing your Codex account first"
+            login.as_ref().is_none_or(|pending| !settings
+                .bindings
+                .values()
+                .any(|b| b.payment.account() == Some(pending.account.as_str()))),
+            "finish changing the provider login first"
         );
         let mut inner = self.state.lock();
         ensure!(
@@ -507,13 +686,57 @@ impl Runtime {
                 .account()
                 .context("account required")?;
             ensure!(
-                login.is_none() || alias != "codex-included",
+                login
+                    .as_ref()
+                    .is_none_or(|pending| pending.account != alias),
                 "sign-in pending"
             );
-            self.db
-                .configure_account(alias, ledger, &authorization, &settings)?;
+            self.db.configure_account_and_registry(
+                alias,
+                ledger,
+                &authorization,
+                &settings,
+                Some(&json!(registry)),
+            )?;
         } else {
-            self.db.set_local("settings", &settings)?;
+            let entries = [
+                ("settings", json!(settings)),
+                (incarnation::KEY, json!(registry)),
+            ];
+            if let Some((project, approved)) = retained_publisher {
+                let prior = inner
+                    .settings
+                    .projects
+                    .get(project)
+                    .context("publisher withdrawn")?;
+                let next = settings
+                    .projects
+                    .get(project)
+                    .context("publisher missing")?;
+                ensure!(
+                    prior.spec == next.spec
+                        && prior.roots == next.roots
+                        && prior.replicated_input == next.replicated_input
+                        && prior.publication == next.publication
+                        && prior.publication_epoch == next.publication_epoch,
+                    "Withdraw local publication before changing the publisher's inputs or grant."
+                );
+                // A download can race a signed policy, revision or stage change.
+                // Check the projection in the same transaction as both writes,
+                // even when the assignment itself was unchanged.
+                let node = self.db.identity().id();
+                self.db
+                    .set_local_batch_if(&entries, project, |charter, view| {
+                        let policy = charter.current();
+                        ensure!(
+                            view.publisher_state(policy) == approved,
+                            "Publication changed during setup. Review the project and try again."
+                        );
+                        next.check_retained_publisher(&node, view, policy)
+                    })?;
+            } else {
+                self.db.set_local_batch(&entries)?;
+            }
         }
         self.db
             .set_cache_limit(u64::from(settings.max_cache_mib) * 1048576);
@@ -521,14 +744,50 @@ impl Runtime {
         inner.configuration.cancel();
         self.sources.clear();
         inner.configuration = CancellationToken::new();
+        let preserve = added_projects || added_workers.is_some() || scoped.is_some();
+        if preserve {
+            // Preserve unrelated warm workers and retry history. An expired
+            // or disabled binding absent from the validated set stays absent.
+            for (id, adapter) in &mut adapters {
+                if let Some(existing) = inner.adapters.get(id)
+                    && !scoped
+                        .as_deref()
+                        .is_some_and(|alias| adapter.binding().payment.account() == Some(alias))
+                    && adapter_authority(existing.binding()) == adapter_authority(adapter.binding())
+                {
+                    *adapter = existing.clone();
+                } else {
+                    inner.retry.remove(&format!("provider/{id}"));
+                }
+            }
+        } else {
+            inner.retry.clear();
+        }
         for job in inner.jobs.values() {
-            job.token.cancel();
+            // A cancelled included call may leave a durable billing hold.
+            // Only the exact retained adapter can finish an unrelated turn.
+            if !preserve
+                || !inner.settings.projects.contains_key(&job.project)
+                || added_workers.as_ref() == Some(&job.project)
+                || job.provider.as_ref().is_some_and(|provider| {
+                    adapters
+                        .get(&provider.binding().id)
+                        .is_none_or(|p| !Arc::ptr_eq(p, provider))
+                })
+            {
+                job.token.cancel();
+            }
+        }
+        if inner.settings.contribution.headless != settings.contribution.headless {
+            // Even toggles between polls require fresh scheduler consent.
+            // Retire live pins and previews while preserving payment holds.
+            inner.end_all_farming();
         }
         inner.settings = settings;
         inner.adapters = adapters;
-        inner.retry.clear();
         drop(inner);
         drop(login);
+        self.publish_retirements(&registry);
         self.bump("");
         Ok(())
     }
@@ -592,7 +851,7 @@ impl Runtime {
             state.adapters.remove(&id);
             if let Some(b) = updated.bindings.get(&id)
                 && !b.disabled
-                && let Ok(adapter) = kithrail_providers::Adapter::new(b.clone())
+                && let Ok(adapter) = providers::login::adapter(&self.db, b)
             {
                 state.adapters.insert(id, Arc::new(adapter));
             } else {
@@ -624,7 +883,10 @@ impl Runtime {
         self.sources.clear();
         state.configuration = CancellationToken::new();
         state.settings.contribution.enabled = false;
+        state.end_all_farming();
+        state.interrupt_setup("Stopped by device owner");
         let offer_result = state.close_offer(&self.db, "Stopped by device owner");
+        let public_result = state.pause_public(&self.db);
         for job in state.jobs.values() {
             job.token.cancel();
         }
@@ -637,7 +899,7 @@ impl Runtime {
             });
         }
         self.bump("");
-        offer_result
+        offer_result.and(public_result)
     }
     pub(crate) fn assigned(&self, v: &View) -> Result<Assignment> {
         let a = self
@@ -669,14 +931,11 @@ impl Runtime {
         self.configure(settings)
     }
 }
-pub(crate) fn adapters(settings: &Settings) -> Result<Map<Arc<dyn Provider>>> {
+pub(crate) fn adapters(db: &Store, settings: &Settings) -> Result<Map<Arc<dyn Provider>>> {
     let mut result = Map::<Arc<dyn Provider>>::new();
     for (id, b) in &settings.bindings {
         if !b.disabled && b.payment.validate(b.endpoint.kind(), now()).is_ok() {
-            result.insert(
-                id.clone(),
-                Arc::new(kithrail_providers::Adapter::new(b.clone())?),
-            );
+            result.insert(id.clone(), Arc::new(providers::login::adapter(db, b)?));
         }
     }
     Ok(result)
@@ -697,6 +956,9 @@ pub(crate) struct LocalScope {
     pub roots: Roots,
     pub replicated: bool,
     pub approved_spec: Id,
+    /// Bind any desktop approval to the device policy the owner reviewed.
+    /// Legacy headless callers can omit the precondition.
+    pub expected_limits: Option<Id>,
     pub validation: bool,
     /// SetupTeam accepts a previous recommendation. Selecting an individual
     /// model manually is a separate action with its own license and quota.
@@ -755,12 +1017,24 @@ impl Runtime {
         team: Vec<LocalSetup>,
     ) -> Result<()> {
         let LocalScope {
+            expected_limits,
             roots,
             replicated,
             approved_spec,
             validation,
             recommended,
         } = scope;
+        // Stop local may have run while the form was open. Compare and
+        // subscribe under the same lock. A later change cancels the token
+        // checked by apply_settings, including during a long download.
+        let (mut s, revision) = {
+            let state = self.state.lock();
+            ensure!(
+                expected_limits.is_none_or(|hash| hash == state.settings.limits_hash()),
+                "this device’s limits changed. Reopen the form to review current settings"
+            );
+            (state.settings.clone(), state.configuration.child_token())
+        };
         ensure!(
             if team.is_empty() {
                 while_active.is_none() || validation
@@ -812,37 +1086,58 @@ impl Runtime {
             Ok(())
         };
         check_recommendation()?;
-        let (mut s, revision) = {
-            let state = self.state.lock();
-            (state.settings.clone(), state.configuration.child_token())
+        let publisher = if let Some(known) = s.projects.get(p).filter(|a| a.publication.is_some()) {
+            // An empty checkout map means "keep the enrolled checkout".
+            // Any explicit map must match in full. Never switch the source
+            // between a local checkout and a signed snapshot implicitly.
+            ensure!(
+                replicated == known.replicated_input
+                    && (roots.is_empty() || (!replicated && roots == known.roots)),
+                "Keep the enrolled checkouts and snapshot choice, or withdraw local publication before changing project inputs."
+            );
+            ensure!(
+                self.db.pending(p)? == 0,
+                "Wait for publisher synchronization before setup."
+            );
+            known.check_retained_publisher(&node, &v, policy.current())?;
+            Some((p, v.publisher_state(policy.current())))
+        } else {
+            None
         };
         let token = self.stop.child_token();
         let exe = std::env::current_exe()?;
         let bin = exe.parent().context("missing installation directory")?;
-        if s.vm.is_none() {
+        // Enrolling only the publisher's inputs neither authorizes a
+        // merge nor runs a guest. A later worker or validation enrollment
+        // still needs a local VM, even on the designated publisher.
+        let publisher_inputs = team.is_empty()
+            && !validation
+            && v.spec.publish
+            && !v.spec.repos.is_empty()
+            && policy.current().publisher == node;
+        if s.vm.is_none() && !publisher_inputs {
             let vm = self.bundled_vm(&s.guest_defaults)?;
             std::fs::create_dir_all(&vm.scratch)?;
             s.vm = Some(vm);
         }
-        let vm = s.vm.as_ref().unwrap();
         let planning_only = team.iter().all(|m| {
             m.skills
                 .iter()
                 .all(|r| matches!(r.as_str(), "classify" | "plan" | "assist" | "discover"))
         });
         if validation || !planning_only {
-            vm.require_compatible(&v.spec).context("Implementation, review and validation require a compatible environment. This computer can plan, classify and assist")?;
+            s.vm.as_ref()
+                .context("missing guest configuration")?
+                .require_compatible(&v.spec).context("Implementation, review and validation require a compatible environment. This computer can plan, classify and assist")?;
         }
-        let compatible = vm.compatible(&v.spec) && (!replicated || v.spec.git_metadata.is_empty());
+        let compatible = s.vm.as_ref().is_some_and(|vm| vm.compatible(&v.spec))
+            && (!replicated || v.spec.git_metadata.is_empty());
         let mut assignment = Assignment::new(v.spec.clone());
         assignment.roots = roots;
         assignment.replicated_input = replicated;
-        assignment.validation = validation;
-        if let Some(known) = s.projects.get(p) {
-            ensure!(
-                known.publication.is_none(),
-                "edit publisher enrollment in node settings"
-            );
+        if publisher.is_some() {
+            assignment = s.projects[p].clone();
+        } else if let Some(known) = s.projects.get(p) {
             assignment.grants = known.grants.clone();
             assignment.discover = known.discover;
             if !assignment.spec.repos.is_empty()
@@ -858,6 +1153,7 @@ impl Runtime {
                 assignment.replicated_input = known.replicated_input;
             }
         }
+        assignment.validation = validation;
         if assignment.replicated_input {
             let snapshot = v
                 .snapshot
@@ -897,6 +1193,7 @@ impl Runtime {
         };
         for (index, options) in team.into_iter().enumerate() {
             let progress = install.as_ref().context("missing model enrollment")?;
+            let vm = s.vm.as_ref().context("missing guest configuration")?;
             ensure!(!revision.is_cancelled(), "setup cancelled");
             if index > 0 {
                 check_recommendation()?;
@@ -956,22 +1253,30 @@ impl Runtime {
                 options.gpu != Some(true) || self.local_backend() != "cpu",
                 "the installed worker has no GPU backend"
             );
-            let storage = self.model_storage(&model)?;
             let imported = local.imports.get(&model.name).cloned();
-            ensure!(
-                imported.is_none() || storage.is_file(),
-                "Imported weights are missing. Re-import the verified model from its original source."
-            );
-            let mut downloaded = false;
-            let mut worker = if let Some(w) = s.bindings.values().find_map(|b| match &b.endpoint {
+            let existing = s.bindings.values().find_map(|b| match &b.endpoint {
                 Endpoint::Local { worker } if worker.model == model.name => Some(worker.clone()),
                 _ => None,
-            }) {
-                w
-            } else {
-                let weights = if storage.is_file() {
-                    storage
-                } else {
+            });
+            let paths = doctor::PackagePaths::current(&self.home)?;
+            let preferred = existing.as_ref().map(|w| w.weights.as_path());
+            if preferred.is_some_and(|p| doctor::weight_present(p, &model))
+                || doctor::weight_present(&paths.weights(&model), &model)
+            {
+                progress.received(model.bytes);
+            }
+            let storage = tokio::select! {
+                result=paths.verified_weights(&model, preferred)=>result?,
+                _=revision.cancelled()=>bail!("setup cancelled"),
+                _=token.cancelled()=>bail!("node stopping"),
+            };
+            let weights = match storage {
+                Some(path) => path,
+                None => {
+                    ensure!(
+                        imported.is_none(),
+                        "Imported weights are missing. Re-import the verified model from its original source."
+                    );
                     let requested = u64::from(options.quota_mib) * 1048576;
                     if requested < model.bytes {
                         ensure!(
@@ -988,7 +1293,6 @@ impl Runtime {
                     let cache = self.home.join("models");
                     let mut reported = 0;
                     let mut last = std::time::Instant::now();
-                    downloaded = true;
                     progress.received(0);
                     tokio::select! {
                         result=model.provision_with_progress(&cache,model.bytes,&token,|n|{
@@ -1000,7 +1304,12 @@ impl Runtime {
                         })=>result?,
                         _=revision.cancelled()=>bail!("setup cancelled"),
                     }
-                };
+                }
+            };
+            let mut worker = if let Some(mut worker) = existing {
+                worker.weights = weights;
+                worker
+            } else {
                 kithrail_inference::WorkerConfig {
                     imported,
                     executable: bin.join("kithrail-model"),
@@ -1018,14 +1327,6 @@ impl Runtime {
                 worker.executable.is_file(),
                 "install the local model worker"
             );
-            if !downloaded {
-                progress.received(model.bytes);
-                tokio::select! {
-                    result=model.verify(&worker.weights)=>result?,
-                    _=revision.cancelled()=>bail!("setup cancelled"),
-                    _=token.cancelled()=>bail!("node stopping"),
-                }
-            }
             let key = s
                 .bindings
                 .values()
@@ -1045,6 +1346,7 @@ impl Runtime {
                 "local worker alias is already in use"
             );
             let binding = s.bindings.entry(key.clone()).or_insert_with(|| Binding {
+                generation: None,
                 id: key.clone(),
                 endpoint: Endpoint::Local {
                     worker: worker.clone(),
@@ -1106,6 +1408,6 @@ impl Runtime {
         }
         // The peer evidence may have changed while a download was running.
         check_recommendation()?;
-        self.apply_settings(s, Some(&revision))
+        self.commit_settings(s, Some(&revision), None, publisher)
     }
 }

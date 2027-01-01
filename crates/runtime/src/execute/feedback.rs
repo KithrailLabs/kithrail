@@ -27,6 +27,20 @@ fn excerpt(evidence: &str, limit: usize) -> String {
     excerpt
 }
 
+/// The adapter checks the complete response against its schema before the
+/// reviewer sees it. Only its typed rejection consumes an evidence attempt.
+/// Propagate transport, permission, resource and cancellation failures intact.
+pub(super) fn completed_review_problem(
+    token: &CancellationToken,
+    error: anyhow::Error,
+) -> Result<ReviewProblem> {
+    if !token.is_cancelled() && error.is::<kithrail_providers::InvalidOutput>() {
+        Ok(ReviewProblem::Format)
+    } else {
+        Err(error)
+    }
+}
+
 /// A successful rerun can still emit warnings. Keep the streams separate
 /// and reserve part of the existing budget for each. Preserve a short
 /// stream verbatim and give any spare space to the other one.
@@ -81,6 +95,7 @@ fn review_finding(evidence: &str) -> String {
 pub(crate) enum EditProblem {
     NoChange,
     Repeated,
+    RepeatedCi,
     UnresolvedReview,
     InvalidFormat,
     InvalidScope,
@@ -94,6 +109,9 @@ impl EditProblem {
             }
             Self::Repeated => {
                 "The previous response repeated an edit that failed a required check. Correct the code using the failed check."
+            }
+            Self::RepeatedCi => {
+                "The files repeat the change that failed required CI. Reproduce the recorded failure and change the files. A different summary alone cannot fix it."
             }
             Self::UnresolvedReview => {
                 "These files still have a blocking review. Resolve the finding in the files or ask for guidance if you disagree. A new description cannot resolve the finding."
@@ -111,6 +129,7 @@ impl EditProblem {
         [
             Self::NoChange,
             Self::Repeated,
+            Self::RepeatedCi,
             Self::UnresolvedReview,
             Self::InvalidFormat,
             Self::InvalidScope,
@@ -155,6 +174,10 @@ pub(crate) fn blockers<'a>(v: &'a View, t: &'a Task) -> impl Iterator<Item = &'a
     })
 }
 
+pub(crate) fn same_outputs(a: &ChangeSet, b: &ChangeSet) -> bool {
+    a.bases == b.bases && files(a) == files(b)
+}
+
 fn pending(v: &View, c: &Candidate) -> bool {
     matches!(
         c.gate(v.epoch, &v.spec),
@@ -164,7 +187,7 @@ fn pending(v: &View, c: &Candidate) -> bool {
 
 /// A candidate ID binds the attempt, artifact and policy. Capture just the
 /// signed blockers which would require another encrypted file comparison.
-pub(super) fn blocking_ids(v: &View, c: &Candidate) -> Result<BTreeSet<Id>> {
+pub(crate) fn blocking_ids(v: &View, c: &Candidate) -> Result<BTreeSet<Id>> {
     let t = v.tasks.get(&c.task).context("unknown candidate task")?;
     ensure!(t.round == c.round, "task round changed during integration");
     Ok(blockers(v, t)
@@ -182,6 +205,12 @@ impl Runtime {
             return Ok(());
         }
         let repos = edit.repositories();
+        if let Some(old) = v.ci_source(t)
+            && old.changes == repos
+            && same_outputs(&self.load_change(v, old)?, edit)
+        {
+            bail!(EditProblem::RepeatedCi);
+        }
         let mut outputs = None;
         for previous in blockers(v, t).filter(|c| c.spec == edit.spec && c.changes == repos) {
             let old = self.load_change(v, previous).context(
@@ -204,7 +233,10 @@ impl Runtime {
         if !c.changes.is_empty()
             && let Some(task) = v.tasks.get(&c.task)
             && task.round == c.round
-            && blockers(v, task).any(|old| old.spec == c.spec && old.changes == c.changes)
+            && (v
+                .ci_source(task)
+                .is_some_and(|old| old.changes == c.changes)
+                || blockers(v, task).any(|old| old.spec == c.spec && old.changes == c.changes))
             && pending(v, c)
         {
             self.check_reviewed_edit(v, task, &self.load_change(v, c)?)?;
@@ -297,13 +329,40 @@ impl Runtime {
         // The map is keyed by a hash, not by creation time. Break ties
         // deterministically so peers assemble the same evidence ordering.
         current.sort_unstable_by(|a, b| (b.created, &b.id).cmp(&(a.created, &a.id)));
+        // A sibling may have landed between a rejection and the next turn.
+        // Only the signed recovery point can supply historical diagnostics.
+        // Reconstruct its own inputs and check its failure there. It stays
+        // stale for every validation, review and publication decision.
+        let prior = view.recovery(task).and_then(|attempt| {
+            let candidate = view.correction(attempt)?;
+            let original = view.previous_inputs(task, attempt)?;
+            matches!(
+                candidate.gate(view.epoch, &original),
+                Gate::Failed | Gate::Rejected
+            )
+            .then_some((candidate, original))
+        });
         let mut notes = Vec::new();
-        let mut add = |note: String| {
+        let mut push = |note: String| {
             if notes.len() < 4 && !note.trim().is_empty() && !notes.contains(&note) {
                 notes.push(note)
             }
         };
-        for c in current.into_iter().take(3) {
+        let historical = prior.as_ref().map(|(c, spec)| (*c, spec, true));
+        let live = current.into_iter().map(|c| (c, &view.spec, false));
+        for (c, inputs, moved) in historical.into_iter().chain(live).take(3) {
+            let mut add = |note: String| {
+                if moved {
+                    push(format!(
+                        "Prior base only. Recheck on current inputs. {note}"
+                    ));
+                } else {
+                    push(note);
+                }
+            };
+            if c.repeated_ci.is_some() {
+                add(EditProblem::RepeatedCi.message().into());
+            }
             if let Some(visual) = c.visual.as_ref().filter(|record| !record.approve) {
                 add(observation(&visual.evidence));
             }
@@ -315,7 +374,7 @@ impl Runtime {
                 add(review_finding(&vote.evidence));
             }
             for (finding, reviewer) in c.findings().filter(|(f, _)| !f.passed).take(4) {
-                if finding.check == "scope" && view.spec.repos.is_empty() {
+                if finding.check == "scope" && inputs.repos.is_empty() {
                     add(
                         "Write the finished text in your own words. Address the reader directly."
                             .into(),
@@ -325,10 +384,10 @@ impl Runtime {
                     && report.check == finding.check
                     && report.reviewer.as_ref() == reviewer
                 {
-                    if let Some(text) = report.failure_excerpt(&view.spec, &c.artifact) {
+                    if let Some(text) = report.failure_excerpt(inputs, &c.artifact) {
                         add(text);
-                    } else if report.verify(&view.spec, &c.artifact).is_ok()
-                        && let Err(problem) = goals::verify_report(view, c, &report)
+                    } else if report.verify(inputs, &c.artifact).is_ok()
+                        && let Err(problem) = goals::verify_report_on(inputs, c, &report)
                     {
                         add(problem.to_string());
                     }
@@ -350,7 +409,7 @@ impl Runtime {
             .and_then(|a| a.failure.as_deref())
             .and_then(EditProblem::known)
         {
-            add(problem.message().to_owned());
+            push(problem.message().to_owned());
         }
         notes
     }
@@ -359,6 +418,40 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_completed_invalid_replies_consume_a_review_attempt() -> Result<()> {
+        use kithrail_providers::InvalidOutput;
+        let token = CancellationToken::new();
+        let malformed = || {
+            serde_json::from_str::<Value>("{")
+                .context(InvalidOutput)
+                .unwrap_err()
+        };
+        assert_eq!(
+            completed_review_problem(&token, malformed())?,
+            ReviewProblem::Format
+        );
+
+        // Even identical wording cannot turn an outage into a completed answer.
+        let transport = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        let error = anyhow::Error::new(transport).context(InvalidOutput.to_string());
+        let returned = completed_review_problem(&token, error).unwrap_err();
+        assert_eq!(
+            returned.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+
+        // Preemption can race with parsing the final frame. Never record
+        // the answer as a rejected review after the job was cancelled.
+        token.cancel();
+        assert!(
+            completed_review_problem(&token, malformed())
+                .unwrap_err()
+                .is::<InvalidOutput>()
+        );
+        Ok(())
+    }
 
     #[test]
     fn long_failed_runs_still_fit_a_signed_blocking_review() -> Result<()> {

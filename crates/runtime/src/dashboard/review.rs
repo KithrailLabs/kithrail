@@ -1,7 +1,7 @@
 //! Explain outstanding approvals without predicting or exposing the result
 //! of another review. A remote registration is not an availability promise.
 use super::*;
-use kithrail_scheduler::can_review;
+use kithrail_scheduler::qualified_reviewer;
 
 #[derive(Serialize)]
 pub(super) struct ValidationQueue {
@@ -27,6 +27,38 @@ struct LocalReview {
     reason: String,
     retry_at: Option<u64>,
     hold: Option<Id>,
+    review_test_needed: bool,
+    #[serde(skip)]
+    provider_blocked: bool,
+}
+impl LocalReview {
+    fn held(&self) -> bool {
+        self.hold.is_some() || self.review_test_needed || self.provider_blocked
+    }
+}
+
+fn review_delay(
+    retry: &Map<u64>,
+    key: &str,
+    binding: &str,
+    local: bool,
+    at: u64,
+) -> Option<(u64, &'static str)> {
+    let until = retry
+        .get(key)
+        .into_iter()
+        .chain(retry.get(&format!("provider/{binding}")))
+        .copied()
+        .filter(|&until| until > at)
+        .max()?;
+    // A binding delay can also mean missing weights. Only a marked
+    // interruption of this review identifies a load-related delay.
+    let reason = if local && workflow::load_retry::until(retry, key, at) == Some(until) {
+        "Waiting after repeated CPU or GPU interruptions"
+    } else {
+        "Temporary retry delay"
+    };
+    Some((until, reason))
 }
 
 pub(super) struct ReviewContext<'a> {
@@ -41,6 +73,7 @@ pub(super) struct ReviewContext<'a> {
     pub health: &'a Health,
     pub db: &'a Store,
     pub holds: &'a ReviewHolds,
+    pub screening: &'a trials::ReviewRestrictions,
     pub pending: bool,
     pub dispatch_hold: Option<&'static str>,
     pub inputs: &'a workflow::Inputs,
@@ -153,17 +186,18 @@ impl ReviewContext<'_> {
 
     fn local(&self, c: &Candidate, agent: &str) -> Option<LocalReview> {
         let v = self.view;
-        let b = self.settings.bindings.values().find(|b| {
-            identity(self.node, b) == agent
-                && workflow::permitted(self.settings, v, b)
-                && providers::personal_allowed(&b.endpoint, self.policy, self.node)
-        })?;
-        let assignment = self.settings.projects.get(&v.project)?;
-        if !assignment.covers(v)
-            || !workflow::registered(v, assignment, b, agent)
-                .is_some_and(|a| a.capabilities.contains("review"))
-        {
-            return None;
+        let b = workflow::review_registration(self.settings, v, self.policy, self.node, agent)?;
+        // A retry cannot clear a failed private test. Preserve the underlying
+        // retry record until this model is eligible to review again.
+        if let Some(reason) = self.screening.reason(agent) {
+            return Some(LocalReview {
+                agent: agent.into(),
+                reason: reason.into(),
+                retry_at: None,
+                hold: None,
+                review_test_needed: true,
+                provider_blocked: false,
+            });
         }
         if let Some(hold) = self.holds.get(&c.id, agent) {
             return Some(LocalReview {
@@ -171,19 +205,19 @@ impl ReviewContext<'_> {
                 reason: self.holds.explanation(hold),
                 retry_at: None,
                 hold: Some(hold.clone()),
+                review_test_needed: false,
+                provider_blocked: false,
             });
         }
         let key = format!("{}/review/{}/{agent}", v.project, c.id);
-        let limited = self.retry.get(&format!("provider/{}", b.id));
-        let retry_at = self
-            .retry
-            .get(&key)
-            .into_iter()
-            .chain(limited)
-            .copied()
-            .filter(|&until| until > self.at)
-            .max();
         let is_local = matches!(b.endpoint, Endpoint::Local { .. });
+        let delay = review_delay(self.retry, &key, &b.id, is_local, self.at);
+        let running = self.jobs.contains_key(&key);
+        let provider_paused = self
+            .settings
+            .contribution
+            .provider_slots
+            .paused(b.endpoint.kind());
         let urgent = workflow::directed(v.tasks[&c.task].priority);
         let slot = self.slot_hold(Some(b), workflow::Residency::Review);
         let cap = capacity(
@@ -195,18 +229,48 @@ impl ReviewContext<'_> {
             urgent,
             self.compatible,
         );
-        let reason = if self.jobs.contains_key(&key) {
+        // Capacity checks the shared allowance. Dispatch additionally checks
+        // unresolved calls for this candidate and reviewer. An active review
+        // may itself hold the last call and still fills its independent seat.
+        let minimum = self.holds.minimum(&c.id, agent, b, self.settings);
+        let (pending_call, short) = workflow::review_scope(b, &v.project, &c.id, agent)
+            .filter(|_| !running)
+            .map(|work| {
+                b.payment
+                    .account()
+                    .and_then(|account| self.db.allowance(account).ok())
+                    .map_or((false, true), |ledger| {
+                        (
+                            ledger.pending_work.contains_key(&work),
+                            ledger.available(self.at, urgent).units < minimum,
+                        )
+                    })
+            })
+            .unwrap_or_default();
+        let provider_blocked = !running
+            && (provider_paused
+                || pending_call
+                || short
+                || delay.is_some()
+                || cap.funding.is_none());
+        let budget;
+        let reason = if running {
             "Reviewing in a private guest"
+        } else if provider_paused {
+            workflow::PROVIDER_PAUSED
         } else if v.paused {
             "Project paused"
         } else if self.pending {
             "Waiting for synchronization"
+        } else if pending_call {
+            "Reconcile the previous subscription call for this review"
         } else if let Some(reason) = self.dispatch_hold {
             reason
-        } else if let Some(reason) =
-            self.settings
-                .contribution
-                .automatic_guest_blocked(self.health, self.at, is_local)
+        } else if let Some(reason) = self
+            .settings
+            .contribution
+            .automatic_guest_blocked(self.health, self.at, is_local)
+            .or_else(|| workflow::accelerator_hold(&self.settings.contribution, self.health, b))
         {
             reason
         } else if !cap.isolated {
@@ -216,11 +280,14 @@ impl ReviewContext<'_> {
             || !self.inputs.task(v, &v.tasks[&c.task])
         {
             "Waiting for encrypted inputs and evidence"
-        } else if retry_at.is_some() && limited.is_some_and(|t| *t > self.at) && is_local {
-            "Waiting for model memory"
-        } else if retry_at.is_some() {
-            "Temporary retry delay"
-        } else if cap.funding.is_none() {
+        } else if let Some((_, reason)) = delay {
+            reason
+        } else if short && minimum > 1 {
+            budget = format!(
+                "Waiting for at least {minimum} included calls to review the complete change"
+            );
+            &budget
+        } else if cap.funding.is_none() || short {
             "Insufficient authorized allowance"
         } else if workflow::review_full(self.jobs, &c.id, c.reviews_needed()) {
             "Required reviews already in progress"
@@ -230,8 +297,10 @@ impl ReviewContext<'_> {
         Some(LocalReview {
             agent: agent.into(),
             reason: reason.into(),
-            retry_at,
+            retry_at: delay.map(|(until, _)| until),
             hold: None,
+            review_test_needed: false,
+            provider_blocked,
         })
     }
 
@@ -252,19 +321,14 @@ impl ReviewContext<'_> {
             let Ok(grant) = self.policy.execution_grant(&a.node, self.at) else {
                 continue;
             };
-            if !grant.trusted
-                || !self.view.spec.allowed_providers.contains(&a.provider)
-                || self.view.spec.check_agent_license(a).is_err()
-                || !can_review(c, a)
-                || !c.independent(self.policy, &self.view.agents, &a.node)
-            {
+            if !qualified_reviewer(self.view, self.policy, c, id, a, self.at) {
                 continue;
             }
             if a.node == self.node {
                 let Some(row) = self.local(c, id) else {
                     continue;
                 };
-                let held = row.hold.is_some();
+                let held = row.held();
                 local.push(row);
                 if held {
                     continue;
@@ -288,9 +352,9 @@ impl ReviewContext<'_> {
         let eligible = if self.policy.public_reviews.is_some() {
             operators.len()
         } else {
-            remote + local.iter().filter(|r| r.hold.is_none()).count()
+            remote + local.iter().filter(|r| !r.held()).count()
         };
-        local.sort_by_key(|r| r.hold.is_none());
+        local.sort_by_key(|r| !r.held());
         local.truncate(8);
         ReviewQueue {
             remaining,
@@ -302,4 +366,24 @@ impl ReviewContext<'_> {
             local,
         }
     }
+}
+
+#[test]
+fn review_delay_reports_only_the_cause_of_the_active_deadline() {
+    let key = "rail/review/change/agent";
+    let read = |retry: &Map<u64>, at| review_delay(retry, key, "local", true, at);
+    let mut retry = Map::from([("provider/local".into(), 190)]);
+    // Missing weights and memory pressure share a binding delay. Its
+    // deadline alone cannot identify the cause.
+    assert_eq!(read(&retry, 100), Some((190, "Temporary retry delay")));
+    assert_eq!(read(&retry, 190), None);
+    retry.insert(key.into(), 145);
+    retry.insert(format!("{key}/load-hold"), 145);
+    assert_eq!(read(&retry, 100), Some((190, "Temporary retry delay")));
+    retry.insert("provider/local".into(), 130);
+    assert_eq!(
+        read(&retry, 100),
+        Some((145, "Waiting after repeated CPU or GPU interruptions"))
+    );
+    assert_eq!(read(&retry, 145), None);
 }

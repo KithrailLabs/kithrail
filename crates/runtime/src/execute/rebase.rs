@@ -93,12 +93,14 @@ pub(super) async fn prior(
 
 pub(super) fn verify(db: &Store, v: &View, c: &Candidate, cs: &ChangeSet) -> Result<()> {
     if let Some(source) = &c.rebased_from {
-        let (previous, base) = v.rebase_source(
-            source,
-            &v.tasks[&c.task],
-            &v.attempts[&c.attempt].agent,
-            &c.spec,
-        )?;
+        // Only the exact failed publication can use the previous round.
+        // Its source is compared byte for byte by the same checks below.
+        let task = &v.tasks[&c.task];
+        let (previous, base) = if v.ci_source(task).is_some_and(|old| old.id == c.id) {
+            v.ci_rebase_origin(c, db.charter(&v.project)?.current(), now())?
+        } else {
+            v.rebase_source(source, task, &v.attempts[&c.attempt].agent, &c.spec)?
+        };
         let original = db.get(&v.project, &previous.artifact)?;
         ensure!(
             previous.authors.is_subset(&c.authors)

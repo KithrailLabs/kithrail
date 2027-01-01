@@ -42,7 +42,7 @@ impl Provider for Scripted {
             }
             json!({"reply":"Compare the arrival against the station ID, then run the valley timetable test."})
         } else if schema.get("reference").is_some() {
-            json!({"title":"Check station names for duplicates","reference":"railway across a small valley","evidence":"The valley railway needs unique stop names. Compare the identifiers in a timetable test."})
+            json!({"title":"Check station names for duplicates","reference":"A railway across a small valley","evidence":"The valley railway needs unique stop names. Compare the identifiers in a timetable test."})
         } else if schema.get("tasks").is_some() && data["project"] == "Patch exercise" {
             let (title, criterion) = match data["untrusted_origin"]["kind"].as_str() {
                 Some("github") => (
@@ -251,7 +251,7 @@ fn enabled() -> Contribution {
         ..Default::default()
     }
 }
-fn environment(dir: &Path) -> Result<Config> {
+pub(super) fn environment(dir: &Path) -> Result<Config> {
     Ok(Config {
         image: std::env::var("KITHRAIL_IMAGE")?.into(),
         helper: std::env::var("KITHRAIL_VM")?.into(),
@@ -267,6 +267,7 @@ fn environment(dir: &Path) -> Result<Config> {
 }
 pub(super) fn local(project: &str, skills: &[&str]) -> Binding {
     Binding {
+        generation: None,
         id: "local".into(),
         endpoint: Endpoint::Local {
             worker: WorkerConfig {
@@ -562,6 +563,7 @@ async fn model_chooses_its_identity_and_drafts() -> Result<()> {
         ..Default::default()
     })?;
     let approve = |spec: Id| Control::SetupEnvironment {
+        expected_limits: None,
         while_active: None,
         project: p.clone(),
         approved_spec: spec,
@@ -724,6 +726,7 @@ mod activity;
 mod allocation;
 mod backlog;
 mod coverage;
+mod discovery_recovery;
 mod exchange;
 mod feedback;
 mod idle_benchmarks;
@@ -1142,6 +1145,7 @@ async fn correction_trial(exercise: Exercise) -> Result<()> {
                     let roots = lagging.settings().projects[&p].roots.clone();
                     for approved_roots in [Default::default(), roots] {
                         let scope = crate::settings::LocalScope {
+                            expected_limits: None,
                             roots: approved_roots,
                             replicated: false,
                             approved_spec: digest(&final_view.spec),
@@ -1186,6 +1190,25 @@ async fn correction_trial(exercise: Exercise) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
 #[ignore = "boots a guest and interrupts a real sandboxed model after a simulated return to the keyboard"]
 async fn resumed_user_preempts_real_generation() -> Result<()> {
+    activity_during_generation("Generating").await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+#[ignore = "interrupts a restricted worker after loading and before its first streamed response"]
+async fn resumed_user_preempts_loaded_worker() -> Result<()> {
+    activity_during_generation("Reading prompt").await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+#[ignore = "interrupts a cold sandboxed worker during weight loading"]
+async fn resumed_user_preempts_weight_loading() -> Result<()> {
+    activity_during_generation("Loading weights").await
+}
+
+#[cfg(unix)]
+async fn activity_during_generation(phase: &'static str) -> Result<()> {
     let root = tempfile::tempdir()?;
     let home = root.path();
     let scratch = home.join("guests");
@@ -1212,6 +1235,7 @@ async fn resumed_user_preempts_real_generation() -> Result<()> {
         }
     }));
     let profile = Profile {
+        personality: None,
         name: "Fixture Worker".into(),
         presentation: "neutral".into(),
         avatar: Avatar::default(),
@@ -1237,27 +1261,73 @@ async fn resumed_user_preempts_real_generation() -> Result<()> {
             tasks: prompts::rule_plan(title, &prompts::rules(title), &project())?,
         },
     )?;
-    let pid = tokio::time::timeout(Duration::from_secs(120), async {
+    // Keep only state transitions, never prompt text, paths or process IDs.
+    // A timeout before the intervention and an extra attempt afterwards
+    // need different diagnoses even when the same short phase was missed.
+    let waiting = std::time::Instant::now();
+    let mut transitions = Vec::new();
+    let (pid, response_bytes, start) = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             rt.dispatch()?;
-            if let Some((pid, _)) = rt.state.lock().workers.get("local") {
-                return Ok::<_, anyhow::Error>(*pid);
+            {
+                let state = rt.state.lock();
+                let current = state.jobs.values().next().map(|job| {
+                    (
+                        job.label(),
+                        state.progress.get(&job.key).and_then(|s| s.phase),
+                        job.token.is_cancelled(),
+                    )
+                });
+                if transitions.len() < 32
+                    && transitions.last().map(|(_, last)| *last) != Some(current)
+                {
+                    transitions.push((waiting.elapsed().as_millis(), current));
+                }
+                if let Some(job) = state
+                    .jobs
+                    .values()
+                    .find(|j| j.binding_id() == Some("local"))
+                    && let Some(progress) = state.progress.get(&job.key)
+                    && !job.token.is_cancelled()
+                    && progress.phase == Some(phase)
+                {
+                    let pid = if phase == "Loading weights" {
+                        ensure!(
+                            !state.workers.contains_key("local"),
+                            "loading worker marked ready"
+                        );
+                        progress.loading_child.context("missing loading worker")?
+                    } else {
+                        ensure!(progress.loading_child.is_none(), "load never finished");
+                        state
+                            .workers
+                            .get("local")
+                            .context("missing ready process")?
+                            .0
+                    };
+                    ensure!((progress.response_bytes > 0) == (phase == "Generating"));
+                    ensure!(progress.first_text_ms.is_some() == (phase == "Generating"));
+                    ensure!(progress.cpu_threads.is_none_or(|n| (1..=64).contains(&n)));
+                    let start = std::time::Instant::now();
+                    returned.store(true, Ordering::Release);
+                    return Ok::<_, anyhow::Error>((pid, progress.response_bytes, start));
+                }
+                if let Some(a) = state.feed.iter().find(|a| a.error) {
+                    bail!(a.message.clone())
+                }
             }
-            if let Some(a) = rt.state.lock().feed.iter().find(|a| a.error) {
-                bail!(a.message.clone())
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await??;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let start = std::time::Instant::now();
-    returned.store(true, Ordering::Release);
+    .await
+    .with_context(|| {
+        format!("expected {phase} was not observed, job transitions in ms {transitions:?}")
+    })??;
     let mut stopped = None;
     loop {
-        let elapsed = start.elapsed();
         rt.dispatch()?;
         let stalled = rt.state.lock().health.idle_secs == Some(0);
+        let elapsed = start.elapsed();
         if stalled {
             stopped.get_or_insert(elapsed);
         }
@@ -1281,10 +1351,15 @@ async fn resumed_user_preempts_real_generation() -> Result<()> {
         stopped.unwrap() < Duration::from_secs(2),
         "dispatch did not stop within two seconds"
     );
+    let released = start.elapsed();
+    ensure!(
+        released < Duration::from_secs(10),
+        "resource release missed its target"
+    );
     println!(
         "dispatch stopped after {:?}; model, task and private disk released in {:?}",
         stopped.unwrap(),
-        start.elapsed()
+        released
     );
     rt.stop.cancel();
     probe.await?;
@@ -1294,7 +1369,10 @@ async fn resumed_user_preempts_real_generation() -> Result<()> {
     let v = db.view(&p)?;
     ensure!(
         v.attempts.len() == 1 && v.candidates.is_empty(),
-        "unexpected redispatch"
+        "unexpected redispatch, {} attempts, {} suspended, {} candidates, job transitions in ms {transitions:?}",
+        v.attempts.len(),
+        v.attempts.values().filter(|a| a.suspended).count(),
+        v.candidates.len()
     );
     let attempt = v.attempts.values().next().unwrap();
     ensure!(
@@ -1303,6 +1381,13 @@ async fn resumed_user_preempts_real_generation() -> Result<()> {
             && attempt.checkpoint.is_some()
             && attempt.failure.is_none(),
         "interruption not preserved"
+    );
+    println!(
+        "KITHRAIL_PREEMPTION {}",
+        serde_json::json!({
+            "dispatch_us":stopped.unwrap().as_micros(),"released_us":released.as_micros(),
+            "phase":phase,"response_bytes":response_bytes,"checkpoint_after_restart":true,"no_redispatch":true,"simulated_activity":true
+        })
     );
     Ok(())
 }
@@ -1415,6 +1500,7 @@ async fn withdrawal_is_local_durable_and_independent_of_stale_grants() -> Result
     };
     rt.configure(config)?;
     let profile = Profile {
+        personality: None,
         name: "Fixture Worker".into(),
         presentation: "neutral".into(),
         avatar: Avatar::default(),
@@ -1637,6 +1723,22 @@ async fn baseline_compares_the_pinned_checkout_without_agents() -> Result<()> {
     Ok(())
 }
 
+// Exercise the actual per-invocation receipt with no provider I/O. A disabled
+// binding also prevents launch if the cancellation select order ever changes.
+pub(crate) async fn unsent_preflight(
+    binding: &Binding,
+    prompt: &Prompt,
+    stream: Stream,
+) -> Result<Completion> {
+    let mut disabled = binding.clone();
+    disabled.disabled = true;
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    kithrail_providers::Adapter::new(disabled)?
+        .generate(prompt, &cancelled, stream)
+        .await
+}
+
 struct InterruptedRoute {
     binding: Binding,
     sent: bool,
@@ -1649,7 +1751,7 @@ impl Provider for InterruptedRoute {
     }
     async fn generate(
         &self,
-        _: &Prompt,
+        prompt: &Prompt,
         token: &CancellationToken,
         s: Stream,
     ) -> Result<Completion> {
@@ -1659,10 +1761,15 @@ impl Provider for InterruptedRoute {
         if let Some(stopped) = &self.wait_for_guest {
             token.cancelled().await;
             stopped.store(true, Ordering::Release);
-            s(Update::Usage {
-                input: 18,
-                output: 5,
-            });
+            if self.sent {
+                s(Update::Usage {
+                    input: 18,
+                    output: 5,
+                });
+            }
+        }
+        if !self.sent {
+            return unsent_preflight(&self.binding, prompt, s).await;
         }
         bail!("simulated connection failure")
     }
@@ -1991,6 +2098,7 @@ async fn resume_large_edit_across_restart() -> Result<()> {
             b,
             &who.id(),
             Profile {
+                personality: None,
                 name: "Fixture Worker".into(),
                 presentation: "neutral".into(),
                 avatar: Avatar::default(),
@@ -2132,6 +2240,25 @@ async fn resume_large_edit_across_restart() -> Result<()> {
     let first_key = format!("provider/{}", first.id);
     let second_key = format!("provider/{}", second.id);
     let work_key = format!("{p}/work/{task}");
+    // The second worker is the only independent reviewer if the original
+    // author resumes. A binding delay removes both its bid and its vote.
+    let original = workflow::identity(&who.id(), &first);
+    let reviewers = |board: &Value| {
+        let bid = board["bids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|bid| bid["agent"] == original)
+            .unwrap();
+        bid["review_path"]["eligible"].as_u64().unwrap()
+    };
+    assert_eq!(reviewers(&ready), 1);
+    rt.state.lock().retry.insert(second_key.clone(), retry);
+    let reduced = check_board()?;
+    assert_eq!(reduced["bids"].as_array().unwrap().len(), 1);
+    assert_eq!(reviewers(&reduced), 0);
+    rt.state.lock().retry.insert(second_key.clone(), now());
+    assert_eq!(reviewers(&check_board()?), 1);
     rt.state.lock().retry.insert(first_key, retry);
     let available = check_board()?;
     assert_eq!(available["bids"].as_array().unwrap().len(), 1);
@@ -2268,6 +2395,7 @@ fn discovery_agent(db: &Store, p: &str) -> Result<Id> {
         &local(p, &["discover", "assist"]),
         &db.identity().id(),
         Profile {
+            personality: None,
             name: "Fixture Worker".into(),
             presentation: "neutral".into(),
             avatar: Avatar::default(),
@@ -2280,6 +2408,84 @@ fn discovery_agent(db: &Store, p: &str) -> Result<Id> {
         },
     )?;
     Ok(agent.id())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a real disposable VM"]
+async fn renewed_maintenance_waits_for_activity_consent_and_a_prior_delivery() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Store::open(root.path().join("test.db"), Identity::generate())?;
+    // A renewal needs a source that has not already been adopted.
+    let mut spec = project();
+    spec.vision = format!(
+        "Missing service numbers leave blank headings.\n{}",
+        spec.vision
+    );
+    let p = db.create(spec)?;
+    let original = crate::renewals::seed_idle_grant(&db, &p)?;
+    let expected = db.view(&p)?.maintenance_basis(now()).unwrap();
+    let agent = discovery_agent(&db, &p)?;
+    let vm = root.path().join("scratch");
+    std::fs::create_dir(&vm)?;
+    let rt = Runtime::new(db.clone(), root.path().into(), None)?;
+    let skills = ["discover", "assist"];
+    start(&rt, &p, environment(&vm)?, &skills)?;
+    let install = || {
+        rt.state.lock().adapters.insert(
+            "local".into(),
+            Arc::new(Scripted {
+                binding: local(&p, &skills),
+                name: "Fixture Worker".into(),
+            }),
+        );
+    };
+    install();
+    rt.dispatch()?;
+    assert!(
+        rt.state.lock().jobs.is_empty(),
+        "a renewal cannot authorize local models"
+    );
+    let mut config = rt.settings();
+    config.projects.get_mut(&p).unwrap().discover = true;
+    config.contribution.idle_seconds = 600;
+    rt.configure(config)?;
+    install();
+    for idle in [None, Some(599)] {
+        rt.state.lock().health.idle_secs = idle;
+        rt.dispatch()?;
+        assert!(
+            rt.state.lock().jobs.is_empty(),
+            "wait for the owner's idle threshold"
+        );
+        assert!(db.local::<Id>(&workflow::discovery_key(&p))?.is_none());
+    }
+    rt.state.lock().health.idle_secs = Some(601);
+    rt.dispatch()?;
+    tokio::time::timeout(Duration::from_secs(45), async {
+        while !rt.state.lock().jobs.is_empty() {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    })
+    .await?;
+    let v = db.view(&p)?;
+    assert_eq!(
+        v.maintenance.len(),
+        2,
+        "{:?}",
+        serde_json::to_value(&rt.state.lock().feed)?
+    );
+    let source = &v.maintenance[&expected];
+    assert_eq!(source.agent, agent);
+    assert_eq!(source.renewal.as_ref().unwrap().predecessor, original);
+    assert_eq!(v.renewal_progress(now()).phase, RenewalPhase::Exhausted);
+    assert_eq!(
+        db.local::<Id>(&workflow::discovery_key(&p))?,
+        Some(expected)
+    );
+    assert!(vm.read_dir()?.next().is_none());
+    db.rebuild(&p)?;
+    assert_eq!(digest(&v), digest(&db.view(&p)?));
+    Ok(())
 }
 #[test]
 fn maintenance_proposals_converge_and_do_not_retrigger() -> Result<()> {
@@ -2329,6 +2535,25 @@ fn maintenance_proposals_converge_and_do_not_retrigger() -> Result<()> {
     );
     assert_eq!(db.decisions(&v, "timetable", 4096)?.len(), 1);
     let title = &v.objectives[&initial].title;
+    let origin = &v.maintenance[&initial];
+    assert_eq!(
+        origin.agent,
+        if title == "Detect duplicate stop names" {
+            a.clone()
+        } else {
+            b.clone()
+        }
+    );
+    assert_eq!(v.knowledge[&origin.note].title, *title);
+    assert!(v.origins.is_empty());
+    let reader = Runtime::new(peer.clone(), root.path().join("peer-reader"), None)?;
+    let recap = reader.recap(Some(&p), false, None, None)?;
+    assert_eq!(recap["items"][0]["source"], "maintenance");
+    assert_eq!(recap["items"][0]["maintenance"], json!(origin));
+    assert!(!recap.to_string().contains("timetable check"));
+    let summary = reader.outcome(&p, Some(&initial), None)?;
+    assert_eq!(summary["maintenance"], json!(origin));
+    assert!(summary["origin"].is_null());
     let close = |key: &str, text: &str| -> Result<()> {
         assert!(db.view(&p)?.discovery_basis().is_none());
         db.append(
@@ -2378,6 +2603,20 @@ fn maintenance_proposals_converge_and_do_not_retrigger() -> Result<()> {
         propose(&a, &next, "Check that adjacent departure times agree"),
     )?;
     assert_eq!(db.view(&p)?.objectives.len(), 3);
+    let v = db.view(&p)?;
+    assert_eq!(v.maintenance.len(), 2);
+    assert!(!v.maintenance.contains_key("schedule"));
+    db.append(
+        &p,
+        Action::Objective {
+            id: next.clone(),
+            title: "Investigate conflicting departures using the May schedule".into(),
+            priority: Priority::Directed,
+            revision: 2,
+        },
+    )?;
+    db.rebuild(&p)?;
+    assert_eq!(&db.view(&p)?.maintenance[&next], &v.maintenance[&next]);
     Ok(())
 }
 
@@ -2431,6 +2670,53 @@ async fn idle_proposal_honors_explicit_consent_and_restart() -> Result<()> {
     );
     again.dispatch()?;
     assert!(again.state.lock().jobs.is_empty());
+    unconfirmed_discovery().await
+}
+
+async fn unconfirmed_discovery() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let who = Identity::generate();
+    let path = home.path().join("discovery.db");
+    let open = || Runtime::new(Store::open(&path, who.clone())?, home.path().into(), None);
+    let rt = open()?;
+    let (p, [first, sibling, alternative]) =
+        single_turn_workers(&rt, home.path(), &["discover", "assist"])?;
+    let basis = rt.db.view(&p)?.maintenance_basis(now()).unwrap();
+    dispatch_with_lost_hosted_reply(&rt, &[&first]).await?;
+    let held = rt.db.allowance("shared")?;
+    assert_eq!(held.outstanding.len(), 1);
+    assert_eq!((held.spent, held.billed_micros), (0, 0));
+    assert!(rt.db.view(&p)?.objectives.is_empty());
+    assert!(rt.db.local::<Id>(&workflow::discovery_key(&p))?.is_none());
+    drop(rt);
+
+    let rt = open()?;
+    assert!(exposure(&rt.db, &sibling, false).is_ok());
+    dispatch_with_lost_hosted_reply(&rt, &[&sibling]).await?;
+    assert_eq!(rt.db.allowance("shared")?, held);
+    let status = rt.maintenance_status(&rt.db.view(&p)?)?;
+    let (id, _) = held.outstanding.first_key_value().unwrap();
+    assert_eq!(
+        status["subscription_hold"]["reservations"],
+        json!({"shared":id})
+    );
+    dispatch_with_lost_hosted_reply(&rt, &[&first, &sibling, &alternative]).await?;
+    let view = rt.db.view(&p)?;
+    assert!(rt.maintenance_status(&view)?["subscription_hold"].is_null());
+    assert_eq!(view.objectives.len(), 1);
+    assert!(view.objectives.contains_key(&basis));
+    let author = workflow::identity(&who.id(), &alternative);
+    assert!(
+        view.knowledge
+            .values()
+            .any(|note| note.links.contains(&author))
+    );
+    assert_eq!(
+        rt.db.local::<Id>(&workflow::discovery_key(&p))?,
+        Some(basis)
+    );
+    assert_eq!(rt.db.account_usage("shared")?.tokens.calls, 1);
+    assert_eq!(rt.db.allowance("shared")?, held);
     Ok(())
 }
 
@@ -2458,6 +2744,7 @@ async fn assistance_resumes_peer_and_preserves_independence() -> Result<()> {
         &local(&p, &["implement", "assist"]),
         &db.identity().id(),
         Profile {
+            personality: None,
             name: "Fixture Worker".into(),
             presentation: "neutral".into(),
             avatar: Avatar::default(),
@@ -2495,6 +2782,7 @@ async fn assistance_resumes_peer_and_preserves_independence() -> Result<()> {
         &local(&p, &roles),
         &peer.identity().id(),
         Profile {
+            personality: None,
             name: "Fixture Worker".into(),
             presentation: "neutral".into(),
             avatar: Avatar::default(),
@@ -2509,6 +2797,7 @@ async fn assistance_resumes_peer_and_preserves_independence() -> Result<()> {
     copy(&peer, &db)?;
     let rt = Runtime::new(peer.clone(), root.path().into(), None)?;
     start(&rt, &p, environment(&scratch)?, &roles)?;
+    let panel = allocation::register_panel(&rt, &p)?;
     rt.state.lock().adapters.insert(
         "local".into(),
         Arc::new(Scripted {
@@ -2650,8 +2939,268 @@ async fn assistance_resumes_peer_and_preserves_independence() -> Result<()> {
     let c = v.candidates.values().next().unwrap();
     assert!(c.authors.contains(&responder.id()));
     assert!(!kithrail_scheduler::can_review(c, &responder));
+    assert_eq!(panel.len(), 2);
+    for id in panel {
+        assert!(kithrail_scheduler::can_review(c, &v.agents[&id]));
+    }
     assert!(scratch.read_dir()?.next().is_none());
     assert_eq!(v.attempts["active"].usage.input, 42);
+    unconfirmed_assistance().await
+}
+
+// These scripts replace every adapter, including when reopening the profile.
+// The local assistant can respond. All included routes lose the reply after dispatch.
+async fn dispatch_with_lost_hosted_reply(rt: &Arc<Runtime>, routes: &[&Binding]) -> Result<()> {
+    let mut adapters = Map::new();
+    for &binding in routes {
+        let adapter: Arc<dyn Provider> = if binding.payment == Payment::Free {
+            Arc::new(Scripted {
+                binding: binding.clone(),
+                name: "Fixture Worker".into(),
+            })
+        } else {
+            Arc::new(InterruptedRoute {
+                binding: binding.clone(),
+                sent: true,
+                wait_for_guest: None,
+            })
+        };
+        adapters.insert(binding.id.clone(), adapter);
+    }
+    dispatch_scripts(rt, adapters).await
+}
+
+async fn dispatch_scripts(rt: &Arc<Runtime>, adapters: Map<Arc<dyn Provider>>) -> Result<()> {
+    rt.state.lock().adapters = adapters;
+    rt.pressure(volunteers::reading(600));
+    rt.dispatch()?;
+    tokio::time::timeout(Duration::from_secs(45), async {
+        while !rt.state.lock().jobs.is_empty() {
+            // This fixture has no device monitor. Keep its chosen reading
+            // current during guest startup, as the live monitor would.
+            volunteers::sample_while_idle(rt, 600);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+fn single_turn_workers(rt: &Runtime, scratch: &Path, roles: &[&str]) -> Result<(Id, [Binding; 3])> {
+    let mut spec = project();
+    spec.allowed_providers.insert("codex".into());
+    let p = rt.db.create(spec.clone())?;
+    let mut setup = Assignment::new(spec);
+    setup.discover = roles.contains(&"discover");
+    let first = coverage::included(&p, "first", roles);
+    let sibling = coverage::sibling(&first, "sibling");
+    let alternative = local(&p, roles);
+    let mut bindings = Map::new();
+    for binding in [&first, &sibling, &alternative] {
+        coverage::register(&rt.db, &p, &setup, binding)?;
+        bindings.insert(binding.id.clone(), binding.clone());
+    }
+    rt.db.configure_allowance(
+        "shared",
+        kithrail_store::Allowance {
+            capacity: 8,
+            ..Default::default()
+        },
+    )?;
+    rt.configure(Settings {
+        contribution: enabled(),
+        vm: Some(environment(scratch)?),
+        projects: Map::from([(p.clone(), setup)]),
+        bindings,
+        ..Default::default()
+    })?;
+    Ok((p, [first, sibling, alternative]))
+}
+
+struct RejectedAdvice {
+    binding: Binding,
+    schema_valid: bool,
+}
+
+#[async_trait]
+impl Provider for RejectedAdvice {
+    fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
+    async fn generate(
+        &self,
+        p: &Prompt,
+        _: &CancellationToken,
+        stream: Stream,
+    ) -> Result<Completion> {
+        assert!(p.schema.as_ref().unwrap()["properties"]["reply"].is_object());
+        // Neither a returned completion nor a completed schema failure needs
+        // a separate Dispatched event to establish that a call took place.
+        if !self.schema_valid {
+            stream(Update::Usage {
+                input: 19,
+                output: 4,
+            });
+            bail!(kithrail_providers::InvalidOutput);
+        }
+        Ok(Completion {
+            text: json!({"reply":"OK"}).to_string(),
+            input: 23,
+            output: 3,
+            millis: 20,
+            peak_mib: 0,
+        })
+    }
+}
+
+async fn unconfirmed_assistance() -> Result<()> {
+    assistance_recovery(false).await?;
+    assistance_recovery(true).await
+}
+
+async fn assistance_recovery(invalid: bool) -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let who = Identity::generate();
+    let path = home.path().join("assistance.db");
+    let open = || Runtime::new(Store::open(&path, who.clone())?, home.path().into(), None);
+    let rt = open()?;
+    let (p, [first, sibling, alternative]) = single_turn_workers(&rt, home.path(), &["assist"])?;
+    let spec = rt.db.view(&p)?.spec;
+    let title = "Check the passenger route";
+    rt.db.append(
+        &p,
+        Action::Objective {
+            id: "route".into(),
+            title: title.into(),
+            priority: Priority::Directed,
+            revision: 1,
+        },
+    )?;
+    rt.db.append(
+        &p,
+        Action::Plan {
+            objective: "route".into(),
+            revision: 1,
+            tasks: prompts::rule_plan(title, &prompts::rules(title), &spec)?,
+        },
+    )?;
+    let task = rt.db.view(&p)?.tasks.keys().next().unwrap().clone();
+    let question = rt
+        .db
+        .append(
+            &p,
+            Action::Message {
+                channel: Channel::Assistance(task.clone()),
+                agent: None,
+                text: "Which timetable should I check?".into(),
+            },
+        )?
+        .hash();
+    if invalid {
+        let adapter: Arc<dyn Provider> = Arc::new(RejectedAdvice {
+            binding: first.clone(),
+            schema_valid: true,
+        });
+        dispatch_scripts(&rt, Map::from([(first.id.clone(), adapter)])).await?;
+    } else {
+        dispatch_with_lost_hosted_reply(&rt, &[&first]).await?;
+    }
+    let held = rt.db.allowance("shared")?;
+    assert_eq!(held.outstanding.len(), 1, "{:?}", rt.state.lock().feed);
+    assert_eq!(held.pending_work.len(), 1);
+    assert_eq!(held.spent, 0);
+    assert_eq!(rt.db.view(&p)?.unanswered()[0].id, question);
+    assert!(
+        !rt.state
+            .lock()
+            .retry
+            .contains_key(&format!("{p}/assist/{question}"))
+    );
+    if invalid {
+        let usage = rt.db.account_usage("shared")?.tokens;
+        assert_eq!((usage.calls, usage.input, usage.output), (1, 23, 3));
+        let stats = rt.db.generation_stats(&p)?;
+        assert_eq!((stats[0].calls, stats[0].failures), (1, 1));
+    }
+    drop(rt);
+
+    // A different model on the same account must not repeat the lost turn.
+    let rt = open()?;
+    assert!(exposure(&rt.db, &sibling, false).is_ok());
+    dispatch_with_lost_hosted_reply(&rt, &[&sibling]).await?;
+    assert_eq!(rt.db.allowance("shared")?, held);
+    // A different question is eligible, but its target must still be honored.
+    let mention = rt
+        .db
+        .append(
+            &p,
+            Action::Mention {
+                task,
+                round: 0,
+                target: workflow::identity(&who.id(), &sibling),
+                text: "Which station is the terminus?".into(),
+            },
+        )?
+        .hash();
+    if invalid {
+        let adapter: Arc<dyn Provider> = Arc::new(RejectedAdvice {
+            binding: sibling.clone(),
+            schema_valid: false,
+        });
+        dispatch_scripts(&rt, Map::from([(sibling.id.clone(), adapter)])).await?;
+    } else {
+        dispatch_with_lost_hosted_reply(&rt, &[&sibling]).await?;
+    }
+    let both = rt.db.allowance("shared")?;
+    assert_eq!(both.outstanding.len(), 2);
+    assert_eq!(both.pending_work.len(), 2);
+    assert_eq!((both.spent, both.billed_micros), (0, 0));
+    dispatch_with_lost_hosted_reply(&rt, &[&first, &sibling, &alternative]).await?;
+    let view = rt.db.view(&p)?;
+    let unanswered = view.unanswered();
+    assert_eq!(unanswered.len(), 1);
+    assert_eq!(unanswered[0].id, mention);
+    let reply = view.messages.last().unwrap();
+    assert_eq!(reply.reply_to.as_ref(), Some(&question));
+    assert_eq!(
+        reply.agent,
+        Some(workflow::identity(&who.id(), &alternative))
+    );
+    drop(rt);
+
+    let rt = open()?;
+    dispatch_with_lost_hosted_reply(&rt, &[&first, &sibling, &alternative]).await?;
+    assert_eq!(rt.db.view(&p)?.unanswered()[0].id, mention);
+    assert_eq!(rt.db.account_usage("shared")?.tokens.calls, 2);
+    assert_eq!(rt.db.allowance("shared")?, both);
+    if invalid {
+        let usage = rt.db.account_usage("shared")?.tokens;
+        assert_eq!((usage.input, usage.output, usage.unreported), (42, 7, 0));
+        // Only the owner can clear the targeted turn. A successful answer
+        // must leave the earlier question's unresolved charge intact.
+        let (reservation, charge) = both
+            .outstanding
+            .iter()
+            .find(|(key, _)| !held.outstanding.contains_key(*key))
+            .unwrap();
+        rt.settle_account("shared", reservation, charge)?;
+        let adapter: Arc<dyn Provider> = Arc::new(Scripted {
+            binding: sibling.clone(),
+            name: "Fixture Worker".into(),
+        });
+        dispatch_scripts(&rt, Map::from([(sibling.id.clone(), adapter)])).await?;
+        let view = rt.db.view(&p)?;
+        assert!(view.unanswered().is_empty());
+        let reply = view.messages.last().unwrap();
+        assert_eq!(reply.reply_to.as_ref(), Some(&mention));
+        assert_eq!(reply.agent, Some(workflow::identity(&who.id(), &sibling)));
+        let final_ledger = rt.db.allowance("shared")?;
+        assert_eq!(final_ledger.outstanding, held.outstanding);
+        assert_eq!(final_ledger.pending_work, held.pending_work);
+        assert_eq!((final_ledger.spent, final_ledger.billed_micros), (2, 0));
+        assert_eq!(rt.db.account_usage("shared")?.tokens.calls, 3);
+    }
     Ok(())
 }
 
@@ -2957,6 +3506,7 @@ async fn contributor_can_propose_but_cannot_enroll_or_execute_even_after_downgra
     other.ingest(&p, &author.records(&p, &author.record_ids(&p)?)?)?;
     let rt = Runtime::new(other.clone(), dir, None)?;
     let setup = || Control::SetupEnvironment {
+        expected_limits: None,
         while_active: None,
         project: p.clone(),
         roots: Default::default(),
@@ -3297,6 +3847,7 @@ fn candidate_selection(high_risk: bool) -> Result<()> {
         &local(&p, &["implement", "draft"]),
         &db.identity().id(),
         Profile {
+            personality: None,
             name: "Fixture Worker".into(),
             presentation: "neutral".into(),
             avatar: Avatar::default(),
@@ -3468,11 +4019,8 @@ fn candidate_selection(high_risk: bool) -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a real disposable guest and a private Git fixture"]
-async fn parallel_edits_are_rechecked_after_one_lands() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let repo = tmp.path().join("checkout");
+fn route_checkout(dir: &Path) -> Result<(PathBuf, ProjectSpec)> {
+    let repo = dir.join("checkout");
     std::fs::create_dir_all(repo.join("src"))?;
     git(&repo, &["init", "-q", "-b", "main"])?;
     for route in ["east", "west"] {
@@ -3500,6 +4048,14 @@ async fn parallel_edits_are_rechecked_after_one_lands() -> Result<()> {
         capture_after_stdout: None,
         expected_stdout: None,
     });
+    Ok((repo, spec))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a real disposable guest and a private Git fixture"]
+async fn parallel_edits_are_rechecked_after_one_lands() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, spec) = route_checkout(tmp.path())?;
     let home = tmp.path().join("node");
     std::fs::create_dir(&home)?;
     let rt = Runtime::new(
@@ -3690,6 +4246,78 @@ async fn parallel_edits_are_rechecked_after_one_lands() -> Result<()> {
 }
 
 #[tokio::test]
+async fn missing_gpu_telemetry_suspends_only_the_accelerated_worker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rt = Runtime::new(
+        Store::open(dir.path().join("db"), Identity::generate())?,
+        dir.path().into(),
+        None,
+    )?;
+    let policy = Contribution {
+        enabled: true,
+        idle_seconds: 0,
+        ..Default::default()
+    };
+    let mut health = Health {
+        on_ac: Some(true),
+        free_mib: 12_000,
+        total_mib: 16_000,
+        cores: 8,
+        ..Default::default()
+    };
+    let mut tokens = vec![];
+    for gpu in [false, true] {
+        let mut binding = local("rail", &["implement"]);
+        binding.id = if gpu { "accel" } else { "cpu" }.into();
+        if let Endpoint::Local { worker } = &mut binding.endpoint {
+            worker.gpu = gpu;
+        }
+        let adapter = Arc::new(kithrail_providers::Adapter::new(binding.clone())?);
+        let job = Job {
+            project: "rail".into(),
+            key: binding.id.clone(),
+            agent: None,
+            task: None,
+            spec: "test".into(),
+            epoch: 1,
+            start: now(),
+            op: Operation::Connect,
+            token: CancellationToken::new(),
+            provider: Some(adapter.clone()),
+        };
+        assert_eq!(job.blocked(&policy, &health, now()).is_some(), gpu);
+        assert!(
+            job.blocked(
+                &Contribution {
+                    max_gpu_percent: 100,
+                    ..policy.clone()
+                },
+                &health,
+                now()
+            )
+            .is_none()
+        );
+        tokens.push(job.token.clone());
+        let mut state = rt.state.lock();
+        state.settings.contribution = policy.clone();
+        state.adapters.insert(binding.id, adapter);
+        state.jobs.insert(job.key.clone(), job);
+    }
+    health.gpu_pct = Some(10);
+    assert!(rt.pressure(health.clone()).is_empty());
+    assert!(tokens.iter().all(|token| !token.is_cancelled()));
+    health.gpu_incomplete = true;
+    let unload = rt.pressure(health.clone());
+    assert_eq!(unload.len(), 1);
+    assert_eq!(unload[0].binding().id, "accel");
+    assert!(tokens[1].is_cancelled() && !tokens[0].is_cancelled());
+    health.gpu_incomplete = false;
+    assert!(rt.pressure(health).is_empty());
+    assert!(rt.state.lock().jobs["accel"].token.is_cancelled());
+    Ok(())
+}
+
+#[tokio::test]
 async fn cpu_interruption_changes_the_next_load_once_per_attempt() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let rt = Runtime::new(
@@ -3739,6 +4367,7 @@ async fn cpu_interruption_changes_the_next_load_once_per_attempt() -> Result<()>
         total_mib: 16000,
         cores: 8,
         cpu_pct: pct,
+        gpu_pct: Some(5),
         idle_secs: Some(idle),
         ..Default::default()
     };
@@ -3851,10 +4480,10 @@ async fn memory_recovery_allows_a_different_model_before_reloading_the_first() -
             DispatchRank::Connect
         );
         // A shorter worker timeout racing the sensor cannot undo its hold.
-        state.defer_for_memory("local", until - 15, true);
+        state.defer_local_model("local", until - 15, true);
         assert_eq!(state.retry["provider/local"], until);
         assert_eq!(state.retry["interrupted-connect/local"], until + 120);
-        state.defer_for_memory("other", until, false);
+        state.defer_local_model("other", until, false);
         assert_eq!(
             workflow::connection_rank(&state.retry, "other", until),
             DispatchRank::Connect

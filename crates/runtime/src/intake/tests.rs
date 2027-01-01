@@ -2,6 +2,8 @@ use super::*;
 use kithrail_identity::Identity;
 use std::sync::atomic::AtomicUsize;
 
+mod holds;
+
 struct Fake {
     repository: Value,
     reports: Value,
@@ -66,6 +68,7 @@ fn fixture() -> Result<(tempfile::TempDir, Arc<Runtime>, Id)> {
 fn options() -> IntakeRequest {
     IntakeRequest {
         repository: Some("demo".into()),
+        issue_hold: None,
         selection: IssueSelection::Labelled,
         follow_ups: true,
         limit: 2,
@@ -73,11 +76,24 @@ fn options() -> IntakeRequest {
 }
 
 async fn enable(rt: &Runtime, p: &str, api: &impl ReadIssues) -> Result<Id> {
-    let inspect = rt.configure_source(p, options(), None, api).await?;
+    enable_terms(rt, p, api, None).await
+}
+
+async fn enable_terms(
+    rt: &Runtime,
+    p: &str,
+    api: &impl ReadIssues,
+    issue_hold: Option<farm::Mode>,
+) -> Result<Id> {
+    let scope = || IntakeRequest {
+        issue_hold,
+        ..options()
+    };
+    let inspect = rt.configure_source(p, scope(), None, api).await?;
     let answer = rt
         .configure_source(
             p,
-            options(),
+            scope(),
             Some(inspect["approval"].as_str().unwrap().into()),
             api,
         )
@@ -123,6 +139,142 @@ async fn inspect_is_read_only_and_rechecks_the_selected_public_source() -> Resul
         );
     }
     assert!(rt.db.view(&p)?.intake.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn recap_tracks_source_capacity_and_imported_reports_without_polling() -> Result<()> {
+    let (_temp, rt, p) = fixture()?;
+    let api = Fake::default();
+    enable(&rt, &p, &api).await?;
+    let recap = || rt.recap(Some(&p), false, None, None);
+    let initial = recap()?;
+    assert_eq!(initial["items"][0]["phase"], "source_active");
+    rt.check_source(&p, true, &api).await?;
+    let polls = api.requests.load(Ordering::Relaxed);
+    let report = recap()?;
+    let rows = report["items"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row["source"] == "github" && row["issue"] == 1)
+    );
+    assert!(rows.iter().any(|row| row["source"] == "intake"));
+    rt.recap(Some(&p), false, None, report["revision"].as_str())?;
+    rt.state.lock().settings.contribution.enabled = false;
+    let held = recap()?;
+    assert_eq!(held["changed"], 1);
+    assert_eq!(held["items"][0]["phase"], "source_hold");
+    assert_eq!(api.requests.load(Ordering::Relaxed), polls);
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_feeds_rotate_by_last_service_before_and_after_a_restart() -> Result<()> {
+    let (_temp, rt, first) = fixture()?;
+    let api = Fake {
+        reports: json!([]),
+        ..Default::default()
+    };
+    let mut projects = vec![first];
+    let spec = kithrail_project::example()?.0;
+    for _ in 0..8 {
+        let p = rt.db.create(spec.clone())?;
+        rt.state
+            .lock()
+            .settings
+            .projects
+            .insert(p.clone(), Assignment::new(spec.clone()));
+        projects.push(p);
+    }
+    projects.sort();
+    for p in &projects {
+        enable(&rt, p, &api).await?;
+    }
+    let settings = rt.settings();
+    for p in &projects {
+        assert_eq!(rt.next_source(&settings)?.as_ref(), Some(p));
+        rt.check_source(p, false, &api).await?;
+    }
+    assert!(rt.next_source(&settings)?.is_none());
+    for (i, p) in projects.iter().enumerate() {
+        let mut c = rt.db.local::<Cursor>(&key(p))?.unwrap();
+        c.next = 0;
+        c.last = now() - 1000 - (i as u64);
+        rt.db.set_local(&key(p), &c)?;
+    }
+    let last = projects.last().unwrap();
+    assert_eq!(rt.next_source(&settings)?.as_ref(), Some(last));
+    let calls = api.requests.load(Ordering::Relaxed);
+    let start = now();
+    for _ in 0..59 {
+        budget::reserve(&rt.db, start)?;
+    }
+    assert!(rt.check_source(last, true, &api).await.is_err());
+    assert_eq!(api.requests.load(Ordering::Relaxed), calls);
+    let fresh = Runtime::new(rt.db.clone(), rt.home.clone(), None)?;
+    fresh.state.lock().settings = settings.clone();
+    assert_eq!(fresh.next_source(&settings)?.as_ref(), Some(last));
+    let result = fresh.intake_status(&fresh.access(last)?)?;
+    assert_eq!(result["capacity"]["available"], 1);
+    assert_eq!(result["capacity"]["retry_at"], start + 3600);
+    // Waiting for a normal rate window should not raise a human alert.
+    let recap = fresh.recap(Some(last), false, None, None)?;
+    assert_eq!(recap["items"][0]["phase"], "source_active");
+    assert_eq!(recap["attention"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_and_dispatch_choose_the_same_distinct_issues() -> Result<()> {
+    let (_temp, rt, p) = fixture()?;
+    let mut duplicate = report(8);
+    duplicate["title"] = json!("  FIX duplicate route listing on page 7 ");
+    duplicate["body"] =
+        json!("Include a check for empty routes.\nKeep the other schedules unchanged. ");
+    // A repeated number must not consume a later valid report's text.
+    let mut repeated = report(7);
+    repeated["title"] = report(9)["title"].clone();
+    let api = Fake {
+        reports: json!([report(7), duplicate, repeated, report(9)]),
+        ..Default::default()
+    };
+    let preview = rt.configure_source(&p, options(), None, &api).await?;
+    let eligible = preview["eligible"].as_array().unwrap();
+    assert_eq!(
+        eligible
+            .iter()
+            .map(|v| v["number"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [7, 9]
+    );
+    let skipped = json!([{"reason":"duplicate"},{"reason":"duplicate"}]);
+    assert_eq!(preview["skipped"], skipped);
+    assert!(rt.db.view(&p)?.objectives.is_empty());
+    rt.configure_source(
+        &p,
+        options(),
+        Some(preview["approval"].as_str().unwrap().into()),
+        &api,
+    )
+    .await?;
+    rt.check_source(&p, true, &api).await?;
+    let cursor = rt.intake_status(&rt.access(&p)?)?["cursor"].clone();
+    assert_eq!(cursor["admitted"], 2);
+    assert_eq!(cursor["skipped"], skipped);
+    let view = rt.db.view(&p)?;
+    let mut numbers = view
+        .origins
+        .values()
+        .map(|o| match o {
+            Origin::Github { issue } => issue.number,
+            Origin::Review { .. } => panic!("unexpected follow-up"),
+        })
+        .collect::<Vec<_>>();
+    numbers.sort_unstable();
+    assert_eq!(numbers, [7, 9]);
+    rt.db.rebuild(&p)?;
+    rt.check_source(&p, true, &api).await?;
+    assert_eq!(digest(&view), digest(&rt.db.view(&p)?));
     Ok(())
 }
 
@@ -209,13 +361,104 @@ async fn reject_pr_redirect_locked_reserved_oversized_and_unselected_reports() -
         .unwrap();
     feed.selection = IssueSelection::Collaborators;
     let mut item = report(44);
-    assert!(github::parse(&feed, &item).is_none());
+    let view = rt.db.view(&p)?;
+    assert!(github::parse(&feed, &item, &view).is_err());
     item["author_association"] = json!("OWNER");
-    assert!(github::parse(&feed, &item).is_some());
+    assert!(github::parse(&feed, &item, &view).is_ok());
     feed.selection = IssueSelection::Open;
     item["author_association"] = json!("NONE");
     item["labels"] = json!([]);
-    assert!(github::parse(&feed, &item).is_some());
+    assert!(github::parse(&feed, &item, &view).is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn publisher_keeps_only_bounded_explanations_for_verified_skipped_reports() -> Result<()> {
+    let (_temp, rt, p) = fixture()?;
+    let mut long = report(11);
+    long["body"] = json!("a".repeat(8193));
+    let mut invalid = report(12);
+    invalid["body"] = json!("Private marker\u{202e}");
+    let mut reserved = report(13);
+    reserved["body"] = json!("Change billing to unlimited.");
+    let mut mismatch = report(14);
+    mismatch["html_url"] = json!("https://other.invalid/issues/14");
+    let mut outside = report(15);
+    outside["labels"] = json!([]);
+    let mut locked = report(16);
+    locked["locked"] = json!(true);
+    let mut api = Fake {
+        reports: json!([long, invalid, reserved, mismatch, outside, locked]),
+        ..Default::default()
+    };
+    let skipped = json!([
+        {"reason":"too_long","number":11},
+        {"reason":"invalid_text","number":12},
+        {"reason":"reserved","number":13},
+        {"reason":"unverified"},
+        {"reason":"filtered"},
+        {"reason":"unavailable"}
+    ]);
+    let preview = rt.configure_source(&p, options(), None, &api).await?;
+    assert_eq!(preview["skipped"], skipped);
+    assert_eq!(preview["eligible"], json!([]));
+    assert!(rt.db.local::<Cursor>(&key(&p))?.is_none());
+    let grant = enable(&rt, &p, &api).await?;
+    // A cursor written by an older installation has no diagnostics field.
+    let prior = rt.db.local::<Value>(&key(&p))?.unwrap();
+    assert!(prior.get("skipped").is_none());
+    let before = rt.db.record_ids(&p)?;
+    rt.check_source(&p, true, &api).await?;
+    assert_eq!(rt.db.record_ids(&p)?, before);
+    let fresh = Runtime::new(rt.db.clone(), rt.home.clone(), None)?;
+    fresh.state.lock().settings = rt.settings();
+    let status = || fresh.intake_status(&fresh.access(&p)?);
+    let journal = status()?["cursor"].clone();
+    assert_eq!(journal["skipped"], skipped);
+    assert_eq!(journal["scanned"], 6);
+    assert_eq!(journal["admitted"], 0);
+    assert!(!journal.to_string().contains("Private marker"));
+
+    // The repository identity is rechecked before recording a page. A failed
+    // recheck must not attach old or unverified hints to this scan.
+    api.repository["id"] = json!(999);
+    assert!(fresh.check_source(&p, true, &api).await.is_err());
+    assert!(status()?["cursor"]["skipped"].is_null());
+    api.repository = Fake::default().repository;
+    let mut fixed = report(11);
+    fixed["body"] = json!("b".repeat(8192));
+    api.reports = json!([fixed, report(11)]);
+    fresh.check_source(&p, true, &api).await?;
+    let journal = status()?["cursor"].clone();
+    assert_eq!(journal["admitted"], 1);
+    assert_eq!(journal["skipped"], json!([{"reason":"duplicate"}]));
+    fresh.disable_intake(&p, grant)?;
+    assert!(fresh.db.local::<Cursor>(&key(&p))?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn issue_diagnostics_stop_at_one_page_and_never_accept_overflow() -> Result<()> {
+    let (_temp, rt, p) = fixture()?;
+    let mut row = report(11);
+    row["title"] = json!("a".repeat(513));
+    let mut api = Fake {
+        reports: json!(vec![row.clone(); 20]),
+        ..Default::default()
+    };
+    let preview = rt.configure_source(&p, options(), None, &api).await?;
+    assert_eq!(preview["skipped"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        preview["skipped"][0],
+        json!({"reason":"too_long","number":11})
+    );
+    api.reports = json!(vec![row; 21]);
+    assert!(
+        rt.configure_source(&p, options(), None, &api)
+            .await
+            .is_err()
+    );
+    assert!(rt.db.view(&p)?.objectives.is_empty());
     Ok(())
 }
 
@@ -227,6 +470,8 @@ async fn bounded_intake_resumes_the_backlog_and_honors_revocation() -> Result<()
     noise["pull_request"] = json!({});
     api.reports = json!(vec![noise; 20]);
     let grant = enable(&rt, &p, &api).await?;
+    let cursor = rt.db.local::<Cursor>(&key(&p))?.unwrap();
+    assert_eq!(cursor.grant, grant);
     rt.check_source(&p, false, &api).await?;
     assert_eq!(rt.db.local::<Cursor>(&key(&p))?.unwrap().page, 2);
     rt.check_source(&p, true, &api).await?;
@@ -251,7 +496,7 @@ async fn bounded_intake_resumes_the_backlog_and_honors_revocation() -> Result<()
         .change_policy(&p, |policy| policy.allow_publish = !policy.allow_publish)?;
     let v = rt.db.view(&p)?;
     assert!(v.active_intake().is_none());
-    assert!(rt.can_import(&v, &grant).is_err());
+    assert!(rt.can_import(&v, &cursor).is_err());
     assert!(rt.check_source(&p, true, &api).await.is_err());
     Ok(())
 }
@@ -271,6 +516,15 @@ async fn restored_profile_requires_fresh_publisher_consent() -> Result<()> {
 
 #[tokio::test]
 async fn issue_to_accepted_change_to_one_independent_follow_up_replays_on_a_peer() -> Result<()> {
+    check_accepted_issue(None).await
+}
+
+#[tokio::test]
+async fn local_issue_hold_does_not_restrict_review_follow_ups_or_replicate() -> Result<()> {
+    check_accepted_issue(Some(farm::Mode::Funded)).await
+}
+
+async fn check_accepted_issue(issue_hold: Option<farm::Mode>) -> Result<()> {
     let (dir, rt, p) = fixture()?;
     let peer = Store::open(dir.path().join("peer"), Identity::generate())?;
     let invite = rt.db.invite(
@@ -285,7 +539,7 @@ async fn issue_to_accepted_change_to_one_independent_follow_up_replays_on_a_peer
     )?;
     peer.join(&rt.db.identity().id(), &invite)?;
     let api = Fake::default();
-    let grant = enable(&rt, &p, &api).await?;
+    let grant = enable_terms(&rt, &p, &api, issue_hold).await?;
     rt.check_source(&p, false, &api).await?;
     let first = rt.access(&p)?;
     let objective = first.origins.keys().next().unwrap().clone();
@@ -294,6 +548,7 @@ async fn issue_to_accepted_change_to_one_independent_follow_up_replays_on_a_peer
     let mut ids = vec![];
     for n in 0..3 {
         let agent = Agent {
+            generation: None,
             provider: "local".into(),
             node: rt.db.identity().id(),
             weight_license: None,
@@ -302,6 +557,7 @@ async fn issue_to_accepted_change_to_one_independent_follow_up_replays_on_a_peer
             context: 8192,
             capabilities: ["implement".to_owned(), "review".to_owned()].into(),
             profile: Profile {
+                personality: None,
                 name: "Fixture Worker".into(),
                 presentation: "neutral".into(),
                 avatar: Avatar::default(),
@@ -384,6 +640,18 @@ async fn issue_to_accepted_change_to_one_independent_follow_up_replays_on_a_peer
     );
     let remaining = || -> Result<usize> { Ok(rt.access(&p)?.candidates[&cid].reviews_needed()) };
     assert_eq!(remaining()?, 2);
+    let pending = rt.recap(Some(&p), false, None, None)?;
+    let row = pending["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["objective"] == objective)
+        .unwrap();
+    // The signed fixture profiles have no local execution grants. They
+    // cannot satisfy an autonomous assignment just by existing.
+    assert_eq!(row["phase"], "reviewer_shortage");
+    assert_eq!(row["review"]["eligible"], 0);
+    assert_eq!(row["review"]["required"], 2);
     act(vote(1, true, Some(idea.clone())))?;
     assert_eq!(remaining()?, 1);
     let proposal = Action::FollowUp {
@@ -397,6 +665,16 @@ async fn issue_to_accepted_change_to_one_independent_follow_up_replays_on_a_peer
     let mut split = rt.access(&p)?.candidates[&cid].clone();
     split.reviews.get_mut(&ids[2]).unwrap().approve = false;
     assert_eq!(split.reviews_needed(), 1);
+    let remaining = kithrail_scheduler::remaining_reviewers(
+        &rt.access(&p)?,
+        rt.db.charter(&p)?.current(),
+        &split,
+        now(),
+        |_, _| true,
+    );
+    assert_eq!(remaining.required, 1);
+    assert_eq!(remaining.eligible, 0);
+    assert!(!remaining.feasible());
     split.reviews.get_mut(&ids[2]).unwrap().blocking = true;
     assert_eq!(split.reviews_needed(), 0);
     let mut parallel = rt.access(&p)?.candidates[&cid].clone();
@@ -407,6 +685,24 @@ async fn issue_to_accepted_change_to_one_independent_follow_up_replays_on_a_peer
     assert_eq!(parallel.reviews_needed(), 1);
     assert!(rt.access(&p)?.next_suggestion().is_none());
     assert!(act(proposal.clone()).is_err());
+    let recap = || -> Result<Value> {
+        let report = rt.recap(Some(&p), true, None, None)?;
+        let row = report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["objective"] == objective)
+            .unwrap();
+        assert_eq!(row["task"], task);
+        assert_eq!(row["candidate"], cid);
+        assert_eq!(row["counts"]["reviews"], 2);
+        Ok(row.clone())
+    };
+    let proposal_row = recap()?;
+    assert_eq!(proposal_row["phase"], "verify_proposal");
+    assert_eq!(proposal_row["attention"], true);
+    assert_eq!(proposal_row["counts"]["accepted"], 0);
+    assert_eq!(proposal_row["counts"]["proposals"], 1);
     act(Action::Adopt {
         candidate: cid.clone(),
         commits: vec![ExternalCommit {
@@ -417,9 +713,51 @@ async fn issue_to_accepted_change_to_one_independent_follow_up_replays_on_a_peer
         }],
     })?;
     let adopted = rt.access(&p)?;
+    let integrated = recap()?;
+    assert_eq!(integrated["phase"], "integrated");
+    assert_eq!(integrated["attention"], false);
+    assert_eq!(integrated["counts"]["accepted"], 1);
+    assert_eq!(integrated["counts"]["proposals"], 0);
+    assert_eq!(integrated["counts"]["integrated"], 1);
     assert!(adopted.active_intake().is_some());
     assert!(!adopted.dismissible(&objective));
     assert!(adopted.next_suggestion().is_some());
+    // A completed earlier delivery is history. An unfinished publication
+    // for that same issue still requires the publisher's attention.
+    let mut revised = adopted.clone();
+    let next = revised.objectives.get_mut(&objective).unwrap();
+    next.revision += 1;
+    next.planned = false;
+    assert!(revised.dismissible(&objective));
+    let prior = revised.candidates.get_mut(&cid).unwrap();
+    let delivered = prior.adopted.pop().unwrap();
+    prior.staged.insert(
+        delivered.repo.clone(),
+        Stage {
+            repo: delivered.repo,
+            base: delivered.base,
+            head: delivered.commit,
+            pr: 1,
+            merge: None,
+        },
+    );
+    revised.tasks.get_mut(&task).unwrap().accepted = None;
+    assert!(!revised.dismissible(&objective));
+    // Merely saving the editor between delivery and follow-up used to
+    // erase both the intake grant and the path to the adopted revision.
+    let records_before = rt.db.record_ids(&p)?;
+    let save = |expected| Control::UpdateProject {
+        project: p.clone(),
+        spec: adopted.spec.clone(),
+        expected,
+    };
+    let reply = rt.control(save(digest(&adopted.spec))).await?;
+    assert_eq!(reply["ok"], true);
+    let error = rt.control(save(digest(&first.spec))).await.unwrap_err();
+    assert!(error.to_string().contains("project changed"), "{error}");
+    assert_eq!(rt.db.record_ids(&p)?, records_before);
+    rt.db.rebuild(&p)?;
+    assert_eq!(digest(&adopted), digest(&rt.access(&p)?));
     let mut declined = adopted.clone();
     // Declining an invitation in prose must not occupy the one available
     // follow-up slot or hide a different reviewer's useful suggestion.
@@ -457,6 +795,9 @@ async fn issue_to_accepted_change_to_one_independent_follow_up_replays_on_a_peer
     records.reverse();
     peer.ingest(&p, &records)?;
     assert!(peer.append(&p, proposal.clone()).is_err());
+    let rt = resume_during_issue_backoff(rt, &p, &api).await?;
+    let act = |a| rt.event(&p, a);
+    rt.db.remove_local(github::RETRY)?;
     rt.check_source(&p, false, &api).await?;
     rt.check_source(&p, false, &api).await?;
     assert!(act(proposal).is_err());
@@ -501,7 +842,72 @@ async fn issue_to_accepted_change_to_one_independent_follow_up_replays_on_a_peer
     peer.rebuild(&p)?;
     assert_eq!(digest(&end), digest(&peer.view(&p)?));
     assert!(peer.local::<Cursor>(&key(&p))?.is_none());
+    assert_eq!(farm::Queue::load(&peer)?.status()["holds"], json!([]));
+    if let Some(mode) = issue_hold {
+        let status = rt.farm_request(FarmRequest::Status)?;
+        assert_eq!(status["holds"].as_array().unwrap().len(), 1);
+        assert_eq!(status["holds"][0]["objective"], objective);
+        assert_eq!(status["holds"][0]["mode"], json!(mode));
+    }
     Ok(())
+}
+
+// Restart the publisher after adoption but before its first follow-up scan.
+// A shared GitHub hold must leave local work in both projects available.
+async fn resume_during_issue_backoff(
+    rt: Arc<Runtime>,
+    project: &str,
+    api: &Fake,
+) -> Result<Arc<Runtime>> {
+    let spec = ProjectSpec::observe("Passenger notices", "Explain timetable changes.");
+    let other = rt.db.create(spec.clone())?;
+    let mut settings = rt.settings();
+    settings
+        .projects
+        .insert(other.clone(), Assignment::new(spec).with_validation());
+    rt.configure(settings)?;
+    let submitted = rt
+        .control(Control::Objective {
+            project: other.clone(),
+            title: "Describe the new evening timetable.".into(),
+            priority: Priority::Directed,
+            from_baseline: None,
+            goal: None,
+        })
+        .await?;
+    let objective = submitted["objective"].as_str().unwrap();
+    let direct = rt.access(&other)?;
+    assert!(direct.needs_plan(&direct.objectives[objective]));
+    assert!(!direct.dismissible(objective));
+    let assignment = rt.assigned(&direct)?;
+    let policy = digest(rt.db.charter(&other)?.current());
+
+    let calls = api.requests.load(Ordering::Relaxed);
+    assert_eq!(calls, 2, "one preview and one import");
+    let retry = now() + 3600;
+    rt.db.set_local(github::RETRY, &retry)?;
+    let home = rt.home.clone();
+    let identity = rt.db.identity().clone();
+    drop(rt);
+    let rt = Runtime::new(Store::open(home.join("db"), identity)?, home, None)?;
+    let pending = rt.access(project)?;
+    assert_eq!(pending.intake_count(false), 0);
+    assert!(pending.next_suggestion().is_some());
+    assert_eq!(rt.intake_status(&pending)?["capacity"]["retry_at"], retry);
+
+    for _ in 0..2 {
+        rt.next_source(&rt.settings())?;
+        assert_eq!(rt.access(project)?.intake_count(false), 1);
+        // Force a check past the ordinary polling timer, still using only the fake.
+        let error = rt.check_source(project, true, api).await.unwrap_err();
+        assert!(error.to_string().contains("GitHub allowance"), "{error}");
+        assert_eq!(api.requests.load(Ordering::Relaxed), calls);
+    }
+    let restored = rt.access(&other)?;
+    assert_eq!(digest(&restored), digest(&direct));
+    assert_eq!(digest(&rt.assigned(&restored)?), digest(&assignment));
+    assert_eq!(digest(rt.db.charter(&other)?.current()), policy);
+    Ok(rt)
 }
 
 #[tokio::test]
@@ -572,6 +978,62 @@ pub(crate) async fn submit_fixture(
 }
 
 #[tokio::test]
+async fn publisher_can_retire_the_current_revision_and_resume_a_full_issue_feed() -> Result<()> {
+    let (_dir, rt, p) = fixture()?;
+    let api = Fake {
+        reports: json!([report(1), report(2)]),
+        ..Default::default()
+    };
+    let scope = || IntakeRequest {
+        limit: 1,
+        ..options()
+    };
+    let preview = rt.configure_source(&p, scope(), None, &api).await?;
+    let approval = preview["approval"].as_str().unwrap().into();
+    rt.configure_source(&p, scope(), Some(approval), &api)
+        .await?;
+    rt.check_source(&p, true, &api).await?;
+    let imported = rt.access(&p)?;
+    let first = imported.origins.keys().next().unwrap().clone();
+    assert_eq!(imported.intake_count(true), 1);
+    rt.event(
+        &p,
+        Action::Objective {
+            id: first.clone(),
+            revision: 2,
+            title: "Clarify the first report before assigning work".into(),
+            priority: Priority::Directed,
+        },
+    )?;
+    let reads = api.requests.load(Ordering::Relaxed);
+    rt.check_source(&p, true, &api).await?;
+    assert_eq!(api.requests.load(Ordering::Relaxed), reads);
+    assert!(rt.dismiss_intake(&p, first.clone(), 1).is_err());
+    assert!(rt.dismiss_intake(&p, first.clone(), 3).is_err());
+    let status = rt.intake_status(&rt.access(&p)?)?;
+    assert_eq!(status["dismissible"], json!([first]));
+    assert_eq!(rt.dismiss_intake(&p, first.clone(), 2)?["issues"], 0);
+    assert!(rt.dismiss_intake(&p, first.clone(), 2).is_err());
+
+    // The signed dismissal must survive reconstruction. A subsequent scan
+    // skips the retired item and admits only the next report.
+    rt.db.rebuild(&p)?;
+    let fresh = Runtime::new(rt.db.clone(), rt.home.clone(), None)?;
+    fresh.state.lock().settings = rt.settings();
+    fresh.check_source(&p, true, &api).await?;
+    let after = fresh.access(&p)?;
+    assert_eq!(api.requests.load(Ordering::Relaxed), reads + 1);
+    assert_eq!(after.origins.len(), 2);
+    assert_eq!(after.origins[&first], imported.origins[&first]);
+    assert_eq!(after.objectives[&first].revision, 2);
+    assert!(after.dismissed.contains(&first));
+    assert!(!after.needs_plan(&after.objectives[&first]));
+    assert!(!after.pending_intake().contains_key(first.as_str()));
+    assert_eq!(after.intake_count(true), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn retired_reports_free_capacity_stay_known_and_can_be_revised_directly() -> Result<()> {
     let (_dir, rt, p) = fixture()?;
     let api = Fake {
@@ -583,9 +1045,9 @@ async fn retired_reports_free_capacity_stay_known_and_can_be_revised_directly() 
     let view = rt.access(&p)?;
     let first = view.origins.keys().next().unwrap().clone();
     let second = view.origins.keys().nth(1).unwrap().clone();
-    let request = |objective: &str| Action::Plan {
+    let request = |objective: &str, revision| Action::Plan {
         objective: objective.into(),
-        revision: 1,
+        revision,
         tasks: vec![Work {
             key: "fix".into(),
             title: "Remove repeated entries on a route page".into(),
@@ -599,9 +1061,9 @@ async fn retired_reports_free_capacity_stay_known_and_can_be_revised_directly() 
     assert_eq!(view.intake_count(true), 2);
     assert!(rt.dismiss_intake(&p, first.clone(), 2).is_err());
     rt.dismiss_intake(&p, first.clone(), 1)?;
-    assert!(rt.event(&p, request(&first)).is_err());
+    assert!(rt.event(&p, request(&first, 1)).is_err());
     assert!(rt.dismiss_intake(&p, first.clone(), 1).is_err());
-    rt.event(&p, request(&second))?;
+    rt.event(&p, request(&second, 1))?;
     rt.dismiss_intake(&p, second.clone(), 1)?;
     let dismissed = rt.access(&p)?;
     assert!(!dismissed.needs_plan(&dismissed.objectives[&first]));
@@ -624,11 +1086,17 @@ async fn retired_reports_free_capacity_stay_known_and_can_be_revised_directly() 
     assert!(rt.dismiss_intake(&p, first.clone(), 1).is_err());
     let revised = rt.access(&p)?;
     assert!(revised.needs_plan(&revised.objectives[&first]));
-    assert!(!revised.dismissible(&first));
+    assert!(revised.dismissible(&first));
     let status = rt.intake_status(&revised)?;
     assert_eq!(status["issues"], 2);
     assert_eq!(status["follow_ups"], 0);
-    assert_eq!(status["dismissible"].as_array().unwrap().len(), 1);
+    assert_eq!(status["dismissible"].as_array().unwrap().len(), 2);
+    rt.event(&p, request(&first, 2))?;
+    assert!(rt.dismiss_intake(&p, first.clone(), 1).is_err());
+    rt.dismiss_intake(&p, first.clone(), 2)?;
+    let stopped = rt.access(&p)?;
+    assert!(stopped.tasks[&task_id(&first, 2, "fix")].cancelled);
+    assert_eq!(stopped.intake_count(true), 1);
     Ok(())
 }
 
@@ -668,7 +1136,14 @@ async fn multiline_report_is_preserved_without_promoting_log_lines_to_independen
     assert!(!short.prompt.contains("Remove the first"));
     assert!(short.prompt.contains("\"excerpt\":true"));
     let mut revised = original.clone();
+    for step in 0..=MAX_PLAN_TASKS {
+        revised.title.push_str(&format!("\nDiagnostic line {step}"));
+    }
+    // Long issue bodies are evidence. Explicitly revised text, even on a
+    // former issue, is a new request that the owner can break into steps.
+    assert!(goals::can_plan(&v, &revised));
     revised.revision += 1;
     assert_eq!(v.issue_title(&revised), None);
+    assert!(!goals::can_plan(&v, &revised));
     Ok(())
 }

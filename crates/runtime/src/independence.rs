@@ -197,12 +197,14 @@ mod tests {
         assert!(rt.review_groups(&p, Some(request()), confirm).is_err());
         owner.append(&p, Action::Pause { paused: false })?;
         let profile = |node: Id, i: usize| Agent {
+            generation: None,
             node,
             provider: "local".into(),
             model: format!("test-{i}"),
             family: "test".into(),
             capabilities: ["implement".to_owned(), "review".to_owned()].into(),
             profile: Profile {
+                personality: None,
                 name: "Fixture Worker".into(),
                 presentation: "neutral".into(),
                 avatar: Default::default(),

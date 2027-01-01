@@ -28,3 +28,4 @@ objc2-io-kit = { version = "0.3", default-features = false, features = ["ps"] }
 
 [target.'cfg(windows)'.dependencies]
 kithrail-windows.workspace = true
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

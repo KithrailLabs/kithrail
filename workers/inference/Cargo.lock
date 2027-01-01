@@ -2769,7 +2769,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-model"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -2780,6 +2780,7 @@ dependencies = [
  "llguidance",
  "memmap2",
  "mistralrs",
+ "rayon",
  "serde",
  "serde_json",
  "tokio",
@@ -2788,7 +2789,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-supervision"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "libc",
 ]

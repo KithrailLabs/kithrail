@@ -1,12 +1,13 @@
 {
   "name": "kithrail-dashboard",
-  "version": "0.1.14",
+  "version": "0.1.16",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "vite build",
     "dev": "vite --host 127.0.0.1",
-    "check": "svelte-check --tsconfig ./tsconfig.json"
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "node --experimental-strip-types --test tests/registry.mjs tests/allowance.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

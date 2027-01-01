@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc",
-    "test": "node --test tests/turn.mjs && node dist/main.js --probe"
+    "test": "node --test tests/turn.mjs && node dist/main.js --probe && node dist/main.js --probe-login"
   },
   "dependencies": {"@cursor/sdk":"1.6.0"},
   "devDependencies": {"typescript":"7.0.2","@types/node":"26.6.12"}

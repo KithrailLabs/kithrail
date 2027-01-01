@@ -326,15 +326,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "atomic-polyfill"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cf2bce30dfe09ef0bfaef228b9d414faaf7e563035494d7fe092dba54b300f4"
-dependencies = [
- "critical-section",
-]
-
-[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -972,12 +963,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "critical-section"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
-
-[[package]]
 name = "crossbeam-channel"
 version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1178,7 +1163,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.10",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -1845,7 +1830,7 @@ dependencies = [
  "fixedbitset",
  "futures-core",
  "pin-project-lite",
- "spin 0.10.1",
+ "spin",
 ]
 
 [[package]]
@@ -2327,15 +2312,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hash32"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67"
-dependencies = [
- "byteorder",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2351,20 +2327,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
 dependencies = [
  "hashbrown",
-]
-
-[[package]]
-name = "heapless"
-version = "0.7.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdc6457c0eb62c71aac4bc17216026d8410337c4126773b9c5daba343f17964f"
-dependencies = [
- "atomic-polyfill",
- "hash32",
- "rustc_version",
- "serde",
- "spin 0.9.9",
- "stable_deref_trait",
 ]
 
 [[package]]
@@ -3294,6 +3256,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "k256"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
+dependencies = [
+ "cpubits",
+ "ecdsa",
+ "elliptic-curve",
+ "primeorder",
+ "sha2 0.11.3",
+ "wnaf",
+]
+
+[[package]]
+name = "keccak"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28996985e93b439ec41d932c04b414f8cdfacc0d6b7e98814eee1fe68f1eceb8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+]
+
+[[package]]
 name = "keyboard-types"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3322,7 +3308,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-avatar"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "kithrail-core",
@@ -3331,7 +3317,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-claude-code"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "kithrail-protocol",
@@ -3346,7 +3332,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-core"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3358,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-desktop"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "gtk",
@@ -3384,7 +3370,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-guest"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3404,7 +3390,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-identity"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3424,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-inference"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "hex",
@@ -3444,11 +3430,12 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "kithrail-isolation"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3478,7 +3465,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-project"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3498,7 +3485,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-protocol"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3512,7 +3499,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-providers"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3537,7 +3524,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-publisher"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3558,13 +3545,15 @@ dependencies = [
 
 [[package]]
 name = "kithrail-runtime"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
  "blake3",
  "futures-util",
+ "hex",
+ "k256",
  "kithrail-avatar",
  "kithrail-core",
  "kithrail-identity",
@@ -3586,6 +3575,8 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha3",
+ "sysinfo",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -3595,7 +3586,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-scheduler"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3609,7 +3600,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-store"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3629,14 +3620,14 @@ dependencies = [
 
 [[package]]
 name = "kithrail-supervision"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "kithrail-sync"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3658,7 +3649,7 @@ dependencies = [
 
 [[package]]
 name = "kithrail-windows"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
@@ -3666,7 +3657,7 @@ dependencies = [
 
 [[package]]
 name = "kithraild"
-version = "0.1.14"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "blake3",
@@ -5168,13 +5159,10 @@ dependencies = [
 [[package]]
 name = "postcard"
 version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
 dependencies = [
  "cobs",
  "embedded-io 0.4.0",
  "embedded-io 0.6.1",
- "heapless",
  "postcard-derive",
  "serde",
 ]
@@ -6329,6 +6317,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha3"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be176f1a57ce4e3d31c1a166222d9768de5954f811601fb7ca06fc8203905ce1"
+dependencies = [
+ "digest 0.11.3",
+ "keccak",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6489,15 +6487,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "spin"
-version = "0.9.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
-dependencies = [
- "lock_api",
 ]
 
 [[package]]

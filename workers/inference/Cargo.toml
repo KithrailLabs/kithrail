@@ -1,6 +1,6 @@
 [package]
 name = "kithrail-model"
-version = "0.1.14"
+version = "0.1.16"
 publish = false
 edition = "2024"
 
@@ -34,6 +34,7 @@ opt-level = 2
 
 [dev-dependencies]
 # Exercise the exact kernels used by the locked GGUF reader.
+rayon = "=1.12.0"
 memmap2 = "=0.9.12"
 half = "=2.7.1"
 candle-core = {version = "=0.10.2", default-features = false}

@@ -90,6 +90,8 @@ export function publicationFixture(rpc){
     await page.getByLabel('Proposed grant in hours').fill('24');
     await click('Inspect GitHub read-only');
     await click('Review automatic merges');
+    // Opening the native prompt hides the inspection before consent arrives.
+    await page.getByRole('status').filter({hasText:'Local publication grant saved'}).waitFor();
     await button('Review automatic merges').waitFor({state:'hidden'});
     assert.equal(installations,1);
     assert.deepEqual(lastAction,{operation:'enable',approval});

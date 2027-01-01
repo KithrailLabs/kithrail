@@ -2,17 +2,21 @@
   import PublicationBadge from './PublicationBadge.svelte';
   import GuestCommand from './GuestCommand.svelte';
   import type { Desk } from './workspace.svelte';
-  import { short, size, ratio, elapsed } from './client';
+  import { short, size, ratio, elapsed, modelAccessHold } from './client';
   import {FolderGit2, ArrowUpRight, GitBranch, FileCheck2, Box, UsersRound, PencilLine, Copy, Share2, Plus, FileText, KeyRound} from '@lucide/svelte';
   import Badge from './Badge.svelte';
   import ContinuousWork from './ContinuousWork.svelte';
+  import Maintenance from './Maintenance.svelte';
   import Publication from './Publication.svelte';
   import ProviderTrial from './ProviderTrial.svelte';
   import GuestGaps from './GuestGaps.svelte';
+  import {guestSetup} from './registry';
   let {ws}:Desk=$props();
   let d=$derived(ws.data!);
   let view=$derived(ws.view);
   let spec=$derived(view?.spec);
+  let guest=$derived(guestSetup(d));
+  const guestLabel={unconfigured:'Unconfigured',incompatible:'Incompatible',registry:'Rust dependencies required',ready:'Compatible'};
   const cargoLock=(path:string)=>path==='Cargo.lock'||path.endsWith('/Cargo.lock');
   // A Rust guest can run a standalone rustc test with only source files.
   // Directories may still contain a lockfile discovered during setup.
@@ -29,6 +33,7 @@
   let baselineJob=$derived(d.jobs.find(j=>j.key===view?.project+'/baseline'));
   let testing=$derived(!!baselineJob);
   let write=$derived(ws.owner||d.policy?.publisher===d.device.id);
+  let sealed=$derived(d.sealed_example||d.example);
 </script>
 {#if spec&&view}
   <div class="projects-grid">
@@ -71,17 +76,23 @@
       <section class="panel">
         <div class="panel-title">
           <h2>{spec.name||'Waiting for project data'}</h2>
-          {#if write}<button class="small-btn" onclick={()=>ws.open('edit')}><PencilLine size={13}/>Edit spec</button>{/if}
+          {#if write&&!sealed}<button class="small-btn" onclick={()=>ws.open('edit')}><PencilLine size={13}/>Edit spec</button>{/if}
         </div>
         <p class="prose">{spec.vision||'No vision recorded.'}</p>
         <button class="text-btn" onclick={()=>ws.copy(ws.project)}><Copy size={14}/>Project ID · {short(ws.project)}</button>
       </section>
       <section class="panel">
         <div class="panel-title"><h2>Repositories</h2><PublicationBadge publication={d.publication}/></div>
+        {#if ws.readOnlySources}
+          <div class="hint"><KeyRound size={16}/><div><strong>Read-only source access</strong>
+            <p>Agents can inspect pinned inputs and run approved checks. {write&&!sealed?'To allow changes, open Edit spec and approve specific writable paths.':'Ask the project owner or publisher to approve writable paths before requesting changes.'}</p>
+          </div></div>
+        {/if}
         {#each spec.repos as repo}
           <article class="repo">
             <div class="row"><GitBranch size={17} class="lilac"/><strong>{repo.remote}</strong><button class="text-btn" title={repo.revision} onclick={()=>ws.copy(repo.revision)}>{repo.branch} · {short(repo.revision)}<Copy size={12}/></button></div>
             <dl>
+              {#if !repo.writable.length}<dt>Access</dt><dd>Read-only</dd>{/if}
               {#each [['Inputs',repo.inputs],['Excluded',repo.excluded],['Writable',repo.writable],['Managed',repo.generated]] as [field,values]}
                 {#if Array.isArray(values)&&values.length}<dt>{field}</dt><dd>{values.join(', ')}</dd>{/if}
               {/each}
@@ -96,18 +107,21 @@
           </details>
         {/if}
         {#if spec.repos.length}
-          {#if write && d.enrolled && !d.replicated_input && !spec.publish && !d.example && !d.publication?.local}
+          {#if write && d.enrolled && !d.replicated_input && !spec.publish && !sealed && !d.publication?.local}
             <button class="text-btn" onclick={()=>ws.open('revisions')}><GitBranch size={15}/>Compare local commits</button>
           {/if}
           <div class="foot"><p class="grow">{view.snapshot?'Shared snapshot · '+size(view.snapshot.bytes):'No shared snapshot'}</p>
-          {#if write&&d.enrolled&&!d.replicated_input}<button onclick={()=>ws.open('share')}><Share2 size={14}/>Share inputs</button>{/if}</div>
-          {#if !d.example}<Publication {ws}/>{/if}
+          {#if write&&!sealed&&d.enrolled&&!d.replicated_input}<button onclick={()=>ws.open('share')}><Share2 size={14}/>Share inputs</button>{/if}</div>
+          {#if !sealed}<Publication {ws}/>{/if}
         {/if}
       </section>
-      {#if !d.example && d.intake && spec.checks.length && spec.repos.some(r=>r.writable.length)}
+      {#if !sealed && d.intake && spec.checks.length && spec.repos.some(r=>r.writable.length)}
         {#key [ws.project,d.spec_hash,d.intake.revision].join('/')}
           <ContinuousWork {ws}/>
         {/key}
+      {/if}
+      {#if !sealed && d.maintenance}
+        {#key ws.project}<Maintenance {ws}/>{/key}
       {/if}
       <section class="panel">
         <div class="panel-title"><h2>Required checks</h2><FileCheck2 size={17} class="muted"/></div>
@@ -159,13 +173,20 @@
                 {#if c.problem}<p>Exit {c.status} · {c.problem}</p>{/if}
                 <pre>{c.output||'No output'}</pre>
                 {#if !testing && !stage && !d.baseline.failure && !c.passed && d.baseline_key}
-                  <button type="button" disabled={ws.working} onclick={()=>ws.open('objective',c.name)}><PencilLine size={15}/>Draft objective</button>
+                  {#if ws.readOnlySources}
+                    <button type="button" disabled={ws.working} onclick={()=>ws.chat('project')}>Discuss findings<ArrowUpRight size={15}/></button>
+                  {:else}
+                    <button type="button" disabled={ws.working} onclick={()=>ws.open('objective',c.name)}><PencilLine size={15}/>Draft objective</button>
+                  {/if}
                 {/if}
               </details>
             {/each}
           {/if}
           <p>Run the required checks on the pinned commits in a private VM. Logs stay on this computer.</p>
-          {#if d.guest_issue||d.guest_gaps?.length}
+          {#if guest==='registry'}
+            <small>This computer needs the approved offline registry before it can run baseline checks.</small>
+            <button class="wide" disabled={ws.working} onclick={()=>ws.open('cargo')}>Review required Rust packages<ArrowUpRight size={15}/></button>
+          {:else if guest!=='ready'}
             <small>Resolve the guest requirements in Environment before running checks here.</small>
           {:else if d.contribution.enabled}
             <button class="wide" disabled={ws.working||testing||view.paused} onclick={()=>ws.act('baseline',{project:ws.project},'Testing pinned inputs in a private VM')}>Run baseline checks<FileCheck2 size={15}/></button>
@@ -190,23 +211,33 @@
           {#each Object.entries(spec.toolchains) as [key,v]}<dt>{key}</dt><dd>{v}</dd>{/each}
           <dt>Providers</dt><dd>{spec.allowed_providers.join(', ')||'None'}</dd>
           <dt>Weight licenses</dt><dd>{d.model_licenses?.project?.join(', ')||'None'}</dd>
-          <dt>Local guest</dt><dd>{d.vm?.compatible?'Compatible':d.vm?'Incompatible':'Unconfigured'}</dd>
+          <dt>Local guest</dt><dd>{guestLabel[guest]}</dd>
         </dl>
-        {#if write}<button class="text-btn" onclick={()=>ws.open('providers')}>Project providers<ArrowUpRight size={14}/></button>{/if}
-        {#if write}<button class="text-btn" onclick={()=>ws.open('licenses','project')}>Project model licenses<ArrowUpRight size={14}/></button>{/if}
+        {#if sealed}
+          <p>The example keeps its original snapshot and permissions. Choose different providers in a separate example.</p>
+          <button class="text-btn" onclick={()=>ws.open('create','example')}>Create another example<ArrowUpRight size={14}/></button>
+        {:else if write}
+          <button class="text-btn" onclick={()=>ws.open('providers')}>Project providers<ArrowUpRight size={14}/></button>
+          <button class="text-btn" onclick={()=>ws.open('licenses','project')}>Project model licenses<ArrowUpRight size={14}/></button>
+        {/if}
         <GuestGaps issue={d.guest_issue} gaps={d.guest_gaps??[]} edit={()=>ws.open('settings','guest')}/>
         {#if spec.tools.length}<h4>Project tools</h4><p>{spec.tools.join(', ')}</p>{/if}
         {#if spec.skills.length}<h4>Skills</h4><p>{spec.skills.join(', ')}</p>{/if}
         {#if spec.dependencies.length}<h4>Dependencies</h4><p>{spec.dependencies.join(', ')}</p>{/if}
-        {#if d.cargo || mayUseCargo}
+        {#if d.cargo || mayUseCargo || (d.enrolled&&d.cargo_problem)}
           <h4>Offline Rust dependencies</h4>
-          {#if d.cargo}<small>{d.cargo.count} packages · {size(d.cargo.bytes)} · Prepared {elapsed(d.cargo.created,d.time)}</small>
+          {#if d.cargo_problem}<small>{d.cargo_problem}</small>
+          {:else if d.cargo}<small>{d.cargo.count} packages · {size(d.cargo.bytes)} · Prepared {elapsed(d.cargo.created,d.time)}</small>
           {:else}<small>Private guests have no network. Prepare a registry from approved Cargo.lock files or use the tool image’s dependencies.</small>{/if}
           <button class="wide" onclick={()=>ws.open('cargo')}>{d.cargo?'Manage dependencies':'Prepare Rust dependencies'}<ArrowUpRight size={15}/></button>
         {/if}
         {#if ws.execute}
         <button class="wide" onclick={()=>ws.open('setup','environment')}>Set up environment<ArrowUpRight size={15}/></button>
-        <button class="wide" onclick={()=>ws.open('setup')}>{d.enrolled?'Review local setup':'Set up local model'}<ArrowUpRight size={15}/></button>
+        {#if ws.hostedAllowed}
+          <button class="wide" onclick={()=>ws.navigate('Workforce')}>{ws.localAllowed?'Choose models':'View providers'}<ArrowUpRight size={15}/></button>
+        {:else if ws.localAllowed}
+          <button class="wide" onclick={()=>ws.open('setup')}>{d.enrolled?'Review local setup':'Set up local model'}<ArrowUpRight size={15}/></button>
+        {/if}
         {:else}<p>Contributor access includes shared files, proposals and conversations. An owner can grant the execution node role to run agents here.</p>{/if}
       </section>
       <section class="panel">
@@ -214,9 +245,11 @@
         {#if d.assigned}
           {#if !d.enrolled}<p class="warning">The project changed. Review access before work resumes.</p>{:else}<p>Candidate validation · {d.validation?'Allowed on this node':'Off'}</p>{/if}
           {#each d.bindings.filter(b=>b.projects.includes(view!.project)) as b}
+            {@const restriction=modelAccessHold(d,b)}
             <div class="item">
               <div class="line"><strong>{b.model}</strong><button class="text-btn" aria-label={'Withdraw '+b.model} onclick={()=>ws.open('detach',b.id)}>Withdraw</button></div>
               <small>{b.provider}{b.skills.includes('discover')?' · Idle proposals':''}{b.skills.includes('visual')?' · Screenshots':''}</small>
+              {#if restriction?.detail}<p class="warning">{restriction.detail}</p>{/if}
             </div>
           {:else}<p>No models assigned to this project.</p>{/each}
           <button class="small-btn danger" onclick={()=>ws.open('detach')}>Withdraw this computer</button>

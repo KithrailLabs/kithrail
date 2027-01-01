@@ -6,8 +6,9 @@
   import {ArrowUpRight, Box, Check, ChevronRight, FileCheck2, Download, Copy, LoaderCircle, MonitorCheck, ShieldCheck, TriangleAlert} from '@lucide/svelte';
   import type {Desk} from './workspace.svelte';
   import {inFocus, label, request, size, type GuestTest, type GraphicsTest, type InstallationReport, type ReleaseCheck} from './client';
-  import {operatorSummary, roleSummary, roleNotes} from './team';
+  import {teamSummary, roleNotes} from './team';
   import Badge from './Badge.svelte';
+  import {guestSetup} from './registry';
 
   let {ws}:Desk=$props();
   let report=$state<InstallationReport>();
@@ -53,18 +54,19 @@
   let view=$derived(ws.view);
   let d=$derived(ws.data!);
   let code=$derived(!!view?.spec.repos.length);
+  let guest=$derived(guestSetup(d));
+  let environmentReady=$derived(d.enrolled&&(guest==='ready'||guest==='registry'));
   let coverage=$derived(ws.current?.coverage);
   let excluded=$derived(d.project_focus&&!inFocus(d.project_focus.policy.projects,ws.project));
   let roleDetail=$derived.by(()=>{
     const c=coverage;
-    if(c?.operator_reviews)return [operatorSummary(c),roleNotes(c)].filter(Boolean).join(' · ');
-    if(c?.enrolled&&(c.directed.agents||roleNotes(c))){
-      const directed=c.directed.covered&&!c.general.covered;
-      const note=directed?'Ready for human requests and critical work only':roleSummary(c.general);
-      return [note,roleNotes(c)].filter(Boolean).join(' · ');
+    const notes=c?roleNotes(c):'';
+    if(c&&(c.operator_reviews||(c.enrolled&&(c.directed.agents||notes)))){
+      return [teamSummary(c),notes].filter(Boolean).join(' · ');
     }
     if(remote)return 'Choose a planning model and leave implementation to an eligible peer.';
-    if(!view?.spec.allowed_providers.includes('local'))return 'Select an authorized provider in Workforce.';
+    if(!ws.localAllowed)return 'Select an authorized provider in Workforce.';
+    if(ws.hostedAllowed)return 'In Workforce, connect an approved provider, set up local models or use both.';
     return trusted?'Connect models on this computer or a trusted peer. Kithrail selects an author and independent reviewers for each task.':'Connect a model. Only trusted devices can independently review results.';
   });
   let proposal=$derived(!view?.spec.publish);
@@ -105,7 +107,7 @@
         {@render step('Create a project','Choose a Git checkout to work on committed code. For writing and planning, choose a document project.',false,()=>ws.open('create'))}
         {@render step('Join an existing project','If a teammate already has a project, give them your device identity and use their signed invitation.',false,()=>ws.open('join'))}
       {:else}
-        {@render step('Project scope',code?'Review the pinned inputs, writable paths and mandatory checks. Uncommitted files stay outside the guest.':'Review the project vision and the providers your team can use.',true,()=>ws.navigate('Projects'))}
+        {@render step('Project scope',ws.readOnlySources?'Read-only source access. Review the pinned inputs and checks in Projects. Code changes require approved writable paths.':code?'Review the pinned inputs, writable paths and mandatory checks. Uncommitted files stay outside the guest.':'Review the project vision and the providers your team can use.',true,()=>ws.navigate('Projects'))}
         {#if ws.execute}
           {#if d.guest_issue}
             {@render step('Restore private guest access',d.guest_issue+' Open Projects for details.',false,()=>ws.navigate('Projects'))}
@@ -114,19 +116,21 @@
           {:else if d.guest_gaps?.length}
             {@render step('Review guest requirements',d.guest_gaps[0].detail+' See Environment in Projects. You can still plan and assist here.',false,()=>ws.navigate('Projects'))}
           {:else if code}
-            {@render step('Approve the environment',d.enrolled&&d.vm?(d.vm?.compatible?'The local environment is enrolled. Review its toolchains and offline dependencies.':'Check the project architecture, tool versions and guest disk limit.'):'Select a checkout or approved snapshot. Enable validation on a trusted computer.',d.enrolled&&!!d.vm?.compatible,()=>ws.open('setup','environment'))}
-            {#if view.spec.checks.length}
+            {@render step('Approve the environment',environmentReady?'The checkout and guest settings are approved for this computer.':d.enrolled&&d.vm?'Check the project architecture, tool versions and guest disk limit.':'Select a checkout or approved snapshot. Enable validation on a trusted computer.',environmentReady,()=>ws.open('setup','environment'))}
+            {#if d.enrolled&&guest==='registry'}
+              {@render step('Prepare Rust dependencies','Review the pinned packages and any download before running baseline checks or working on code here.',false,()=>ws.open('cargo'))}
+            {:else if view.spec.checks.length&&!d.cargo_problem}
               {@render step('Test the pinned inputs',baseline?'A baseline is running in a fresh guest.':d.baseline?.phase?'The baseline stopped early. Check its saved results in Projects and run it again.':d.example&&!ws.tasks.some(t=>t.accepted)?'The bundled boarding test should fail before the fix. It checks 64 combinations in a private guest.':d.baseline?.passed?'The baseline passed. Every proposed change needs its own evidence.':d.baseline?'A baseline check failed. Inspect the output before submitting work.':trusted?'Run baseline checks from Projects. Prepare any required offline dependencies first.':'Use a trusted computer for baseline checks.',!!d.baseline?.passed,()=>ws.navigate('Projects'))}
             {/if}
           {/if}
-          {@render step('Connect models',roleDetail,!!coverage?.general.covered,()=>view?.spec.allowed_providers.includes('local')?ws.open('setup',d.local_team?'team':undefined):ws.navigate('Workforce'))}
+          {@render step('Connect models',roleDetail,!!coverage?.general.covered,()=>ws.localAllowed&&!ws.hostedAllowed?ws.open('setup',d.local_team?'team':undefined):ws.navigate('Workforce'))}
           {#if excluded}
             {@render step('Review project focus','Focus settings exclude this project from new work on this computer. Existing jobs can finish.',false,()=>ws.open('allocation'))}
           {/if}
           {#if coverage?.unfunded||coverage&&coverage.directed.agents>coverage.general.agents}
             {@render step('Review provider allowances','Review limits, reservations and reset times in Resources. Each request needs its own available allowance.',false,()=>ws.navigate('Resources'))}
           {/if}
-          {#if !remote&&d.enrolled&&!d.validation&&!coverage?.operator_reviews}
+          {#if !ws.readOnlySources&&!remote&&d.enrolled&&!d.validation&&!coverage?.operator_reviews}
             {@render step('Arrange candidate validation',trusted?'Enable candidate checks here or use a trusted peer. Each candidate needs its own evidence.':'Ask a trusted execution peer to enable candidate checks.',false,()=>trusted?ws.open('setup','environment'):ws.navigate('Control center'))}
           {/if}
           {@render step('Check contribution limits',d.blocked?'Local inference · '+d.blocked+'. Check power, activity and resource limits.':'Local work is enabled. Use Stop local to interrupt it while keeping synchronization on.',!d.blocked,()=>ws.open('settings'))}
@@ -136,8 +140,15 @@
         {#if d.intake?.publisher&&!d.example&&view.spec.checks.length&&view.spec.repos.some(r=>r.writable.length)}
           {@render step('Choose incoming work',d.intake.hold??(d.intake.active?'Review continuous work settings and open slots in Projects.':'Send requests directly, or choose public GitHub issues and optional follow-ups in Projects.'),!!d.intake.active&&!d.intake.hold,()=>ws.navigate('Projects'))}
         {/if}
-        {@render step('Define an outcome',ws.objectives.length?'Open the task board to check progress, dependencies and requests for guidance.':code?'Name the files involved, the change you want and the behavior that should pass.':'Describe the document and how a reader could tell it meets the objective.',!!ws.objectives.length,()=>ws.objectives.length?ws.navigate('Task board'):ws.open('objective'))}
-        {@render step('Inspect reviews and results',!code?'Read the draft and save approved text in Reviews.':d.example?'Inspect the approved patch, then save both example revisions as a Git bundle.':proposal?'Open the reviewed patch, commit it with your normal authorized workflow, then verify the commits in Reviews.':d.publication?.route?.detail??'Follow repository checks and publication receipts for approved changes.',!!ws.tasks.find(t=>t.accepted),()=>ws.navigate('Reviews'))}
+        {#if ws.readOnlySources}
+          {#if ws.objectives.length}
+            {@render step('Track objectives','Open the task board to check progress, dependencies and requests for guidance.',true,()=>ws.navigate('Task board'))}
+          {/if}
+          {@render step('Discuss findings','Open the project channel to discuss the pinned sources and any failed checks. Local logs stay on this device.',false,()=>ws.chat('project'))}
+        {:else}
+          {@render step('Define an outcome',ws.objectives.length?'Open the task board to check progress, dependencies and requests for guidance.':code?'Name the files involved, the change you want and the behavior that should pass.':'Describe the document and how a reader could tell it meets the objective.',!!ws.objectives.length,()=>ws.objectives.length?ws.navigate('Task board'):ws.open('objective'))}
+          {@render step('Inspect reviews and results',!code?'Read the draft and save approved text in Reviews.':d.example?'Inspect the approved patch, then save both example revisions as a Git bundle.':proposal?'Open the reviewed patch, commit it with your normal authorized workflow, then verify the commits in Reviews.':d.publication?.route?.detail??'Follow repository checks and publication receipts for approved changes.',!!ws.tasks.find(t=>t.accepted),()=>ws.navigate('Reviews'))}
+        {/if}
       {/if}
     </div>
     {#if !view}
@@ -224,11 +235,14 @@
           <small>Local file inventory only. No account access, model calls or connections.</small>
           <div class="line"><span>Codex</span><Badge value={files.codex_cli?'ready':'draft'} text={files.codex_cli?'CLI found':'Install Codex CLI'}/></div>
           <div class="line"><span>Claude Messages</span><Badge value={files.claude_messages?'ready':'draft'} text={files.claude_messages?'Built in':'Unavailable'}/></div>
-          <div class="line"><span>Cursor</span><Badge value={files.cursor_adapter?'ready':'draft'} text={files.cursor_adapter?'Adapter files found':'Adapter missing'}/></div>
+          <div class="line"><span>Cursor</span><Badge value={files.cursor_adapter&&files.node&&report.sandbox?'ready':'draft'} text={files.cursor_adapter?'Adapter files found':'Adapter missing'}/></div>
           {#if !files.cursor_adapter}<small>Run <code>python3 -B scripts/install_cursor.py</code> from the Kithrail source or packaged resources on this computer.</small>{/if}
-          {#if !files.node}<small>Install a standalone Node.js 22.13 or newer for Cursor.</small>{/if}
+          {#if !files.node}
+            <small>Install a standalone Node.js 22.13 or newer for Cursor.</small>
+            <small>Kithrail cannot use Node from your shell PATH alone. On macOS or Linux, put a verified executable at <code>adapters/cursor-node/bin/node</code> inside this profile. Use private directories (0700) and a regular executable (0500 or 0700). Check the installation again before signing in.</small>
+          {/if}
           {#if !report.sandbox}<small>Cursor also needs the system sandbox.</small>{/if}
-          <small>Use Workforce to check each connection and its available models. Cursor tests the SDK in the sandbox before requesting the key from credential storage.</small>
+          <small>Use Workforce to sign in with Cursor, then check the available models. The official SDK creates an expiring key. Check your plan’s SDK coverage and disable paid overages first.</small>
         </fieldset>
       {/if}
       <ClaudeConnection {ws}/>

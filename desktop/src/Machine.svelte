@@ -1,5 +1,11 @@
 <script lang="ts">
   import Recovery from './Recovery.svelte';
+  import Rewards from './Rewards.svelte';
+  import DeviceDetails from './DeviceDetails.svelte';
+  import PhysicalLimits from './PhysicalLimits.svelte';
+  import FarmControls from './FarmControls.svelte';
+  import Supervision from './Supervision.svelte';
+  import PublicPickup from './PublicPickup.svelte';
   import Volunteer from './Volunteer.svelte';
   import Replication from './Replication.svelte';
   import ReviewGroups from './ReviewGroups.svelte';
@@ -9,7 +15,7 @@
   import BenchmarkEvidence from './BenchmarkEvidence.svelte';
   import { Laptop, CircleStop, Pause, Play, UserRoundPlus, KeyRound, Network, Cpu, Activity, HardDrive,
     Radio, ShieldCheck, RefreshCw, Gauge, ArrowRight, Fingerprint, Link2, Clock3, LockKeyhole, CircleAlert } from '@lucide/svelte';
-  import {agentProviders, elapsed, idleDuration, short, label, number, size, ratio, rate} from './client';
+  import {agentProviders, elapsed, idleDuration, short, label, number, size, ratio, rate, phaseDetails} from './client';
   import type {Desk} from './workspace.svelte';
   import Badge from './Badge.svelte';
   let {ws}:Desk=$props();
@@ -27,6 +33,9 @@
   let unknown=$derived(calls.reduce((n,c)=>n+c.unreported,0));
   let reports=$derived(d.model_trials?.reports.length??0);
   let local=$derived(ws.execute&&view?.spec.allowed_providers.includes('local'));
+  let held=$derived(Object.keys(d.local_team?.held??{}).length);
+  let gapModels=$derived(d.recommendations.filter(model=>
+    !d.local_team?.held?.[model.name]&&d.local_team?.picks.some(p=>p.model===model.name)));
 </script>
 {#if ws.page==='Intelligence'}
   <div class="metrics">
@@ -58,6 +67,15 @@
               <small>{Math.round(bid.first_pass/100)}% estimated first pass · {bid.review_effort<2500?'Low':bid.review_effort<5000?'Moderate':'High'} review effort · {bid.funding.route==='local'?'Local model':bid.funding.route==='metered'?'Capped metered use':'Included allowance'}{bid.funding.scarcity>=6000?' · Conserving calls':''}{bid.continuing?' · Returning author':''}</small>
               {#if bid.edit_evidence}
                 <small>Rust {bid.edit_evidence.correction?'corrections':'first edits'} · {bid.edit_evidence.exact} of 3 exact matches in local tests</small>
+              {/if}
+              {#if bid.review_path}
+                {@const path=bid.review_path}
+                <small class:amber={path.eligible<path.required||!path.validator||!path.families}>
+                  Estimated review pool after assignment · {path.eligible} {path.groups?'operator groups':'registered reviewers'} · {path.required} needed
+                  {#if !path.validator} · No eligible validator{/if}
+                  {#if !path.families} · A second model family is needed{/if}
+                  {#if path.adjusted} · Lower priority to keep enough reviewers{/if}
+                </small>
               {/if}
             </div>
             <Badge value={bid.exploring?'exploring':'score'} text={bid.exploring?'Exploration':(bid.score/10000).toFixed(1)+' pts'}/>
@@ -125,11 +143,12 @@
             {@const reviewer=model.skills.includes('review')&&policy?.grants[d.device.id]?.trusted}
             {@const editJob=d.jobs.find(job=>job.agent===model.agent&&job.operation?.kind==='benchmark_edits')}
             {@const trial=d.jobs.find(job=>job.agent===model.agent&&job.operation?.kind==='benchmark'&&job.operation.review)}
-            {@const unavailable=ws.working||d.jobs.length>0||!!d.blocked||model.disabled||view?.paused||!d.enrolled}
+            {@const unavailable=ws.working||d.jobs.length>0||!!d.blocked||!!model.accelerator_hold||model.disabled||view?.paused||!d.enrolled}
             {@const busy=d.jobs.some(job=>job.agent===model.agent&&job.label==='Benchmarking local model')}
             <div class="item">
               <div class="line"><strong>{d.ollama?.[model.model]??model.model}</strong><small>{model.gpu?d.local_backend.toUpperCase():'CPU'}</small></div>
               {#if d.model_licenses?.blocked[model.model]}<p class="amber">{d.model_licenses.blocked[model.model]}</p>{/if}
+              {#if model.accelerator_hold}<p class="amber">{model.accelerator_hold}. CPU models remain eligible.</p>{/if}
               {#if report}
                 <small>{elapsed(report.at,d.time)} · {report.passed.length} / {report.passed.length+report.failed.length} responses correct</small>
                 <dl>
@@ -170,15 +189,26 @@
           {:else if d.jobs.length}<small>Benchmarks use an idle node and follow contribution limits.</small>{/if}
         </section>
       {/if}
-      <section class="panel">
+      <section class="panel" aria-label="Capability gaps">
         <h2>Capability gaps</h2>
         {#if d.model_trials}
           <div class="line"><small>{reports} signed project {reports===1?'comparison':'comparisons'}</small>
             <button class="text-btn" onclick={()=>ws.open('trials','reports')}>Model reports <ArrowRight size={15}/></button></div>
           {#if local}<button class="wide" onclick={()=>ws.open('setup','team')}>Find models for my team <ArrowRight size={15}/></button>{/if}
         {/if}
-        <div class="tags">{#each d.missing as skill}<Badge value={skill}/>{:else}<Badge value="enabled" text="All work types covered"/>{/each}</div>
-        {#each d.recommendations as item}
+        {#if view}
+          <small>Includes authorized local roles with available budget and eligible roles on recently synced trusted peers. Changes still need independent reviewers.</small>
+          <div class="tags">{#each d.missing as skill}<Badge value={skill}/>{:else}<Badge value="enabled" text="All listed roles represented"/>{/each}</div>
+          {#if held}
+            <small class="amber">{held} {held===1?'model is':'models are'} on hold for automatic selection. Check model reports and private review tests.</small>
+          {/if}
+          {#if d.missing.length && !gapModels.length && d.local_team?.problem}
+            <small>{d.local_team.problem}</small>
+          {/if}
+        {:else}
+          <small>Choose a project to see eligible capabilities and models.</small>
+        {/if}
+        {#each gapModels as item}
           <div class="item"><strong>{d.ollama?.[item.name]??item.name}</strong><p>{item.license} · {size(item.ram_mib*mib)} RAM floor</p>
             {#if view&&ws.execute}<button class="text-btn" onclick={()=>ws.open('setup',item.name)}>Review model setup<ArrowRight size={15}/></button>{/if}
           </div>
@@ -209,7 +239,19 @@
           <div class="row" style="flex-wrap:wrap">
             {#if local}<button class="primary" onclick={()=>ws.open('setup','team')}>Find models for my team<ArrowRight size={15}/></button>{/if}
             <button onclick={()=>ws.open('trials',local?'':'reports')}>{local?'Local model discovery':'Model reports'}</button>
+            {#if d.model_trials.retest?.models.length || d.model_trials.retest?.last}
+              <button onclick={()=>ws.open('trials','retest')}>Test an installed model</button>
+            {/if}
           </div>
+          {#if d.model_trials.retest?.last}
+            {@const localTest=d.model_trials.retest.last}
+            <div class="item">
+              <div class="line"><strong>Private test · {localTest.stage}</strong>
+                <button class="text-btn" onclick={()=>ws.open('trials','retest')}>Details <ArrowRight size={14}/></button>
+              </div>
+              <small>{localTest.model} · {localTest.stage==='pending' ? d.model_trials.retest.blocked??d.model_trials.retest.waiting_for??'Waiting for the next idle scan' : localTest.message}</small>
+            </div>
+          {/if}
           <div class="item">
             <div class="line"><strong>Automatic trials</strong>
               <Badge value={!d.model_trials.policy?'off':d.model_trials.blocked?'paused':'enabled'} text={!d.model_trials.policy?'Off':d.model_trials.blocked?'On hold':'Enabled'}/>
@@ -271,7 +313,7 @@
                 {@const vm=job.progress.transfer}
                 <small class:amber={vm.limit>0&&vm.used>=vm.limit*0.95}>VM transfers · {size(vm.used)} of {size(vm.limit)}{vm.source_files?' · '+number(vm.source_files)+' source files':''}</small>
               {/if}
-              {#if job.progress.phase}<small class="mint">{job.progress.phase}{#if job.progress.response_bytes} · {size(job.progress.response_bytes)}{/if}</small>{/if}
+              {#if job.progress.phase}<small class="mint">{phaseDetails(job.progress)}</small>{/if}
               <small>{#if job.progress.turns}Call {job.progress.turns} · {/if}{number(job.progress.usage.input+job.progress.usage.output)} tokens reported{job.progress.usage.tools?' · '+job.progress.usage.tools+' tool calls':''}</small>
             {/if}</span><small>{elapsed(job.started,d.time)}</small>
           </div>
@@ -320,6 +362,7 @@
     <div class="stack">
       <section class="panel">
         <div class="panel-title"><h2>Hardware</h2><Cpu size={18} class="muted"/></div>
+        {#if d.machine}<DeviceDetails {ws}/>{/if}
         <dl><dt>System</dt><dd>{h.os||'Detecting'} · {h.arch}</dd><dt>Graphics</dt><dd>{h.gpu.join(', ')||'Not reported'}</dd>
           {#if linux}
             <dt>Host memory free</dt><dd>{size(linux.host_free_mib*mib)} of {size(linux.host_total_mib*mib)}</dd>
@@ -336,7 +379,7 @@
               </dd>
             {/if}
           {/if}
-          <dt>GPU use</dt><dd>{h.gpu_pct===null?'—':h.gpu_pct+'%'}</dd>
+          <dt>GPU use</dt><dd>{h.gpu_incomplete?'Incomplete reading':h.gpu_pct===null?'—':h.gpu_pct+'%'}</dd>
           <dt>Weight licenses</dt><dd>{d.model_licenses?.node.join(', ')||'None'}</dd>
           <dt>Power</dt><dd>{h.on_ac===null?'Unknown':h.on_ac?'AC':'Battery'}</dd>
           <dt>Thermal state</dt><dd>{h.hot?'Pressure':h.thermal_pending||!h.total_mib?'Waiting for a reading':h.temperature!==null?h.temperature+' °C':'No sensor reported'}</dd>
@@ -344,6 +387,15 @@
       </section>
       <section class="panel">
         <div class="panel-title"><h2>Peer status</h2><Radio size={17} class="mint"/></div>
+        {#if !d.network && !d.machine?.review_required}
+          <p>Peer sync is off. You can keep working locally. Older and restored profiles can open offline.</p>
+          <details>
+            <summary>How to reconnect peers</summary>
+            <p>When this node is idle, restart its service with the original network settings.
+              For direct peer connections, run <code>kithraild shutdown</code> and then <code>kithraild serve</code> in the same profile.
+              The dashboard remembers that choice. Provider access and downloads have separate controls.</p>
+          </details>
+        {/if}
         {#each Object.entries(d.peers) as [id,p]}
           {@const link=d.links[(ws.project??'')+'/'+p.endpoint]}
           {@const seconds=link?.pulling_since?Math.max(0,d.time-link.pulling_since):0}
@@ -365,6 +417,8 @@
         {:else}<p>No paired devices.</p>{/each}
         {#each Object.values(d.links).filter(l=>l.deferred && l.project===ws.project) as l}
           {@const largest=l.largest_deferred??0}
+          {@const minute=d.physical_limits?.limits.peer_mib_per_minute}
+          {@const room=d.physical_limits?.payload_remaining}
           <p class="amber">{short(l.endpoint)} · {l.deferred} pending {l.deferred===1?'artifact':'artifacts'} ({size(l.deferred_bytes)}).
             {#if !d.sync_mib}
               Artifact transfers are paused on this computer.
@@ -374,6 +428,15 @@
               The encrypted cache needs at least {Math.ceil((d.artifact_bytes+largest)/mib)} MiB of total capacity to receive the largest file.
             {:else if d.cache_disk_allowance!==undefined&&largest>d.cache_disk_allowance}
               Free space on the disk containing this profile. Transfers resume automatically when the disk reserve is safe.
+            {:else if minute!=null&&largest>=minute*mib}
+              The largest artifact and its request need at least {Math.floor(largest/mib)+1} MiB in a single minute.
+              Sync records and other transfers can raise that minimum. This computer allows {minute} MiB across all peers.
+              Review Device budgets in Control center.
+            {:else if d.physical_limits?.payload_clock_hold}
+              A recorded transfer is ahead of this computer’s clock. Check the system date and time.
+            {:else if minute!=null&&room!=null&&largest>room}
+              Waiting for space in this computer’s rolling peer allowance. {size(room)} remains for all peers.
+              Kithrail retries automatically as earlier transfers leave the 60-second window.
             {:else}
               Kithrail will retry on the next sync. Check the sending peer’s limits if this continues.
             {/if}
@@ -393,7 +456,9 @@
         <dl><dt>Active jobs · device</dt><dd>{d.jobs.length} / {limits.slots}</dd>
           {#if limits.provider_slots}
             {#each agentProviders as provider}
-              <dt>{label(provider)} agents</dt><dd>{d.jobs.filter(j=>j.provider===provider).length} / {limits.provider_slots[provider]}</dd>
+              {@const count=d.jobs.filter(j=>j.provider===provider).length}
+              <dt>{label(provider)} agents</dt>
+              <dd>{#if limits.provider_slots[provider]===0}New jobs paused{count?' · '+count+' finishing':''}{:else}{count} / {limits.provider_slots[provider]}{/if}</dd>
             {/each}
           {/if}
           <dt>Idle threshold</dt><dd>{limits.headless?'Headless':idleDuration(limits.idle_seconds)}</dd>
@@ -412,6 +477,13 @@
         </div>
       </section>
       {#key ws.project}<Volunteer {ws}/>{/key}
+      {#key d.device.id}<PublicPickup {ws}/>{/key}
+      {#if d.rewards}<Rewards {ws}/>{/if}
+      {#if d.physical_limits}{#key d.physical_limits.expected}<PhysicalLimits {ws}/>{/key}{/if}
+      {#if d.farm&&(d.assigned||d.farm.grants.length||d.farm.holds.length||d.farm.clock_hold)}
+        {#key ws.project+':'+d.spec_hash}<FarmControls {ws}/>{/key}
+      {/if}
+      {#key d.device.id+':'+ws.project+':'+(view?.epoch??0)}<Supervision {ws}/>{/key}
       {#if view&&policy}
         <section class="panel">
           <div class="panel-title"><h2>Project permissions</h2>{#if ws.owner}<button onclick={()=>ws.open('invite')}><UserRoundPlus size={15}/>Invite</button>{/if}</div>

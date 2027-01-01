@@ -17,9 +17,10 @@
   let d=$derived(ws.data!);
   let view=$derived(ws.view);
   let task=$derived(view?.tasks[id]);
+  let revisionProblem=$derived(task&&d.states[id]!=='superseded'?d.goal_status?.[task.objective]?.problem:undefined);
   let resume=$derived(d.resumptions?.[id]);
   let affected=$derived.by(()=>{
-    if(!task?.accepted)return [];
+    if(!task)return [];
     const found=new Set([id]);
     const revision=ws.tasks.filter(t=>t.objective===task?.objective&&t.revision===task?.revision);
     for(const key of found){
@@ -27,7 +28,8 @@
     }
     return revision.filter(t=>t.id!==id&&!t.cancelled&&found.has(t.id));
   });
-  let reviewQueue=$derived(d.review_queue?.[id]);
+  let inactive=$derived(ws.reviews.inactive.get(id));
+  let reviewQueue=$derived(inactive?undefined:d.review_queue?.[id]);
   let retryHold=$state('');
   const initial=untrack(()=>ws.view?.tasks[id]);
   const round=initial?.round;
@@ -227,7 +229,10 @@
     {/if}
     <div class="row"><button onclick={()=>ws.chat({task:id})}><MessageCircle size={15}/>Discussion</button><button onclick={()=>ws.chat({assistance:id})}><LifeBuoy size={15}/>Request help</button></div>
     {#if changed&&ws.manage}<div role="alert" class="hint amber">This task changed. Reopen its details before sending guidance or changing its status.</div>{/if}
-    {#if task.question&&!task.cancelled}
+    {#if ws.cancelledDependencies.has(id)||revisionProblem||d.states[id]==='cancelled'}
+      <div class="hint amber">{revisionProblem??(task.cancelled?'This task was cancelled. Revise the objective to replace it.':'A prerequisite was cancelled. Revise the objective to update the plan.')}</div>
+      {#if ws.manage}<button onclick={()=>ws.open('steer',task!.objective)}>Revise objective</button>{/if}
+    {:else if task.question&&d.states[id]==='blocked'}
       <div class="hint amber">{task.question}</div>
       {#if ws.manage}
         <small>Sending an answer starts a fresh round. Writers and reviewers receive your answer without this question. Give a short, specific instruction. Use Revise if the objective itself has changed.</small>
@@ -243,8 +248,17 @@
       <label>Reason to reopen<textarea rows="2" bind:value={text}></textarea></label>
       <button disabled={changed||!text.trim()||ws.working} onclick={()=>ws.act('reopen',{project,task:id,round,accepted:initial?.accepted,reason:text},'Task reopened')}>Reopen task</button>
     {/if}
-    {#if ws.manage&&!task.cancelled&&!task.accepted&&d.states[id]!=='superseded'}
-      {#if confirm}<div class="hint amber">This closes the task and interrupts its active work.</div>{/if}
+    {#if ws.manage&&!revisionProblem&&!task.cancelled&&!task.accepted&&d.states[id]!=='superseded'}
+      {#if confirm}
+        <div class="hint amber">
+          This closes the task and interrupts its active work.
+          {#if view?.goals?.[task.objective]?.target}
+            The whole objective will pause until you revise it.
+          {:else if affected.length}
+            {affected.length} dependent {affected.length===1?'task will be blocked':'tasks will be blocked'} until you revise the objective.
+          {/if}
+        </div>
+      {/if}
       <button class="danger" disabled={changed||ws.working} onclick={()=>{if(confirm)void ws.act('cancel',{project,task:id,round},'Task cancelled');else confirm=true;}}>{confirm?'Confirm cancellation':'Cancel task'}</button>
     {/if}
   </div>
@@ -256,14 +270,16 @@
   <div class="stack">
     <div class="row"><Badge value={d.gates[id]} text={d.gates[id]==='published'&&!candidate.changes.length?'Accepted':undefined}/><Badge value={candidate.risk}/><span class="space"></span><small>{elapsed(candidate.created,d.time)}</small></div>
     <h3>{view?.tasks[candidate.task]?.work.title}</h3>
-    {#if candidate.invalidated_by}
+    {#if inactive}
+      <div class="hint amber">{inactive} The recorded checks and votes are available for comparison.</div>
+    {:else if candidate.invalidated_by}
       <div class="hint amber">This result belongs to an earlier round. {candidate.invalidated_by===candidate.task?'The task was reopened.':'A prerequisite was reopened.'} Its evidence is retained for comparison.</div>
       <button class="text-btn" onclick={()=>ws.open('task',candidate!.invalidated_by!)}>View reopened work<ChevronRight size={14}/></button>
     {:else if candidate.reopened}
       <div class="hint amber">The team reopened this accepted change. Previous approvals no longer apply.</div>
     {/if}
     {#if candidate.rebased_from}
-      <div class="hint">Another change landed first. The edited files were unchanged on the new base. This candidate needs its own checks and independent reviews.</div>
+      <div class="hint">Another change landed first. The edited files were unchanged on the new base.{#if !inactive} This candidate needs its own checks and independent reviews.{/if}</div>
       <button class="text-btn" onclick={()=>ws.open('review',candidate!.rebased_from!)}>Previous candidate · {short(candidate.rebased_from)}<ChevronRight size={14}/></button>
     {:else if d.gates[id]==='stale'&&!candidate.invalidated_by&&!candidate.reopened}
       <div class="hint amber">The project inputs or policy changed. This candidate remains available for comparison. Its reviews cannot authorize a new revision.</div>
@@ -321,9 +337,9 @@
       {#each candidate.checks as c}
         <div class="line info"><span>{c.check}</span><Badge value={c.passed?'passed':'failed'}/>{@render artifact(c.proof)}</div>
       {:else}
-        {#if d.validation_queue?.[id]}
+        {#if !inactive&&d.validation_queue?.[id]}
           {@render validationStatus(id)}
-        {:else if d.gates[id]==='tests'}
+        {:else if !inactive&&d.gates[id]==='tests'}
           <p>Waiting for required checks and a trusted validation device.</p>
         {:else}
           <p>No checks recorded for this candidate.</p>
@@ -346,7 +362,13 @@
             <div class="line info"><span>{ws.name(reviewer.agent)}</span>
               <small>{reviewer.reason}{reviewer.retry_at&&reviewer.retry_at>d.time?' · retry in '+(reviewer.retry_at-d.time)+'s':''}</small>
             </div>
-            {#if reviewer.hold}
+            {#if reviewer.review_test_needed}
+              {#if d.model_trials?.retest}
+                <button class="text-btn" onclick={()=>ws.open('trials','retest')}>Open private review tests<ChevronRight size={14}/></button>
+              {:else}
+                <small>Try another independent reviewer or check this computer’s model setup.</small>
+              {/if}
+            {:else if reviewer.hold}
               {#if retryHold===reviewer.hold}
                 <p>This model may use more of its authorized allowance. All checks and spending limits still apply.</p>
                 <div class="row">
@@ -395,8 +417,8 @@
         </div>
       {:else}<p>No votes yet. Contributors are excluded from approval.</p>{/each}
     </div>
-    {#if d.gates[id]==='visual'||candidate.visual}<VisualReview {ws} {candidate}/>{/if}
-    {#if !pendingEvidence.length && d.gates[id]==='approved' && d.policy?.publisher===d.device.id && d.enrolled && !view?.spec.publish && candidate.changes.length}
+    {#if (!inactive&&d.gates[id]==='visual')||candidate.visual}<VisualReview {ws} {candidate}/>{/if}
+    {#if !inactive && !pendingEvidence.length && d.gates[id]==='approved' && d.policy?.publisher===d.device.id && d.enrolled && !view?.spec.publish && candidate.changes.length}
       {#if d.example}
         <section class="panel stack">
           <h3>Complete the exercise</h3>
@@ -427,12 +449,14 @@
       <div class="line"><strong>{stage.repo} · #{stage.pr}</strong><code>{stage.merge?'Merged '+short(stage.merge):'Staged '+short(stage.head)}</code></div>
     {/each}
     <div class="row"><button onclick={()=>ws.chat({review:id})}>Discussion</button><button onclick={()=>ws.open('task',candidate!.task)}>View task</button>
-      {#if ws.owner&&d.gates[id]==='permission'&&!pendingEvidence.length}<button class="primary" disabled={!report} onclick={()=>ws.open('permit',id)}>Authorize…</button>{/if}
+      {#if !inactive&&ws.owner&&d.gates[id]==='permission'&&!pendingEvidence.length}<button class="primary" disabled={!report} onclick={()=>ws.open('permit',id)}>Authorize…</button>{/if}
     </div>
   </div>
-{:else if kind==='permit'&&candidate}
+{:else if kind==='permit'&&candidate&&ws.owner&&d.gates[id]==='permission'&&!inactive&&!pendingEvidence.length}
   <p>Authorize this specific reserved candidate for integration under the current policy.</p><code>{id}</code>
   <div class="modal-actions"><button onclick={()=>ws.close()}>Cancel</button><button class="primary" disabled={ws.working} onclick={()=>ws.act('permit',{project,candidate:id},'Authorization recorded')}>Authorize candidate</button></div>
+{:else if kind==='permit'}
+  <p class="hint amber">{inactive??'Authorization is no longer available. Review the current task and evidence.'}</p>
 {:else if kind==='evidence'}
   <div class="stack"><div class="line"><button class="text-btn mono" onclick={()=>ws.copy(id)}><Copy size={14}/>{short(id)} · Copy hash</button>
     <button disabled={ws.saving} onclick={()=>ws.save({kind:'artifact',project,object:id})}><Download size={14}/>Save artifact…</button>

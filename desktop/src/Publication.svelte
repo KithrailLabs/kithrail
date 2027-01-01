@@ -18,7 +18,17 @@
       <div>
         <strong>{journal.stale?'Publication needs reconciliation':journal.merged?'Partial publication':'Publication in progress'}</strong>
         <p>{journal.staged} of {journal.repositories} pull requests staged · {journal.merged} merges recorded</p>
-        {#if journal.stale}<p>The policy or task changed. Check the live branch tips and reconcile this result before publishing another change.</p>{/if}
+        {#if journal.stale}
+          <p>This change no longer qualifies for publication. Check every pull request and branch tip before publishing more work. Canceling a task leaves existing pull requests and merges in place.</p>
+          {#if ws.owner||info.designated_here}
+            <p>Pause the project and resolve open pull requests. Record any merged revisions in the project specification and run the checks again.</p>
+            {#if info.paused}
+              <button class="text-btn" onclick={()=>ws.open('edit')}>Review project specification<ArrowUpRight size={14}/></button>
+            {/if}
+          {:else}
+            <p>The owner or designated publisher must reconcile the project specification.</p>
+          {/if}
+        {/if}
         <button class="text-btn" onclick={()=>ws.open('review',journal.id)}>View publication evidence<ArrowUpRight size={14}/></button>
       </div>
     </div>

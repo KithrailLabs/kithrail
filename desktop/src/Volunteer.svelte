@@ -5,7 +5,7 @@
   let {ws}:Desk=$props();
   let d=$derived(ws.data!);
   let offer=$derived(d.volunteer);
-  let blocked=$derived(evaluationBlock(d));
+  let blocked=$derived(ws.connectionError?'Reconnect to this computer before offering idle compute.':evaluationBlock(d));
   let history=$derived(offer?.summary);
   let minutes=$state(60);
   let cores=$state(1);
@@ -19,11 +19,12 @@
   const mib=1048576;
   function inspect(e:SubmitEvent) {
     e.preventDefault();
+    if(blocked)return;
     preview=undefined;
     void ws.act<ComputePreview>('preview_compute',{request:{project:ws.project,minutes,cores,review:local&&review}},'',r=>preview=r);
   }
   function start() {
-    if(!current||!preview)return;
+    if(blocked||!current||!preview)return;
     void ws.act('offer_compute',{request:preview.request,approval:preview.approval},'Idle compute offered',()=>preview=undefined);
   }
 </script>

@@ -3,6 +3,7 @@
   import {ShieldCheck} from '@lucide/svelte';
   import LicenseOptions from './LicenseOptions.svelte';
   import type {Desk} from './workspace.svelte';
+  import {projectRevisionNotice} from './client';
   let {ws}:Desk=$props();
   const data=untrack(()=>ws.data!);
   const policy=data.model_licenses;
@@ -52,7 +53,8 @@
     <p class="amber">This blocks {affected.length} connected {affected.length===1?'model':'models'} and interrupts affected work. Files stay on this computer.</p>
   {/if}
   {#if project}
-    <p>A change creates a project revision. Review each computer’s access before resuming project work.</p>
+    {#if !policy.explicit}<p>Saving the default list makes it an explicit project rule and creates a revision.</p>{/if}
+    <p>{projectRevisionNotice(ws.data!)}</p>
   {/if}
   {#if stale}<p role="alert" class="amber">The policy changed. Reopen this panel to review the latest version.</p>{/if}
   <div class="modal-actions">

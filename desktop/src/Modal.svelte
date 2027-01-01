@@ -1,9 +1,10 @@
 <script lang="ts">
   import {onMount,untrack} from 'svelte';
-  import {X, TriangleAlert, CheckCircle2, LoaderCircle} from '@lucide/svelte';
+  import {X, TriangleAlert, CheckCircle2, CircleStop, LoaderCircle} from '@lucide/svelte';
   import type {Desk} from './workspace.svelte';
   import type {Dialog} from './client';
   import ProjectForms from './ProjectForms.svelte';
+  import Recap from './Recap.svelte';
   import Cargo from './Cargo.svelte';
   import Relocation from './Relocation.svelte';
   import ShareInputs from './ShareInputs.svelte';
@@ -29,11 +30,20 @@
     providers:'Project providers',allocation:'Project focus',licenses:'Model licenses',trials:'Local model discovery',ollama:'Ollama models',guide:'Setup guide',relocate:'Review installation change',revisions:'Compare local commits',cargo:'Offline Rust dependencies',
     create:'Create project',join:'Join project',invite:'Invite a device',setup:'Set up this computer',provider:'Connect a provider',objective:'New objective',
     steer:'Revise objective',plan:'Define tasks',task:'Task details',agent:'Agent profile',note:'Record decision',
-    search:'Search workspace',attention:'Attention queue',review:'Candidate review',evidence:'Evidence',settings:'Contribution limits',
+    search:'Search workspace',attention:'Attention queue',recap:'Catch up across projects',review:'Candidate review',evidence:'Evidence',settings:'Contribution limits',
     identity:'Device identity',edit:'Edit project specification',pair:'Pair a peer',revoke:'Revoke device access',detach:'Withdraw local access',share:'Share project inputs',
     account:'Account history',ticket:'Connection ticket',portrait:'Character creator',memory:'Decision record',permit:'Authorize candidate',pause:'All owned projects',announce:'Announce to all owned projects'
   };
   let box:HTMLDialogElement;
+  // showModal makes the application toolbar inert. Keep the daemon stop
+  // reachable even when a provider call has locked the editor.
+  let stopConfirmed=$state<boolean>();
+  $effect(()=>{if(!ws.working)stopConfirmed=undefined;});
+  async function stopLocal(){
+    stopConfirmed=undefined;
+    const result=await ws.stop();
+    if(ws.working)stopConfirmed=result;
+  }
   onMount(()=>{
     box.showModal();
     const first=box.querySelector<HTMLInputElement>('input:not([type="checkbox"]):not([type="radio"]),textarea');
@@ -42,6 +52,7 @@
       section.focus({preventScroll:true});
       section.scrollIntoView({block:'start'});
     }else if(first&&!first.readOnly)first.focus();
+    else box.querySelector<HTMLButtonElement>('.modal-top .icon')?.focus();
     return ()=>box.close();
   });
 </script>
@@ -49,7 +60,15 @@
   oncancel={e=>{e.preventDefault();if(!ws.working)ws.close();}}
   onclick={e=>{if(e.target===box&&!ws.working)ws.close();}}>
   <div class="modal">
-    <div class="modal-top"><h2 id="dialog-title">{titles[kind]}</h2><button class="icon" aria-label="Close" disabled={ws.working} onclick={()=>ws.close()}><X size={18}/></button></div>
+    <div class="modal-top">
+      <h2 id="dialog-title">{titles[kind]}</h2>
+      <div class="row">
+        {#if ws.working||ws.stopping||ws.data?.installation||ws.data?.jobs.length||ws.data?.contribution.enabled}
+          <button type="button" class="small-btn danger" title="Cancel jobs and disable local contributions" disabled={ws.stopping} onclick={stopLocal}><CircleStop size={15}/>Stop local</button>
+        {/if}
+        <button class="icon" aria-label="Close" disabled={ws.working} onclick={()=>ws.close()}><X size={18}/></button>
+      </div>
+    </div>
     <div class="modal-body">
       {#if ['create','edit','objective','steer','plan','note'].includes(kind)}<ProjectForms {ws}/>
       {:else if kind==='setup'&&!setupReady}
@@ -83,11 +102,15 @@
         {:catch}
           <p role="alert">Provider setup could not load. Close this dialog and reopen the dashboard.</p>
         {/await}
+      {:else if kind==='recap'}<Recap {ws}/>
       {:else if kind==='search'}<Search {ws} compact/>
       {:else if kind==='agent'||kind==='portrait'}<Character {ws}/>
       {:else}<Details {ws}/>{/if}
     </div>
-    {#if ws.working && !(['setup','cargo','share','ollama'].includes(kind) && ws.data?.installation)}<div class="dialog-feedback" role="status"><LoaderCircle class="spinner" size={16}/>Applying changes…{#if kind==='setup'}<span class="space"></span><button class="small-btn danger" onclick={()=>ws.stop()}>Stop local</button>{/if}</div>
+    {#if ws.stopping}<div class="dialog-feedback" role="status"><LoaderCircle class="spinner" size={16}/>Stopping local work…</div>
+    {:else if ws.working && stopConfirmed===false}<div class="dialog-feedback error" role="alert"><TriangleAlert size={16}/>Could not confirm the local stop. Retry or check the daemon.</div>
+    {:else if ws.working && stopConfirmed}<div class="dialog-feedback mint" role="status"><CheckCircle2 size={16}/>Local work stopped. Waiting for the open request.</div>
+    {:else if ws.working && !(['setup','cargo','share','ollama'].includes(kind) && ws.data?.installation)}<div class="dialog-feedback" role="status"><LoaderCircle class="spinner" size={16}/>Applying changes…</div>
     {:else if ws.issue}<div class="dialog-feedback error" role="alert"><TriangleAlert size={16}/>{ws.issue}</div>
     {:else if ws.notice}<div class="dialog-feedback mint" role="status"><CheckCircle2 size={16}/>{ws.notice}</div>{/if}
   </div>

@@ -9,16 +9,24 @@ export type SubscriptionLimits = {
   authenticated:boolean; included:boolean; credit_fallback?:boolean; primary:number|null; secondary:number|null;
   resets_at:number|null; secondary_resets_at:number|null;
   primary_minutes:number|null; secondary_minutes:number|null;
+  additional?:{used:number;resets_at:number|null;minutes:number|null}[];
+};
+export type ClaudeWindow = {
+  scope:'account'|'five_hour'|'seven_day'|'seven_day_opus'|'seven_day_sonnet';
+  state:'allowed'|'warning'|'rejected'|'overage';
+  at:number; used:number|null; resets_at:number|null;
+  active:boolean; clock_valid:boolean; routine:boolean; directed:boolean;
 };
 export type AccountUsage = {
+  claude_windows?:ClaudeWindow[];
   tokens:TokenTotals;
   subscription:{at:number;status:SubscriptionLimits}|null;
   fresh:boolean; routine:boolean; directed:boolean;
 };
-export type Page = 'Organization' | 'Projects' | 'Workforce' | 'Task board' | 'Communications'
+export type Page = 'Overview' | 'Organization' | 'Projects' | 'Workforce' | 'Task board' | 'Communications'
   | 'Reviews' | 'Intelligence' | 'Resources' | 'Memory' | 'Control center';
 export type Dialog = 'trials' | 'providers' | 'allocation' | 'licenses' | 'ollama' | 'guide' | 'relocate' | 'revisions' | 'cargo' | 'create' | 'join' | 'invite' | 'setup' | 'objective' | 'steer' | 'plan'
-  | 'task' | 'agent' | 'note' | 'search' | 'attention' | 'review' | 'evidence' | 'settings'
+  | 'task' | 'agent' | 'note' | 'search' | 'attention' | 'recap' | 'review' | 'evidence' | 'settings'
   | 'identity' | 'edit' | 'pair' | 'revoke' | 'provider' | 'detach' | 'share' | 'ticket' | 'portrait' | 'memory' | 'permit' | 'pause' | 'account' | 'announce';
 export type Role = 'owner' | 'maintainer' | 'contributor' | 'executor';
 export interface Device {id:string; encryption:string; endpoint:string}
@@ -40,12 +48,15 @@ export interface WorkerRoles {
 export interface TeamCoverage {
   enrolled:boolean;validation:boolean;visual_checks:boolean;
   operator_reviews?:boolean;operator_missing?:boolean;
-  pending:number;restricted:number;delayed:number;unfunded:number;
-  general:WorkerRoles;directed:WorkerRoles
+  pending:number;restricted:number;delayed:number;unfunded:number;provider_paused?:number;
+  review_test_needed?:number;
+  general:WorkerRoles;directed:WorkerRoles;local_models?:WorkerRoles
 }
 export interface Project {
-  id:string;name:string;pending:number;tasks:number;done:number;paused:boolean;role:Role;coverage?:TeamCoverage
+  id:string;name:string;spec_ready?:boolean;pending:number;tasks:number;done:number;paused:boolean;role:Role;coverage?:TeamCoverage
 }
+// Older daemons only report the number of pending events.
+export const projectSyncing=(p:Project)=>!!p.pending||p.spec_ready===false;
 export interface Checkout {
   name:string;remote:string;branch:string;revision:string;entries:string[];omitted:boolean
 }
@@ -74,7 +85,7 @@ export interface Avatar {
   version:number;face:number;hair:number;eyes:number;expression:number;outfit:number;
   accessory:number;skin:number;hair_color:number;eye_color:number;accent:number
 }
-export interface Profile {name:string;presentation:string;avatar:Avatar}
+export interface Profile {name:string;presentation:string;avatar:Avatar;personality?:string}
 // Mirror the Rust name check for immediate feedback. Saved profiles are
 // always validated by the node, including edits made outside the dashboard.
 export function fullName(value:string):boolean {
@@ -108,6 +119,7 @@ export function focusLabel(policy:ProjectMode) {
   return policy.mode==='full'?'Full focus':policy.mode==='weighted'?'Weighted':'Dynamic';
 }
 export type GoalComparison='at_most'|'at_least';
+export type SubscriptionHold={reason:string;reservations:MapOf<string>};
 export type GoalPolicy={persistent:boolean;target?:{check:string;comparison:GoalComparison;value:string;recipe:string}};
 export type GoalStatus={
   phase:string;problem:string|null;completed:number;tasks:number;continuations:number;
@@ -120,21 +132,38 @@ export function resumeLabel(d:Snapshot,id:string) {
   return saved.correction?'Ready to correct':'Ready to resume';
 }
 export type IssueSelection = 'labelled'|'collaborators'|'open';
+export type SkippedIssue =
+  {reason:'unavailable'|'unverified'|'filtered'|'duplicate'} |
+  {reason:'too_long'|'invalid_text'|'reserved';number:number};
 export type WorkOrigin = {kind:'github';issue:{remote:string;repository_id:string;number:number;issue_id:string}}|
   {kind:'review';candidate:string;reviewer:string};
+export type IssueHold = 'reward'|'funded';
 export interface IntakeSettings {
   issues:{remote:string;repository_id:string;selection:IssueSelection}|null;
   limit:number;follow_ups:boolean;
 }
 export interface IntakeStatus {
+  capacity?:{available:number;retry_at:number}|null;
   dismissible?:string[];
   active:boolean;publisher:boolean;hold:string|null;revision:string|null;settings:IntakeSettings|null;
   issues:number;follow_ups:number;
-  cursor:null|{last:number;next:number;page:number;scanned:number;admitted:number;problem:string|null};
+  cursor:null|{issue_hold?:IssueHold;last:number;next:number;page:number;scanned:number;admitted:number;skipped?:SkippedIssue[];problem:string|null};
 }
+export type RenewalPhase='disabled'|'changed'|'expired'|'exhausted'|'paused'|'waiting_for_first'|'awaiting_delivery'|'cooling_down'|'busy'|'ready';
+export interface RenewalTerms {count:number;hours:number;cooldown_hours:number}
+export interface MaintenanceStatus {
+  project:string;scope:string;can_manage:boolean;local_enabled:boolean;attempted:boolean;
+  alternate?:boolean;
+  subscription_hold?:SubscriptionHold|null;
+  outcome?:{at:number;outcome:string;message:string}|null;
+  progress:{phase:RenewalPhase;remaining:number;expires:number|null;earliest:number|null;predecessor:string|null};
+  window:{revision:string;direction:string;epoch:number;started:number;terms:RenewalTerms|null;used:number}|null;
+}
+export interface RenewalPreview {project:string;scope:string;terms:RenewalTerms;approval:string}
 export interface IntakePreview {
   project:string;spec:string;approval:string;scope:IntakeSettings;
-  scanned?:number;eligible?:{number:number;title:string}[];more?:boolean;
+  issue_hold?:IssueHold;device?:string;revision?:string|null;
+  scanned?:number;eligible?:{number:number;title:string}[];skipped?:SkippedIssue[];more?:boolean;
 }
 export interface Objective {id:string;title:string;priority:string;revision:number;created:number;planned:boolean}
 export interface Task {
@@ -181,9 +210,11 @@ export interface Contribution {
   idle_benchmarks?:number
 }
 export interface View {
+  retired_agents?:MapOf<string>;
   project:string;spec:Spec;paused:boolean;project_paused:boolean;organization_paused:boolean;epoch:number;snapshot:{manifest:string;bytes:number}|null;
   goals?:MapOf<GoalPolicy>;continuations?:string[];
   origins?:MapOf<WorkOrigin>;
+  maintenance?:MapOf<{agent:string;note:string;renewal?:{grant:string;predecessor:string;number:number}}>;
   dismissed?:string[];
   objectives:MapOf<Objective>;tasks:MapOf<Task>;attempts:MapOf<Attempt>;candidates:MapOf<Candidate>;
   agents:MapOf<Agent>;knowledge:MapOf<Note>;note_order?:string[];messages:Message[];conflicts:MapOf<string>
@@ -191,7 +222,7 @@ export interface View {
 export interface CargoLayer{id:string;locks:string[];count:number;bytes:number;created:number}
 export interface RegistryPlan{
   choices:string[];installed:CargoLayer|null;id?:string;cached?:number;
-  plan?:{locks:MapOf<string>;packages:{name:string;version:string;checksum:string}[]}
+  plan?:{locks:MapOf<string>;roots?:MapOf<string[]>;packages:{name:string;version:string;checksum:string}[]}
 }
 export interface LicensePolicy {
   supported:string[];defaults:string[];node:string[];project:string[]|null;effective:string[];
@@ -229,6 +260,9 @@ export function reviewPublication(project:string,state:string,action:PublisherAc
 }
 export interface Rating {score:number;observations:number;calls:number}
 export type Fit=Record<'classify'|'plan'|'implement'|'review'|'assist'|'discover'|'geometry',Rating>;
+export interface ReviewPath {
+  eligible:number;required:number;groups:boolean;validator:boolean;families:boolean;adjusted:boolean;
+}
 export function strengths(fit:Fit|undefined,documents:boolean){
   const labels:Record<keyof Fit,string>={classify:'Classification',plan:'Planning',implement:documents?'Writing':'Implementation',review:'Review',assist:'Assistance',discover:'Discovery',geometry:'3D geometry'};
   if(!fit)return [];
@@ -242,8 +276,25 @@ export const trialSkill={
   assist:'Assistance',review:'Change review',geometry:'3D geometry'
 };
 export type SkillTrial=keyof typeof trialSkill;
+export type StudyMode='volunteer'|'reward';
+export type StudyStatus={state:'none'}|{
+  state:'waiting'|'running'|'interrupted'|'ready'|'blocked'|'withdrawn_or_superseded';
+  project:string;objective:string;challenge:string;mode:StudyMode;
+  key:{weights:string;manifest:string;suite:string;skill:SkillTrial};
+  approved_at:number;expires_at:number;max_download:number;object:string|null;
+  reason?:string|null;last_result?:string;retry_after?:number;
+};
+export type StudyAction=
+  | {action:'authorize';project:string;objective:string;mode:StudyMode}
+  | {action:'cancel';project:string;challenge:string}
+  | {action:'export';project:string;challenge:string;acknowledge_private:true};
+export const studyStatus=(project:string)=>invoke<StudyStatus>('model_study',{action:{action:'status',project}});
+export const manageStudy=(action:StudyAction)=>invoke<object|null>('model_study',{action});
 export interface LocalTeam {
   held?:Record<string,string>;
+  review_gap?:{missing:number;extra_disk_mib:number|null}|null;
+  available_memory_mib?:number|null;
+  extra_memory_mib?:number|null;
   picks:{model:string;strength:SkillTrial;cached:boolean;bytes:number;ram_mib:number;history:number;reason:string}[];
   download_bytes:number;peers:number;reviewers:number;peer_strengths:SkillTrial[];memory_mib:number;problem:string|null;
 }
@@ -271,7 +322,27 @@ export interface TrialTerms {
   file:string;sha256:string;bytes:number;
   chain:{repository:string;revision:string;file:string;license:string;sha256:string;text:string;bases:string[]}[];
 }
+export interface LocalRetest {
+  expected:string;
+  mode:'manual';
+  require_review_test?:boolean;
+  require_code_review?:boolean;
+  idle_seconds:number|null;
+  waiting_for:string|null;
+  blocked:string|null;
+  busy:boolean;
+  models:{binding:string;model:string;weights:string;threads:number;license:string;
+    held:boolean;scores:Partial<Record<SkillTrial,TrialScore>>;
+    review?:{qualified:boolean;reason:string;next:string;checked_at:number|null};
+    review_granted?:boolean;review_permitted?:boolean;implementation_granted?:boolean;
+    warning?:{suite:string;score:TrialScore;observed:number|null;cleared:number|null;
+      conditions:{runtime:string;arch:string;threads:number;license:string}|null}|null}[];
+  last:{binding:string;model:string;weights:string;skill:SkillTrial;
+    stage:'pending'|'running'|'done'|'stopped';requested:number;expires:number;
+    updated:number;message:string;score:TrialScore|null}|null;
+}
 export interface Trials {
+  retest?:LocalRetest;
   policy:TrialPolicy|null;expected:string;blocked:string|null;problem:string|null;stale:boolean;
   reports:TrialReport[];panels:Comparison[];panel_count:number;truncated:boolean;
   history:{
@@ -280,13 +351,62 @@ export interface Trials {
       licenses:[string,string,string][];incumbent:number;score:TrialScore|null;retained:boolean}[];
   };
 }
+export interface WalletStatement {
+  source:string; network:string; block:string; height:number; state_root:string;
+  chain_time:number; observed_at:number; stale:boolean;
+  nonce:string; balance_wei:string; claimed_wei:string; available_wei:string|null;
+  credits:{earned_wei:string; agents:{agent:string; earned_wei:string; available_wei:string}[]}|null;
+}
+export interface RewardStatus {
+  contract_wallet?:boolean;
+  statement?:WalletStatement|null;
+  pool_statement?:{
+    height:number; block:string; observed_at:number; expires_at:number; stale:boolean;
+    tickets:number; excluded:number; claimed_wei:string; outstanding_wei:string;
+  }|null;
+  state:'unanswered' | 'disabled' | 'enabled' | 'pending' | 'paired' | 'unavailable';
+  address?:string;chain_id?:number;since?:number;assignments?:number;expires_at?:number;
+  local_grants?:{project:string;device:boolean;agents:string[];scheduler:boolean};
+}
+// A global count, a device grant or an older daemon's status cannot
+// establish that this project has an authorized scheduler worker.
+export function projectRewardGrants(data?:Snapshot) {
+  const rewards=data?.rewards;
+  const grants=rewards?.local_grants;
+  if(!data?.view||rewards?.state!=='paired'||!grants||grants.project!==data.view.project)return;
+  const project=data.projects.find(p=>p.id===grants.project);
+  if(!project||project.role==='contributor'||projectSyncing(project))return;
+  return grants;
+}
 export interface Snapshot {
+  sealed_example?:boolean;
+  physical_limits?:{
+    expected:string;can_compute:boolean;charged_ws:number;remaining_ws:number|null;reset:number;
+    payload_bytes:number;payload_remaining:number|null;prepaid_until:number|null;
+    power_clock_hold?:boolean;payload_clock_hold?:boolean;
+    limits:{power:{watts:number;daily_wh:number}|null;peer_mib_per_minute:number|null};
+  };
+  farm?:{
+    clock_hold?:string;
+    active:{id:string;project:string;objective:string;agent:string;mode:string;kind:string;expires_at:number}[];
+    grants:{project:string;signer:string;mode:string;expires_at:number;
+      inbox?:{folder:string;checked_at:number;accepted:number;stopped:number;rejected:number}|null}[];
+    holds:{project:string;objective:string;mode:string;expected?:string|null}[];
+  };
+  lifecycle?:MapOf<{id:string;expected:string;state:'connected'|'paused'|'detached'|'retired';since:number|null;
+    projects:number;backend?:'cpu'|'accelerated';weights?:string;license?:string;quantization?:string|null;
+    retirement?:{at:number;cause:string}|null}>;
+  machine?:{id:string;name:string;review_required:boolean;expected:string;changed_at:number;changes:string[];
+    architecture:string;vendor:string;cpu:string;physical:number|null;logical:number;memory_mib:number;
+    graphics:{vendor:string;model:string;memory_mib:number|null}[]|null;
+    device_signal:boolean;adapter_signal:boolean;track_volume:boolean;storage_signal:boolean};
+  rewards?:RewardStatus;
   local_team?:LocalTeam|null;
   model_trials?:Trials|null;
   fit?:MapOf<Fit>;
   compact:boolean;focus:string|null;passed_checks:MapOf<number>;
   task_guidance?:{task:string;round:number;text:string}|null;
-  cargo?:CargoLayer|null;package_bytes?:number;
+  cargo?:CargoLayer|null;cargo_problem?:string|null;package_bytes?:number;
   diagnostic_wait?:{guest:string|null;graphics:string|null};
   installation?:{kind:'models'|'cargo'|'guest'|'snapshot'|'ollama'|'model_test'|'trial';id:string;project:string;model:string;phase:'godot'|'blender'|'preparing'|'downloading'|'verifying'|'finalizing'|'copying'|'testing';index:number;count:number;received:number;total:number}|null;
   relocation?:{id:string;from:string;to:string;models:string[]}|null;
@@ -296,7 +416,7 @@ export interface Snapshot {
   version:number;revision:number;time:number;earlier_messages:boolean;earlier_notes:boolean;decision_count:number;decision_digest:string|null;decision_limits?:MapOf<DecisionLimit>;restored_at:number|null;device:Device;network:boolean;custom_network?:boolean;loopback_only?:boolean;
   health:{os:string;arch:string;cores:number;cpu_pct:number;total_mib:number;free_mib:number;memory_pressure?:boolean;memory_retry_secs?:number;
     linux_memory?:{host_total_mib:number;host_free_mib:number;limit_mib:number|null;remaining_mib:number|null;some_bp:number|null;full_bp:number|null;unavailable:boolean};
-    idle_secs:number|null;on_ac:boolean|null;hot:boolean;temperature:number|null;thermal_pending?:boolean;gpu:string[];gpu_pct:number|null};
+    idle_secs:number|null;on_ac:boolean|null;hot:boolean;temperature:number|null;thermal_pending?:boolean;gpu:string[];gpu_pct:number|null;gpu_incomplete?:boolean};
   peers:MapOf<{endpoint:string;online:boolean;last_sync:number}>;
   links:MapOf<{endpoint:string;project:string;online:boolean;last_sync:number;pulling_since?:number|null;last_pull_ms?:number|null;reconnects?:number;error:string|null;received:number;deferred:number;deferred_bytes:number;largest_deferred?:number}>;
   publication:null|{
@@ -309,7 +429,10 @@ export interface Snapshot {
   };
   projects:Project[];view:View|null;spec_hash:string|null;policy:{owner:string;publisher:string;grants:MapOf<Grant>;allow_publish:boolean;public_reviews?:{operators:MapOf<string>;excluded:string[]}}|null;
   intake?:IntakeStatus|null;
+  maintenance?:MaintenanceStatus|null;
   goal_status?:MapOf<GoalStatus>;
+  cancelled_dependencies?:string[];
+  subscription_holds?:{planning:MapOf<SubscriptionHold>;introductions:MapOf<SubscriptionHold>};
   resumptions?:MapOf<{attempt:string;used:number;limit:number;correction:boolean;next_step:string|null}>;
   active_attempts:MapOf<string>;preferred_candidates:MapOf<string>;
   states:MapOf<string>;gates:MapOf<string>;experience:MapOf<{personal:MapOf<number>;version:MapOf<number>;family:MapOf<number>}>;
@@ -317,8 +440,8 @@ export interface Snapshot {
   suggested_objective?:string|null;
   validation_queue?:MapOf<{reason:string;needs_another_device:boolean;remote:number;remote_online:number}>;
   review_queue:MapOf<{remaining:number;eligible:number;remote:number;remote_online:number;need_family:boolean;split:boolean;
-    local:{agent:string;reason:string;retry_at:number|null;hold?:string|null}[]}>;
-  metrics:MapOf<number>;waiting:MapOf<string[]>;bids:{task:string;agent:string;score:number;probability:number;exploring:boolean;continuing?:boolean;edit_evidence?:{correction:boolean;exact:number};estimated_tokens:number;estimated_seconds:number;first_pass:number;review_effort:number;funding:{route:'local'|'included'|'metered';scarcity:number}}[];
+    local:{agent:string;reason:string;retry_at:number|null;hold?:string|null;review_test_needed?:boolean}[]}>;
+  metrics:MapOf<number>;waiting:MapOf<string[]>;bids:{task:string;agent:string;score:number;probability:number;exploring:boolean;continuing?:boolean;review_path?:ReviewPath;edit_evidence?:{correction:boolean;exact:number};estimated_tokens:number;estimated_seconds:number;first_pass:number;review_effort:number;funding:{route:'local'|'included'|'metered';scarcity:number}}[];
   model_usage:{agent:string;model:string;provider:string;activity:string;calls:number;failures:number;interruptions:number;
     outcomes?:{kind:'implementation'|'review';successful:number;assessed:number;per_100_calls:number|null;tokens_per_success:number|null};
     input:number;output:number;unreported:number;millis:number;peak_mib:number;updated:number}[];
@@ -326,13 +449,13 @@ export interface Snapshot {
   jobs:{key:string;project:string;task:string|null;agent:string|null;started:number;label:string;provider?:string|null;
     reserved?:{memory_mib:number;disk_mib:number}|null;
     operation?:{kind:string;review?:boolean;objective?:string;candidate?:string;attempt?:string};
-    progress?:{phase?:string|null;step?:string|null;transfer?:{limit:number;used:number;source_files:number;source_bytes:number;last_transfer:number|null}|null;turns:number;response_bytes:number;usage:{tools:number;input:number;output:number;millis:number;peak_mib:number}}|null}[];
+    progress?:{phase?:string|null;step?:string|null;cpu_threads?:number|null;first_text_ms?:number|null;transfer?:{limit:number;used:number;source_files:number;source_bytes:number;last_transfer:number|null}|null;turns:number;response_bytes:number;usage:{tools:number;input:number;output:number;millis:number;peak_mib:number}}|null}[];
   history:{time:number;id:string;author:string;epoch:number;sequence:number;summary:string}[];
   activity:{time:number;project:string;message:string;error:boolean}[];
   account_usage?:MapOf<AccountUsage>;
   accounts:MapOf<{capacity:number;spent:number;reserve_percent:number;emergency_percent:number;outstanding:MapOf<Exposure>;batch?:MeteredBatch;
     cap_micros:number;billed_micros:number;reset:number|null;estimated:boolean}>;
-  bindings:{id:string;agent:string;registered?:boolean;personal_blocked?:boolean;provider:string;model:string;review_benchmark?:ReviewBenchmark|null;edit_benchmark?:EditBenchmark|null;retry_at?:number|null;retry_threads?:number|null;load_ms?:number|null;gpu:boolean;benchmark:{conditions?:BenchmarkConditions;at:number;load_ms:number;peak_mib:number;millis:number;generated:number;passed:string[];failed:string[]}|null;disabled:boolean;budget:boolean;funding_hold?:string|null;directed_budget?:boolean;skills:string[];projects:string[];account:string|null}[];
+  bindings:{id:string;agent:string;registered?:boolean;personal_blocked?:boolean;provider:string;model:string;review_benchmark?:ReviewBenchmark|null;edit_benchmark?:EditBenchmark|null;retry_at?:number|null;connect_retry_at?:number|null;retry_threads?:number|null;load_ms?:number|null;gpu:boolean;accelerator_hold?:string|null;benchmark:{conditions?:BenchmarkConditions;at:number;load_ms:number;peak_mib:number;millis:number;generated:number;passed:string[];failed:string[]}|null;disabled:boolean;budget:boolean;funding_hold?:string|null;directed_budget?:boolean;skills:string[];projects:string[];account:string|null}[];
   idle_test_status?:{starts:number;next_slot:number|null}
   local_backend:'cpu'|'metal'|'cuda';contribution:Contribution;resource_limits:ResourceLimits;limits_hash:string;assigned:boolean;enrolled:boolean;shared_sources?:boolean;replicated_input:boolean;example:boolean;validation:boolean;blocked:string|null;automatic_guest_blocked?:string|null;disk_bytes:number;cache_mib:number;artifact_bytes:number;cache_disk_allowance?:number;sync_mib:number;missing:string[];
   catalog:LocalModel[];
@@ -348,6 +471,45 @@ export interface Snapshot {
   baseline_key?:string|null;
   baseline:{spec:string;epoch:number;phase?:string|null;transfer?:{used:number;limit:number}|null;sources?:{layered:boolean;requested:number;files:number;transferred:number;bytes:number}|null;passed:boolean;started:number;finished:number;failure:string|null;checks:{name:string;status:number;millis:number;passed:boolean;output:string;problem:string|null;transfer_bytes?:number|null}[]}|null;
   vm:{limits:GuestLimits;free_mib:number|null;compatible:boolean}|null
+}
+
+// Jobs span all projects visible on this computer. Claims and peer reports
+// belong to the selected project. Keep activity elsewhere anonymous here.
+export function workerActivity(d:Snapshot,id:string,agent:Agent,claim?:Attempt){
+  const state=d.view?.retired_agents?.[id]?'retired':d.lifecycle?.[id]?.state;
+  if(state==='retired'||state==='paused')return {value:state};
+  const job=d.jobs.find(j=>j.agent===id&&j.project===d.view?.project);
+  const peer=d.peer_work?.find(j=>j.agent===id);
+  if(job||claim||peer)return {value:'running',text:job?.label??peer?.label,
+    task:claim?.task??job?.task??peer?.task,objective:job?.operation?.objective??peer?.objective};
+  if(agent.node===d.device.id&&d.jobs.some(j=>j.agent===id))
+    return {value:'running',text:'Working on another project'};
+  return {value:agent.node!==d.device.id&&!d.peers[agent.node]?.online?'offline':'idle',
+    text:agent.capabilities.length?undefined:'Profile only'};
+}
+
+// Registration and remaining allowance survive changes to project access.
+// These reasons only explain the current snapshot. Dispatch still checks grants.
+export function modelAccessHold(d:Snapshot,b:Snapshot['bindings'][number]){
+  const view=d.view;
+  if(!view||b.disabled||!b.projects.includes(view.project))return;
+  if(!view.spec.allowed_providers.includes(b.provider))return {
+    label:'Provider not allowed',
+    detail:'This project no longer allows this provider. Withdraw this model under Projects → Local access before setting up the environment again. Other projects keep their access.'
+  };
+  if(b.personal_blocked)return {label:'Personal projects only',detail:'This subscription requires a project with just its owner’s device.'};
+  const reason=b.provider==='local'&&d.model_licenses?.blocked[b.model];
+  if(reason)return {label:'License blocked',detail:reason};
+  if(!d.enrolled)return {label:'Review project access',detail:null};
+  if(b.accelerator_hold)return {label:'Accelerator on hold',detail:b.accelerator_hold};
+}
+
+export function projectRevisionNotice(d:Snapshot){
+  const steps=['Changes invalidate earlier evidence. Review local access on each computer.'];
+  if(d.view?.snapshot)steps.push('Share a new snapshot before peers can use those files.');
+  if(d.intake?.active)steps.push('Continuous work will stop. The publisher must choose and approve sources again.');
+  if(d.maintenance?.window?.terms)steps.push('Extra maintenance suggestions will need a new window.');
+  return steps.join(' ');
 }
 
 export interface InstallationReport {
@@ -383,10 +545,11 @@ export interface OfferStatus {
 export interface ReleaseCheck {
   installed:string;latest:string|null;state:'available'|'current'|'ahead'|'unpublished';page:string
 }
-type Intent = 'model_trials' | 'set_model_trials' | 'trial_terms' | 'inspect_intake' | 'enable_intake' | 'check_intake' | 'disable_intake' | 'intake_status' | 'dismiss_intake' | 'doctor' | 'check_release' | 'relocate' | 'check_guest' | 'check_graphics' | 'local_template' | 'preview_checkouts' | 'connect_checkouts' | 'game_template' | 'kithrail_template' | 'create_example' | 'create_team_example' | 'inspect_repository' | 'inspect_revisions' | 'update_revisions' | 'preview_repository' | 'import_repository' | 'status' | 'portrait' | 'create' | 'update_project' | 'objective' | 'steer' | 'plan' | 'audience' | 'announce' | 'message' | 'mention' | 'respond'
+type Intent = 'maintenance_status' | 'renewal_window' | 'stop_renewals' | 'model_trials' | 'set_model_trials' | 'retest_local' | 'trial_terms' | 'inspect_intake' | 'enable_intake' | 'check_intake' | 'disable_intake' | 'intake_status' | 'dismiss_intake' | 'doctor' | 'check_release' | 'relocate' | 'check_guest' | 'check_graphics' | 'local_template' | 'preview_checkouts' | 'connect_checkouts' | 'game_template' | 'kithrail_template' | 'create_example' | 'create_team_example' | 'inspect_repository' | 'inspect_revisions' | 'update_revisions' | 'preview_repository' | 'import_repository' | 'status' | 'portrait' | 'create' | 'update_project' | 'objective' | 'steer' | 'plan' | 'audience' | 'announce' | 'message' | 'mention' | 'respond'
   | 'note' | 'answer' | 'reopen' | 'cancel' | 'permit' | 'pause' | 'stop_local' | 'contribute' | 'account' | 'billing_history' | 'withdraw' | 'thread' | 'decisions' | 'decision' | 'search'
   | 'preview_compute' | 'offer_compute' | 'end_offer' | 'verify_holdings' | 'review_groups' | 'retry_review'
-  | 'outcome' | 'challenge_finding' | 'resolve_finding' | 'change_trial'
+  | 'outcome' | 'challenge_finding' | 'resolve_finding' | 'change_trial' | 'rewards' | 'confirm_machine' | 'track_volume' | 'agent'
+  | 'physical_limits' | 'farm' | 'recap' | 'network_activity'
   | 'withdraw_publisher' | 'symbols' | 'evidence' | 'visual_assessment' | 'patch' | 'invite' | 'join' | 'revoke' | 'ticket' | 'pair' | 'profile' | 'refresh' | 'setup_environment' | 'setup_local' | 'setup_team' | 'project_focus' | 'set_project_focus' | 'model_licenses' | 'set_model_licenses' | 'inspect_ollama' | 'ollama_terms' | 'import_ollama' | 'test_ollama' | 'inspect_cargo' | 'prepare_cargo' | 'remove_cargo' | 'cancel_install' | 'detach' | 'baseline' | 'benchmark_model' | 'benchmark_edits' | 'adoption' | 'preview_share' | 'share' | 'provider_models' | 'codex_login' | 'codex_logout' | 'cancel_login' | 'setup_provider';
 
 export function request<T = unknown>(op:Intent, args:Record<string,unknown> = {}):Promise<T> {
@@ -442,6 +605,13 @@ export function size(bytes:number) {
   const n=Math.min(4,Math.floor(Math.log(bytes)/Math.log(1024)));
   return (bytes/(1024**n)).toFixed(n===1?0:1)+' '+['B','KiB','MiB','GiB','TiB'][n];
 }
+export function phaseDetails(p:NonNullable<Snapshot['jobs'][number]['progress']>) {
+  const labels=[p.phase??''];
+  if(p.cpu_threads!=null)labels.push(p.cpu_threads+' CPU thread'+(p.cpu_threads===1?'':'s'));
+  if(p.first_text_ms!=null)labels.push('First text in '+(p.first_text_ms<1000?p.first_text_ms+' ms':(p.first_text_ms/1000).toFixed(1)+' s'));
+  if(p.response_bytes)labels.push(size(p.response_bytes));
+  return labels.join(' · ');
+}
 export function idleDuration(seconds:number) {
   const mins=Math.floor(seconds/60), secs=seconds%60;
   if(!mins)return secs===1?'1 second':secs+' seconds';
@@ -474,6 +644,9 @@ export const samples:Avatar[] = [
 export const clone = <T>(x:T):T => JSON.parse(JSON.stringify(x));
 
 export type NativeExport =
+  | {kind:'pair_challenge';chain_id:number;address:string}
+  | {kind:'agent_registration';project:string;agent:string}
+  | {kind:'work_handoff';project:string;agent:string;candidate:string;role:string;contribution:string;acknowledge_private:true}
   | {kind:'patch';project:string;candidate:string;repo:string}
   | {kind:'artifact';project:string;object:string}
   | {kind:'document'|'example';project:string;candidate:string}
@@ -485,3 +658,7 @@ export const chooseRepository = () => invoke<string|null>('choose_repository');
 
 export interface BackupCheck { device:string;name:string;projects:number;bytes:number }
 export const verifyBackup=()=>invoke<BackupCheck|null>('verify_backup');
+export const contractChallenge=(expected:string)=>invoke<boolean>('contract_challenge',{expected});
+export const pairWallet=()=>invoke<boolean>('pair_wallet');
+export const importStatement=(source:string|null)=>invoke<boolean>('import_statement',{source});
+export const importPoolStatement=()=>invoke<boolean>('import_pool_statement');

@@ -1,5 +1,5 @@
 <script module lang="ts">
-  export const services=[['codex','Codex'],['claude','Claude API'],['cursor','Cursor']];
+  export const services=[['codex','Codex'],['claude','Claude'],['cursor','Cursor']];
   export const hosted=(id:string)=>services.some(([value])=>value===id);
 </script>
 

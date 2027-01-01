@@ -2,6 +2,7 @@
   import {ArrowUpRight,CheckCircle2} from '@lucide/svelte';
   import {services} from './ProviderOptions.svelte';
   import {evaluationBlock,type Candidate} from './client';
+  import {roleNotes} from './team';
   import type {Desk} from './workspace.svelte';
   let {ws,candidate}:Desk&{candidate?:Candidate}=$props();
   const view=$derived(ws.view!);
@@ -18,14 +19,15 @@
       funded:assigned.filter(b=>b.directed_budget??b.budget).length,registered:assigned.filter(b=>b.registered).length,
       activity:[...new Set(success)].join(', '),authors,approvals};
   }));
-  const ready=$derived(local.filter(b=>b.directed_budget??b.budget));
   const trusted=$derived(!evaluationBlock(data));
-  const planners=$derived(ready.filter(b=>b.skills.includes('plan')||b.skills.includes('classify')));
-  const authors=$derived(ready.filter(b=>b.skills.includes('implement')));
-  const reviewers=$derived(ready.filter(b=>trusted&&b.skills.includes('review')));
-  const independent=$derived(Math.max(0,reviewers.length-Number(authors.some(b=>reviewers.some(r=>r.agent===b.agent)))));
-  const needs=$derived([!planners.length?'a planner':'',!authors.length?'an author':'',
-    independent<2?'two reviewers independent of the author':'',!data.validation?'a validator':''].filter(Boolean));
+  // Only the daemon knows which assignments have registered and can be used
+  // under the current project, account and independent review policies.
+  const coverage=$derived(ws.current?.coverage);
+  const roles=$derived(coverage?.directed);
+  const notes=$derived(coverage?roleNotes(coverage):'');
+  const needs=$derived([!roles?.planners?'a planner':'',!roles?.authors?'an author':'',
+    !roles?.independent?'two reviewers independent of the author':roles.independent<2?'one more independent reviewer':'',
+    !coverage?.validation?'a validator':''].filter(Boolean));
 </script>
 <section class="trial">
   <div class="line">
@@ -33,15 +35,23 @@
     <small>{candidate?'Evidence available':view.paused?'Paused':'Project enabled'}</small>
   </div>
   {#if !candidate}
-    {#if data.policy?.public_reviews}
+    {#if data.policy?.public_reviews||coverage?.operator_reviews}
       <p>Assign four distinct operators for the author, validator and two reviewers. More models on this computer share the same operator.</p>
     {:else}
       <p>Connect at least three models for an author and two independent reviewers. Kithrail matches each step to an available agent. One example may use only part of the team.</p>
-      {#if needs.length}
+      {#if !coverage}
+        <p>Local team coverage is unavailable. Check the connected daemon before starting.</p>
+      {:else if needs.length}
         <p>Still needed on this computer or a peer · {needs.join(', ')}.</p>
+        {#if coverage.directed.independent<2&&coverage.review_test_needed}
+          <button class="text-btn" onclick={()=>ws.open('trials','retest')}>Check local review tests<ArrowUpRight size={14}/></button>
+        {/if}
+      {:else if coverage.general.covered}
+        <p>Local assignments cover a routine proposal. Eligibility is checked again when work starts.</p>
       {:else}
-        <p>Local assignments cover a routine proposal. Each model must connect successfully and remain eligible when work starts.</p>
+        <p>Local assignments cover human requests and critical work only. Check routine allowances before enabling background work.</p>
       {/if}
+      {#if notes}<small>{notes}</small>{/if}
     {/if}
   {/if}
   <div class="routes">
@@ -56,6 +66,7 @@
           {/if}
         </div>
         <small>{route.assigned?route.registered+' of '+route.assigned+' introduced here · '+route.funded+' with allowance':'No local assignment'}</small>
+        {#if data.contribution.provider_slots?.[route.id]===0}<small class="amber">New jobs paused in Agent limits</small>{/if}
         {#if route.activity}<small>Successful calls here · {route.activity}</small>{/if}
         {#each route.authors as agent}
           <span><CheckCircle2 size={13}/>Author · {ws.name(agent)}</span>
@@ -71,7 +82,7 @@
   {#if !candidate}
     <p>Allowances and model calls shown here belong to this computer. Peers manage their own limits. Check each account before starting, including the calls needed for introductions.</p>
     <div class="actions">
-      {#if ws.execute&&trusted&&!data.validation}<button onclick={()=>ws.open('setup','environment')}>Set up trial validation</button>{/if}
+      {#if ws.execute&&trusted&&!data.validation}<button onclick={()=>ws.open('setup','trial-validation')}>Set up trial validation</button>{/if}
       <button onclick={()=>ws.navigate('Resources')}>Review allowances</button>
       <button onclick={()=>ws.open('guide')}>Check trial setup</button>
     </div>

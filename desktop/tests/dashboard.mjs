@@ -11,7 +11,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import { providerFixture } from './providers.mjs';
 import { discoveryFixture } from './discovery.mjs';
+import { farmingFixture } from './farming.mjs';
+import { publicPickupFixture } from './public-pickup.mjs';
+import { supervisionFixture } from './supervision.mjs';
 import { publicationFixture } from './publication.mjs';
+import { overviewFixture } from './overview.mjs';
 
 const binary=process.env.KITHRAILD;
 const live=process.env.KITHRAIL_TEST_LOCAL_TEAM==='1';
@@ -79,6 +83,12 @@ async function localHead(folder){
 }
 async function click(name){await button(name).first().click();}
 function dialog(){return page.getByRole('dialog');}
+function activation(){return dialog().getByLabel('Enable background contributions for all authorized projects on this computer',{exact:true});}
+async function approveActivation(submit){
+  assert(await button(submit).isDisabled());
+  assert(await activation().evaluate(node=>node.required&&!node.checked));
+  await activation().check();
+}
 async function save(name){
   await dialog().getByRole('button',{name,exact:true}).click();
   await dialog().waitFor({state:'hidden'});
@@ -120,16 +130,129 @@ try{
   const moveProbe=process.env.KITHRAIL_TEST_RELOCATION==='1';
   let needsMove=moveProbe, transferProbe=null, partialProbe=null, failedProbe=null;
   let validationProbe=null, goalProbe=null, deliveryProbe=null, idleProbe, thermalProbe;
+  let alternateProbe=null, inspectingProbe=false, renewalProbe=null, trialCoverage=null;
   const movement={id:'pinned-move',from:'/offline/Kithrail.app',to:'/offline/Current/Kithrail.app',models:['qwen3-0.6b-q8']};
   const discovery=process.env.KITHRAIL_TEST_DISCOVERY==='1'?discoveryFixture(rpc):null;
+  if(discovery)await page.exposeFunction('studyAction',discovery.studyAction);
+  const farming=process.env.KITHRAIL_TEST_FARMING==='1'?farmingFixture(rpc):null;
+  if(farming)await page.exposeFunction('releaseFarmHold',farming.native);
+  if(farming)await page.exposeFunction('createFarmHold',farming.hold);
+  if(farming)await page.exposeFunction('createHeldObjective',farming.create);
+  if(farming)await page.exposeFunction('planFarmHold',farming.plan);
+  if(farming)await page.exposeFunction('pinScheduler',farming.pin);
+  const pickup=process.env.KITHRAIL_TEST_PUBLIC_PICKUP==='1'?publicPickupFixture(rpc):null;
+  await page.exposeFunction('publicPickup',pickup?.native??(args=>{
+    assert.deepEqual(args,{action:'status'});
+    return {enabled:false,paused:false,policy:null,projects:[]};
+  }));
+  const supervision=process.env.KITHRAIL_TEST_SUPERVISION==='1'?supervisionFixture(rpc):null;
+  if(supervision)await page.exposeFunction('supervisionAction',supervision.native);
   const providers=process.env.KITHRAIL_TEST_PROVIDERS==='1'?providerFixture(rpc):null;
   if(providers)await page.exposeFunction('providerReview',providers.native);
   const publication=publicationFixture(rpc);
+  const overview=overviewFixture();
   await page.exposeFunction('publisherReview',publication.native);
   let releaseChecks=0;
+  // The signed-file interoperability test runs in the Network workspace.
+  // This display-only fixture exercises exact wei formatting and renderer
+  // permissions without giving the browser a path, wallet or account key.
+  let accountProbe=null,readCount=0,losePairReply=false,rewardDisconnected=false;
+  const sourcePin='e'.repeat(64);
+  // A public pin and a public profile exercise the real challenge export.
+  // The corresponding Safe signature is exercised in Network's contract-core suite.
+  const contractPin='20053634146c175516ab863724ded91b5925e426b2d1de08c57b593de48bcd50';
+  await page.exposeFunction('contractChallenge',async args=>{
+    assert.deepEqual(args,{expected:contractPin});
+    const profile={network:'9c'.repeat(32),chain_id:82778318700545,address:'0x'+'11'.repeat(20),
+      code_hash:'5f'.repeat(32),verifier:'d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'};
+    const source=join(root,'verifier-public.json'), dest=join(root,'contract-request.json');
+    await writeFile(source,JSON.stringify(profile),{flag:'wx',mode:0o600});
+    const challenge=['--home',home,'rewards','contract-challenge','--profile',source,'--expected',args.expected,'--output'];
+    assert.throws(()=>execFileSync(binary,[...challenge,join(root,'absent','request.json')],
+      {cwd:root,encoding:'utf8',stdio:'pipe'}),e=>e.stderr.includes('No reward request was sent'));
+    assert.equal((await rpc({op:'rewards',request:{action:'status'}})).state,'enabled');
+    const result=JSON.parse(execFileSync(binary,[...challenge,dest],{cwd:root,encoding:'utf8'}));
+    const signed=JSON.parse(await readFile(dest,'utf8'));
+    assert.equal(signed.value.version,2);
+    assert.equal(signed.value.device,device.id);
+    assert.equal(signed.value.expires_at-signed.value.issued_at,600);
+    assert.deepEqual(signed.value.contract,profile);
+    assert(result.bytes<4096);
+    return true;
+  });
+  await page.exposeFunction('readStatement',args=>{
+    assert(accountProbe);
+    assert.deepEqual(args,{source:readCount?null:sourcePin});
+    readCount++;
+    accountProbe.statement={
+      source:sourcePin,network:'a'.repeat(64),block:'b'.repeat(64),height:8568,
+      state_root:'c'.repeat(64),nonce:'3',chain_time:1763647805,
+      observed_at:Math.floor(Date.now()/1000)-(readCount===1?901:0),stale:readCount===1,
+      balance_wei:'1234567890123456789012',claimed_wei:'4123000000000000000',
+      available_wei:readCount===1?null:'1',
+      credits:readCount===1?null:{earned_wei:'4123000000000000001',agents:[{
+        agent:'f'.repeat(64),earned_wei:'3000000000000000001',available_wei:'1'
+      }]}
+    };
+    return true;
+  });
+  let poolReads=0;
+  await page.exposeFunction('readPoolStatement',()=>{
+    assert.equal(accountProbe?.statement?.source,sourcePin);
+    const at=Math.floor(Date.now()/1000);
+    poolReads++;
+    accountProbe.pool_statement={
+      height:8569,block:'8'.repeat(64),observed_at:at-1,expires_at:at+45,
+      stale:poolReads===2,tickets:3,excluded:1,
+      outstanding_wei:'18000000000000000',claimed_wei:'16000000000000000'
+    };
+    return true;
+  });
+  const intakePreviews=[];
+  const heldPreviews=[],heldReviews=[];
+  await page.exposeFunction('confirmHeldIssues',({selection})=>{
+    assert.equal(process.env.KITHRAIL_TEST_ACCESS,'1');
+    heldReviews.push(selection);
+    return false; // Cancel in the simulated native dialog. Never enable the source.
+  });
+  let intakeProbe=null;
   await page.exposeFunction('bridge',async request=>{
+    if(rewardDisconnected&&request.op==='status')throw Error('Temporary reward setup disconnection');
+    if(request.op==='enable_intake')assert(!request.request.issue_hold,'Held issues require a native confirmation');
+    if(request.op==='inspect_intake'&&process.env.KITHRAIL_TEST_ACCESS==='1'){
+      if(request.request.issue_hold){
+        const status=await rpc({op:'status',project:request.project});
+        const {issue_hold,selection,limit,follow_ups,repository}=request.request;
+        const repo=status.view.spec.repos.find(r=>r.name===repository);
+        assert.equal(repo.remote,'local/timetable');
+        heldPreviews.push(request);
+        return {project:request.project,device:status.device.id,revision:status.intake.revision,
+          spec:status.spec_hash,approval:'b'.repeat(64),issue_hold,scanned:0,eligible:[],
+          scope:{limit,follow_ups,issues:{remote:repo.remote,repository_id:'402',selection}}};
+      }
+      assert.equal(request.request.repository,null,'Keep the no-origin checkout offline');
+      intakePreviews.push(request);
+    }
+    assert.notEqual(request.op,'public_work','Only the dedicated pickup command may reach public work');
+    if(request.op==='network_activity')return overview.read(request);
+    if(request.op==='rewards'){
+      assert(['status','enable','disable','revoke','withdraw','parts','forget_statement','forget_pool_statement'].includes(request.request.action));
+      if(accountProbe&&request.request.action==='forget_pool_statement'){
+        delete accountProbe.pool_statement;
+        return accountProbe;
+      }
+      if(accountProbe&&request.request.action==='forget_statement'){
+        accountProbe.statement=null;
+        delete accountProbe.pool_statement;
+        return accountProbe;
+      }
+      return rpc(request);
+    }
     if(providers)return providers.respond(request);
     if(discovery)return discovery.respond(request);
+    if(farming)return farming.respond(request);
+    if(pickup)return pickup.respond(request);
+    if(supervision)return supervision.respond(request);
     // A display-only fixture checks independent goal links without VM access.
     if(goalProbe && request.op==='evidence' && request.project===goalProbe.project){
       assert(request.inspect);
@@ -160,6 +283,41 @@ try{
       assert(!(await rpc({op:'status'})).projects.some(p=>p.name==='timetable'));
     }
     const reply=await rpc(request);
+    if(accountProbe&&request.op==='status')reply.rewards=accountProbe;
+    if(request.op==='status')overview.apply(reply);
+    if(intakeProbe&&request.op==='status'&&reply.view?.project===intakeProbe){
+      // Display the last publisher scan without enabling any source or polling GitHub.
+      reply.intake={...reply.intake,active:true,issues:2,settings:{follow_ups:false,limit:2,
+        issues:{remote:'fixture/demo',repository_id:'402',selection:'labelled'}},
+        cursor:{issue_hold:'funded',last:reply.time-2,next:reply.time+898,scanned:9,admitted:2,page:1,problem:null,
+          skipped:[{reason:'too_long',number:11},{reason:'too_long',number:15},
+            {reason:'invalid_text',number:12},{reason:'reserved',number:13},
+            {reason:'duplicate'},{reason:'duplicate'},{reason:'unverified'}]}};
+    }
+    if(trialCoverage&&request.op==='status'&&reply.view?.project===trialCoverage.project){
+      // Exercise only the display of the daemon's team inventory. Never write
+      // the example grants or balances used for this preview to the profile.
+      const current=reply.projects.find(p=>p.id===trialCoverage.project);
+      Object.assign(current.coverage,trialCoverage.coverage);
+      reply.validation=current.coverage.validation;
+      if(trialCoverage.invite){
+        const {account,settings}=trialCoverage.invite;
+        reply.bindings.push({id:'offline-claude',model:'Offline reviewer',provider:'claude',agent:'offline-claude',
+          skills:['review'],projects:[trialCoverage.project],registered:true,budget:true,
+          disabled:false,gpu:false,personal_blocked:false,account});
+        if(settings)reply.intake={...reply.intake,active:true,publisher:true,settings};
+      }
+      if(trialCoverage.limits){
+        // An installed, compatible guest and an existing hosted assignment.
+        // No real provider account or enrollment is involved.
+        reply.limits_hash=trialCoverage.limits;
+        reply.guest_gaps=[];
+        reply.guest_issue=null;
+        reply.bindings.push({id:'offline',model:'Offline model',provider:'codex',agent:'offline',
+          skills:['plan','implement','review'],projects:[trialCoverage.project],
+          registered:true,budget:true,disabled:false,gpu:false});
+      }
+    }
     if(deliveryProbe && request.op==='outcome' && request.objective===deliveryProbe.key){
       // Rendering fixture only. The read-only daemon stays on its original
       // task with no execution, publisher or sign-in permissions.
@@ -179,6 +337,20 @@ try{
     if(goalProbe && request.op==='status' && reply.view?.project===goalProbe.project){
       // Compact status omits the full review ballots and pending proof list.
       reply.goal_status[goalProbe.key].observations=goalProbe.runs;
+    }
+    if(renewalProbe&&request.op==='status'&&reply.view?.project===renewalProbe.project){
+      // Only project the link. Neither objective is edited or authorized for work.
+      reply.view.maintenance??={};
+      reply.view.maintenance[renewalProbe.successor]={agent:'local-example',note:'example-note',
+        renewal:{grant:'example-window',predecessor:renewalProbe.predecessor,number:1}};
+    }
+    if(alternateProbe && request.op==='status' && reply.view?.project===alternateProbe && reply.maintenance){
+      // Exercise the local recovery explanation without enabling inference.
+      reply.blocked='Waiting for GPU load to settle';
+      if(inspectingProbe)reply.jobs.push({key:'maintenance-active',project:alternateProbe,
+        task:null,agent:null,started:reply.time-2,label:'Inspecting project',operation:{kind:'discover'}});
+      Object.assign(reply.maintenance,{attempted:true,alternate:true,local_enabled:true,
+        outcome:{outcome:'unknown_reference',at:reply.time,message:'The suggestion did not cite a supplied source.'}});
     }
     if(request.op==='status'&&idleProbe!==undefined){
       // UI-only activity samples. Leave the real contribution grant untouched.
@@ -203,6 +375,19 @@ try{
       reply.pending_evidence={[id]:[artifact]};
       reply.validation_queue={[id]:{needs_another_device:true,remote:validationProbe.remote,remote_online:0,
         reason:'This computer contributed to the change. A different trusted device must validate it.'}};
+      if(validationProbe.scope){
+        // An older daemon can still return a hold for an obsolete proposal.
+        // Exercise a status refresh while the retry confirmation is open.
+        const scope=validationProbe.scope;
+        reply.validation_queue={};
+        reply.gates[id]=scope==='round'?'permission':'review';
+        reply.states[task.id]=scope==='round'?'ready':scope;
+        if(scope!=='review')delete reply.preferred_candidates[task.id];
+        if(scope==='round')task.round++;
+        else reply.review_queue[id]={remaining:3,eligible:0,remote:0,remote_online:0,
+          need_family:true,split:false,local:[{agent:'fixture',hold:'fixture-hold',
+            reason:'Waiting for another reviewer.',retry_at:null}]};
+      }
       if(validationProbe.correction){
         reply.states[task.id]='rejected';
         reply.gates[id]='failed';
@@ -237,7 +422,7 @@ try{
         checks:[{name:first.name,status:1,millis:42,passed:false,output:'private-output /redacted/example/home',problem:'private-diagnostic'}]};
     }
     if(transferProbe&&request.op==='status'&&reply.view){
-      const largest=8*1048576+48;
+      const largest=transferProbe==='minute-exact'?8*1048576:8*1048576+48;
       const stuck={project:reply.view.project,endpoint:'0023df45961b',last_sync:reply.time,online:true,
         error:null,deferred:1,received:0,deferred_bytes:largest,largest_deferred:largest};
       const key=stuck.project+'/'+stuck.endpoint;
@@ -248,6 +433,15 @@ try{
       reply.sync_mib=transferProbe==='sync'?8:transferProbe==='disabled'?0:20;
       reply.cache_mib=transferProbe==='quota'?5:80;
       reply.artifact_bytes=0;
+      if(['minute','minute-exact','window','clock'].includes(transferProbe)){
+        const limit=transferProbe.startsWith('minute')?8:10;
+        const used=transferProbe==='minute'?0:2;
+        const held=transferProbe==='clock';
+        reply.physical_limits={...reply.physical_limits,payload_clock_hold:held,
+          power_clock_hold:held,can_compute:!held,charged_ws:held?1800:0,
+          limits:{power:held?{watts:120,daily_wh:1}:null,peer_mib_per_minute:limit},
+          payload_bytes:used*1048576,payload_remaining:held?0:(limit-used)*1048576};
+      }
       if(hostProbe){
         const full=transferProbe==='disk';
         if(full){
@@ -286,6 +480,10 @@ try{
           started:reply.time-2,label:'Finishing private VM',operation:{kind:'validate'},
           reserved:{memory_mib:512,disk_mib:1024},progress:{turns:0,usage:{input:0,output:0,tools:0},
             transfer:{used:12*1048576,limit:16*1048576,source_bytes:11*1048576,source_files:10,last_transfer:reply.time}}});
+        if(full)reply.jobs.push({key:'local-turn',project:reply.view.project,task:null,agent:null,
+          started:reply.time-34,label:'Reviewing',provider:'local',operation:{kind:'review'},
+          progress:{turns:2,phase:'Generating',cpu_threads:1,first_text_ms:15200,response_bytes:32,
+            usage:{input:42,output:15,tools:0}}});
         reply.blocked='Memory pressure';
         Object.assign(reply.health,{os:'linux',memory_pressure:true,total_mib:3072,free_mib:full?0:391,
           linux_memory:{host_total_mib:16384,host_free_mib:8192,limit_mib:3072,remaining_mib:full?0:391,
@@ -319,6 +517,19 @@ try{
     return {name:prefix+'.kithrail-db',bytes:report.bytes,projects:report.projects.length,device:report.device};
   });
   await page.exposeFunction('saveFile',async record=>{
+    if(record.kind==='pair_challenge'){
+      const name=losePairReply?'lost-reply.json':'test-activation.json';
+      const result=JSON.parse(execFileSync(binary,['--home',home,'rewards','challenge',
+        '--chain-id',String(record.chain_id),'--address',record.address,'--output',join(root,name)],{cwd:root,encoding:'utf8'}));
+      const signed=JSON.parse(await readFile(join(root,name),'utf8'));
+      assert.equal(signed.value.device,device.id);
+      assert.equal(signed.value.address,record.address);
+      assert.equal(signed.value.expires_at-signed.value.issued_at,600);
+      assert.equal(signed.value.chain_id,record.chain_id);
+      assert(result.bytes<4096);
+      if(losePairReply)throw Error('Pairing export unconfirmed. A request may already be pending.');
+      return {name};
+    }
     if(live&&record.kind==='example'){
       const name='Valley Express.bundle';
       const confirmation=await rpc({op:'finish_example',project:record.project,candidate:record.candidate,output:join(root,name)});
@@ -342,9 +553,35 @@ try{
       transformCallback:()=>1,
       invoke(command,args){
         if(command==='connect_node'||command==='dashboard_ready'||command.startsWith('plugin:event|'))return Promise.resolve(1);
-        if(command==='control')return window.bridge(args.request);
+        if(window.trialProbe && !(command==='control'&&['status','network_activity'].includes(args.request.op))){
+          if(window.trialSetup&&command==='control'&&args.request.op==='setup_environment'){
+            window.trialSetup.push(structuredClone(args.request));
+            return Promise.resolve({});
+          }
+          window.trialProbe.push(command==='control'?args.request.op:command);
+          return Promise.reject(new Error('Provider preview must stay offline and read-only'));
+        }
+        if(command==='control')return window.bridge(args.request).then(reply=>{
+          if(args.request.op==='status'){
+            const {view,local_team,installed,catalog}=reply;
+            window.currentTeam={project:view?.project,local_team,installed,catalog};
+          }
+          return reply;
+        });
+        if(command==='model_study')return window.studyAction(args.action);
+        if(command==='supervise_device')return window.supervisionAction(args.action);
+        if(command==='public_task_pickup')return window.publicPickup(args);
+        if(command==='release_farm_hold')return window.releaseFarmHold(args.hold);
+        if(command==='create_farm_hold')return window.createFarmHold(args);
+        if(command==='create_held_objective')return window.createHeldObjective(args);
+        if(command==='enable_held_issues')return window.confirmHeldIssues(args);
+        if(command==='plan_farm_hold')return window.planFarmHold(args);
+        if(command==='pin_farm_scheduler')return window.pinScheduler(args.selection);
+        if(command==='contract_challenge')return window.contractChallenge(args);
+        if(command==='import_statement')return window.readStatement(args);
+        if(command==='import_pool_statement')return window.readPoolStatement();
         if(command==='review_publication')return window.publisherReview(args);
-        if(['add_provider_key','review_account','claude_code_auth','cancel_claude_code_login'].includes(command))return window.providerReview(command,args);
+        if(['add_provider_key','review_account','claude_code_auth','cancel_claude_code_login','cursor_login'].includes(command))return window.providerReview(command,args);
         if(command==='restart_paused_node')return window.restartProbe(args);
         if(command==='choose_ollama_directory')return window.chooseModels();
         if(command==='choose_repository')return window.chooseCheckout();
@@ -374,7 +611,187 @@ try{
     await capture('upgrade-backup');
     await click('Restart paused node');
   }
+  await heading('Would you like to enable KITH rewards?');
+  assert.equal(await page.getByRole('navigation').count(),0);
+  assert.equal((await rpc({op:'rewards',request:{action:'status'}})).state,'unanswered');
+  await capture('reward-consent');
+  if(process.env.KITHRAIL_TEST_REWARDS==='1'){
+    await click('Yes, enable KITH rewards');
+    await heading('Control center');
+    await click('Connect');
+    await page.getByText(/A transfer request is never required/).waitFor();
+    await click('Restore');
+    await page.getByText(/without entering recovery words/).waitFor();
+    await click('Contract wallet');
+    const pinField=page.getByLabel('Contract verifier pin');
+    await pinField.fill('0x'+'e'.repeat(62));
+    assert(await button('Select profile and save request…').isDisabled());
+    await pinField.fill(contractPin);
+    await click('Select profile and save request…');
+    await page.getByText('contract-wallet confirm',{exact:true}).waitFor();
+    assert.equal(await page.getByText('kithrail-kith wallet pair',{exact:true}).count(),0);
+    await capture('contract-verifier');
+    await click('Cancel request');
+    await click('Confirm unpair');
+    await click('Create');
+    await page.getByLabel('Private chain ID').fill('1');
+    await page.getByLabel('Public test wallet address').fill('0x'+'12'.repeat(20));
+    assert(await button('Save pairing request…').isDisabled());
+    await page.getByLabel('Private chain ID').fill(String(0x4b4954000000));
+    assert(await button('Save pairing request…').isDisabled());
+    await page.getByLabel('Private chain ID').fill('82778318700545');
+    rewardDisconnected=true;
+    await button('Reconnect').waitFor({timeout:12000});
+    assert(await button('Save pairing request…').isDisabled(),'Pairing requires a current device snapshot');
+    assert(await button('Stop local').isEnabled());
+    rewardDisconnected=false;
+    await click('Reconnect');
+    await button('Reconnect').waitFor({state:'hidden'});
+    assert(await button('Save pairing request…').isEnabled(),'Reconnect preserves the public pairing form');
+    // The CLI committed, but the renderer lost confirmation. It must refresh
+    // the real pending state and offer cancellation before the user retries.
+    losePairReply=true;
+    await click('Save pairing request…');
+    await page.getByRole('alert').filter({hasText:'Pairing export unconfirmed'}).waitFor();
+    await button('Verify response…').waitFor({timeout:3000});
+    await click('Cancel request');
+    await click('Confirm unpair');
+    await button('Save pairing request…').waitFor();
+    assert.equal((await rpc({op:'rewards',request:{action:'status'}})).state,'enabled');
+    losePairReply=false;
+    await page.getByLabel('Private chain ID').fill('82778318700545');
+    await page.getByLabel('Public test wallet address').fill('0x'+'12'.repeat(20));
+    await click('Save pairing request…');
+    await button('Verify response…').waitFor();
+    await capture('reward-pairing');
+    await click('Cancel request');
+    await click('Confirm unpair');
+    await button('Save pairing request…').waitFor();
+    accountProbe={state:'paired',address:'0x'+'12'.repeat(20),chain_id:82778318700545,assignments:0};
+    await page.getByText('Show wallet balance and earnings',{exact:true}).click();
+    const sourceField=page.getByLabel('Light client source');
+    await sourceField.fill('0x'+'e'.repeat(62));
+    assert(await button('Verify statement…').isDisabled());
+    await sourceField.fill(sourcePin);
+    await click('Verify statement…');
+    await page.getByText('Undisclosed',{exact:true}).waitFor();
+    await page.getByText('Historical',{exact:true}).waitFor();
+    const account=page.locator('.reward-panel .account');
+    const poolScope=account.getByText(/exclude project-funded pool shares.*Verify each ticket/);
+    assert.deepEqual(await account.locator('.totals dt').allTextContents(),
+      ['Wallet balance','Network rewards available','Network rewards claimed']);
+    assert(await poolScope.isVisible(),'The ticket process stays visible without reward disclosure');
+    await page.getByText('1,234.567890123456789012 KITH',{exact:true}).waitFor();
+    await fit();
+    await click('Update statement…');
+    await page.getByText('0.000000000000000001 KITH',{exact:true}).waitFor();
+    await page.getByText('Authorized agents (1)',{exact:true}).click();
+    assert(await account.getByText(/Network reward totals cover all agents on this wallet/).isVisible());
+    await page.getByText('3.000000000000000001 KITH earned',{exact:true}).waitFor();
+    await page.getByText('Source and block details',{exact:true}).click();
+    await page.getByText(sourcePin,{exact:true}).waitFor();
+    const layout=async()=>{
+      await fit();
+      const panel=page.locator('.reward-panel .account');
+      await panel.evaluate(p=>p.scrollIntoView({block:'center'}));
+      const facts=await panel.evaluate(p=>{
+        const position=sel=>p.querySelector(sel).getBoundingClientRect();
+        const width=position('.totals').width;
+        return {
+          starts:position('.statement-heading').bottom<=position('.totals').top,
+          hashes:[...p.querySelectorAll('.refs code')].every(e=>e.getBoundingClientRect().width>=width-1),
+          fits:[...p.querySelectorAll('dd,code')].every(e=>e.scrollWidth<=e.clientWidth+1)
+        };
+      });
+      assert.deepEqual(facts,{starts:true,hashes:true,fits:true});
+    };
+    await page.getByText('Account statement verified',{exact:true}).waitFor({state:'hidden'});
+    const walletAmounts=await account.locator('.totals dd').allTextContents();
+    const shares=account.getByRole('region',{name:'Project-funded pool shares'});
+    await click('Import pool shares…');
+    await shares.getByText('Signed snapshot',{exact:true}).waitFor();
+    assert.deepEqual(await shares.locator('dd').allTextContents(),['0.018 KITH','0.016 KITH']);
+    assert(await shares.getByText('3 selected · 1 excluded from both totals').isVisible());
+    assert.deepEqual(await account.locator('.totals dd').allTextContents(),walletAmounts);
+    await page.getByText('Pool statement verified',{exact:true}).waitFor({state:'hidden'});
+    await layout();
+    await capture('reward-statement');
+    await page.setViewportSize({width:1080,height:760});
+    await layout();
+    await capture('reward-statement-compact');
+    await page.setViewportSize({width:900,height:650});
+    await layout();
+    await page.setViewportSize({width:1440,height:940});
+    await click('Update pool shares…');
+    await shares.getByText('Historical selection',{exact:true}).waitFor();
+    assert(await shares.getByText(/Refresh the proofs/).isVisible());
+    await click('Clear pool view');
+    await button('Import pool shares…').waitFor();
+    assert.equal(poolReads,2);
+    assert.equal(await shares.locator('dd').count(),0);
+    assert.deepEqual(await account.locator('.totals dd').allTextContents(),walletAmounts);
+    await click('Forget source');
+    await button('Confirm clear').waitFor();
+    // A headless owner replaced the observer for this same wallet. The
+    // pending confirmation must not transfer to the new source.
+    const nextSource='d'.repeat(64);
+    // A fully claimed network statement says nothing about outstanding pool tickets.
+    const previous=accountProbe.statement;
+    accountProbe.statement={...previous,source:nextSource,height:previous.height+1,block:'e'.repeat(64),
+      available_wei:'0',claimed_wei:previous.credits.earned_wei,
+      credits:{...previous.credits,agents:previous.credits.agents.map(a=>({...a,available_wei:'0'}))}};
+    await button('Forget source').waitFor({timeout:12000});
+    assert.equal(await button('Confirm clear').count(),0);
+    await account.locator('.totals').getByText('0 KITH',{exact:true}).waitFor();
+    assert(await poolScope.isVisible(),'Zero network rewards must not hide the separate ticket process');
+    await page.getByText('Source and block details',{exact:true}).click();
+    await page.getByText(nextSource,{exact:true}).waitFor();
+    await click('Forget source');
+    await click('Confirm clear');
+    await page.getByText('Show wallet balance and earnings',{exact:true}).waitFor();
+    assert.equal(await page.getByText('Signed account statement',{exact:true}).count(),0);
+    assert.equal(readCount,2);
+    accountProbe=null;
+    await button('Save pairing request…').waitFor();
+    await click('Disable rewards');
+    await button('Enable KITH rewards').waitFor();
+    await page.getByLabel('Limit daily electricity').check();
+    await page.getByLabel('Maximum wall power (W)').fill('241');
+    await page.getByLabel('Daily allowance (Wh)').fill('1');
+    assert(await button('Save device budgets').isDisabled());
+    await page.getByLabel('Daily allowance (Wh)').fill('10');
+    await page.getByLabel('Limit peer synchronization').check();
+    await page.getByLabel('Peer payloads per minute (MiB)').fill('64');
+    await click('Save device budgets');
+    await page.getByText('Reserved today',{exact:true}).waitFor();
+    const budgets=(await rpc({op:'physical_limits'})).limits;
+    assert.deepEqual(budgets,{power:{watts:241,daily_wh:10},peer_mib_per_minute:64});
+    await page.getByLabel('Limit daily electricity').uncheck();
+    await page.getByLabel('Limit peer synchronization').uncheck();
+    await click('Save device budgets');
+    await page.getByText('Reserved today',{exact:true}).waitFor({state:'hidden'});
+    assert.deepEqual((await rpc({op:'physical_limits'})).limits,{power:null,peer_mib_per_minute:null});
+    await page.reload();
+    console.log('Reward consent, chain check, pairing challenge, cancellation, balance rendering and opt-out passed.');
+  }else{
+    await click('No, continue without rewards');
+  }
   await heading('Organization');
+  assert.equal((await rpc({op:'rewards',request:{action:'status'}})).state,'disabled');
+  if(process.env.KITHRAIL_TEST_REWARDS==='1'){
+    await overview.check({page,navigate,click,capture,fit,rpc,heading});
+    const machine=await rpc({op:'machine'});
+    assert.equal(machine.name.split(' ').length,4);
+    assert(!JSON.stringify(machine).includes('_seal'));
+    await navigate('Resources');
+    await page.getByText('How to reconnect peers',{exact:true}).click();
+    await page.getByText('kithraild shutdown',{exact:true}).waitFor();
+    await page.getByText('kithraild serve',{exact:true}).waitFor();
+    await page.getByLabel('Device identity',{exact:true}).getByText(machine.name,{exact:true}).waitFor();
+    await page.getByText('Hardware privacy',{exact:true}).click();
+    await button('Track storage changes').waitFor();
+    await navigate('Organization');
+  }
   if(checkRestart)assert.equal(restartCount,1);
   if(moveProbe){
     await click('Review installation change');
@@ -389,8 +806,12 @@ try{
   await page.waitForFunction(()=>document.querySelectorAll('canvas').length===3&&[...document.querySelectorAll('canvas')].every(c=>c.getContext('2d').getImageData(12,12,1,1).data[3]===255));
   if(providers)await providers.check({page,dialog,button,click,save,heading,navigate,capture,fit});
   else if(discovery)await discovery.check({page,dialog,button,click,save,heading,navigate,capture,fit,field});
+  else if(farming)await farming.check({page,dialog,button,click,save,navigate,capture,fit});
+  else if(pickup)await pickup.check({page,dialog,button,click,save,navigate,capture,fit});
+  else if(supervision)await supervision.check({page,dialog,button,click,save,navigate,capture,fit});
   else if(process.env.KITHRAIL_TEST_CONTROL==='1')await projectControls();
   else if(process.env.KITHRAIL_TEST_GOALS==='1')await persistentGoals();
+  else if(process.env.KITHRAIL_TEST_RECAP==='1')await projectRecap();
   else if(process.env.KITHRAIL_TEST_CONNECT==='1')await connectProjects();
   else if(process.env.KITHRAIL_TEST_FOCUS==='1')await projectFocus();
   else if(ollama)await ollamaImport();
@@ -491,8 +912,39 @@ try{
     await dialog().getByText('Try the coding example',{exact:true}).click();
     await save('Create example');
     await page.getByText('Boarding rule exercise',{exact:true}).waitFor();
-    const project=(await rpc({op:'status'})).projects.find(p=>p.name==='Valley Express').id;
+    const exercise=(await rpc({op:'status'})).projects.find(p=>p.name==='Valley Express').id;
+    const original=await rpc({op:'status',project:exercise});
+    assert(original.sealed_example&&original.view.snapshot);
+    for(const label of ['Edit spec','Project providers','Project model licenses'])
+      assert.equal(await button(label).count(),0);
+    await button('Create another example').waitFor();
+    await navigate('Workforce');
+    await click('Connect provider');
+    await dialog().getByText(/keeps its original provider permissions/).waitFor();
+    assert.equal(await button('Review provider permissions').count(),0);
+    await click('Create another example');
+    await dialog().getByText('Provider permissions · Local only',{exact:true}).click();
+    await dialog().getByLabel('Codex',{exact:true}).check();
+    await save('Create paused trial');
+    await page.getByRole('heading',{name:'Provider trial',exact:true}).waitFor();
+    const trial=(await rpc({op:'status'})).projects.find(p=>p.name==='Valley Express · Provider trial');
+    const fresh=await rpc({op:'status',project:trial.id});
+    assert(fresh.sealed_example&&fresh.example&&fresh.view.paused&&!fresh.jobs.length&&!fresh.bindings.length);
+    assert.deepEqual(fresh.view.spec.allowed_providers,['codex','local']);
+    assert.equal(Object.keys(fresh.accounts).length,0);
+    assert.deepEqual((await rpc({op:'status',project:exercise})).view,original.view);
+
+    // The goal recovery case below deliberately edits a pinned project.
+    // Reuse the same check and goal without modifying either sealed example.
+    const nameOfProject='Timetable study';
+    const {project}=await rpc({op:'create',spec:{...original.view.spec,name:nameOfProject}});
     const read=()=>rpc({op:'status',project});
+    const imported=await read();
+    assert(!imported.sealed_example);
+    await rpc({op:'objective',project,title:Object.values(original.view.objectives)[0].title,
+      goal:{expected:imported.spec_hash,persistent:true,target:null}});
+    await page.locator('.project-tile').filter({hasText:nameOfProject}).click();
+    await page.getByRole('heading',{name:nameOfProject,level:2,exact:true}).waitFor();
     const initial=await read();
     assert(!initial.contribution.enabled && initial.bindings.length===0);
     const title='Reduce the size of the timetable and preserve the destination.';
@@ -692,7 +1144,8 @@ try{
     assert.equal(restored.view.objectives[key].revision,4);
     assert.deepEqual(restored.view.goals[key],{persistent:true});
     await rpc({op:'plan',project,objective:key,revision:4,tasks:Array.from({length:9},(_,i)=>({
-      key:'stop'+i,title:'Check timetable for station '+i,domain:'code',criteria:['Preserve the destination.']
+      key:'stop'+i,title:'Check timetable for station '+i,domain:'code',criteria:['Preserve the destination.'],
+      depends:i===1?['stop0']:i===2?['stop1']:[]
     }))});
     await page.getByLabel('Filter by objective').selectOption(key);
     await report.getByRole('button',{name:'Check outcome'}).click();
@@ -708,6 +1161,86 @@ try{
     await report.getByRole('button',{name:'Check outcome'}).click();
     await report.getByText(/Tasks 1–8 of 9/).waitFor();
     assert.equal(await report.getByRole('alert').count(),0);
+    const station=i=>page.locator('button.task-card').filter({hasText:'Check timetable for station '+i});
+    await station(0).click();
+    await dialog().getByRole('button',{name:'Cancel task',exact:true}).click();
+    await dialog().getByText(/2 dependent tasks will be blocked/).waitFor();
+    await save('Confirm cancellation');
+    await station(2).getByText(/Prerequisite cancelled/).waitFor();
+    await station(3).getByText('Ready',{exact:true}).waitFor();
+    await report.getByRole('button',{name:'Refresh evidence'}).click();
+    await report.getByText('Incomplete',{exact:true}).waitFor();
+    const impact=report.getByText(/^Entire revision/);
+    assert.equal(await impact.innerText(),'Entire revision · 1 cancelled · 2 blocked by cancellation · 6 other unfinished');
+    await report.getByRole('button',{name:'Next tasks'}).click();
+    await report.getByText(/Task 9 of 9/).waitFor();
+    assert.equal(await impact.innerText(),'Entire revision · 1 cancelled · 2 blocked by cancellation · 6 other unfinished');
+    await station(2).click();
+    await dialog().getByText(/A prerequisite was cancelled/).waitFor();
+    await dialog().getByRole('button',{name:'Revise objective',exact:true}).click();
+    await dialog().getByLabel('Desired outcome').waitFor();
+    await page.keyboard.press('Escape');
+    await dialog().waitFor({state:'hidden'});
+    const oversized=Array.from({length:129},(_,i)=>'Add a route to stop '+i).join('\n');
+    const {objective}=await rpc({op:'objective',project,title:oversized});
+    const held=page.locator('.banner').filter({hasText:'at most 128 tasks'});
+    await held.getByRole('button',{name:'Revise request'}).click();
+    await dialog().getByText(/at most 128 tasks/).waitFor();
+    assert.equal(await dialog().getByLabel('Desired outcome').inputValue(),oversized);
+    await field('Desired outcome','Add a route to stop 1');
+    await save('Save revision');
+    await held.waitFor({state:'detached'});
+    const recovered=await read();
+    assert.equal(recovered.view.objectives[objective].revision,2);
+    assert(!recovered.goal_status[objective]?.problem && !recovered.jobs.length);
+
+    // Removing the final repository keeps the signed goal on its original
+    // revision. Only an explicit, current confirmation can remove it.
+    const measuredTitle='Document the next timetable and check the boarding count.';
+    const {objective:measured}=await rpc({op:'objective',project,title:measuredTitle,
+      goal:{expected:recovered.spec_hash,persistent:true,target:{check:'boarding',comparison:'at_most',value:'95'}}});
+    const {version,name,vision,allowed_providers,allowed_model_licenses}=recovered.view.spec;
+    const documents={version,name,vision,allowed_providers,allowed_model_licenses};
+    await rpc({op:'update_project',project,expected:recovered.spec_hash,spec:documents});
+    const detached=await read();
+    assert.equal(detached.view.spec.repos.length,0);
+    assert(detached.goal_status[measured].problem && detached.goal_status[key].problem);
+    const revise=page.locator('.banner').filter({hasText:measuredTitle}).getByRole('button',{name:'Revise request'});
+    const remove=dialog().getByRole('checkbox',{name:'Remove the repository goal for this revision'});
+    const confirm=dialog().getByRole('button',{name:'Save revision'});
+    await revise.click();
+    await dialog().getByText('boarding ≤ 95',{exact:true}).waitFor();
+    assert.equal(await dialog().getByLabel('Desired outcome').inputValue(),measuredTitle);
+    assert(!await remove.isChecked() && await confirm.isDisabled());
+    await remove.check();
+    assert(await confirm.isEnabled());
+    await rpc({op:'update_project',project,expected:detached.spec_hash,spec:{...documents,vision:'A guide to each stop.'}});
+    await dialog().getByRole('alert').filter({hasText:'Project inputs changed'}).waitFor();
+    assert(await confirm.isDisabled());
+    await save('Cancel');
+    const unchanged=await read();
+    assert.equal(unchanged.view.objectives[measured].revision,1);
+    assert.deepEqual(unchanged.view.goals[measured],detached.view.goals[measured]);
+    await revise.click();
+    assert(!await remove.isChecked() && await confirm.isDisabled());
+    await remove.check();
+    await save('Save revision');
+    const cleared=await read();
+    assert.equal(cleared.view.objectives[measured].revision,2);
+    assert.equal(cleared.view.objectives[measured].title,measuredTitle);
+    assert(!cleared.view.goals?.[measured] && !cleared.goal_status[measured]);
+    assert.deepEqual(cleared.view.goals[key],{persistent:true});
+    await page.getByLabel('Filter by objective').selectOption(key);
+    await click('Revise goal');
+    await dialog().getByText('Continuation from saved drafts will stop.').waitFor();
+    assert(!await remove.isChecked() && await confirm.isDisabled());
+    await remove.check();
+    await save('Save revision');
+    const documented=await read();
+    assert.equal(documented.view.objectives[key].revision,5);
+    assert.equal(documented.view.objectives[key].title,title);
+    assert(!documented.view.goals?.[key] && !documented.goal_status[key]);
+    assert(!documented.contribution.enabled && !documented.jobs.length);
     console.log('PASS persistent objectives, task board, signed numeric thresholds, clean opt-out and revisions');
   }
   async function connectProjects(){
@@ -780,6 +1313,20 @@ try{
     assert(spec.repos.every(r=>r.remote==='local/'+r.name && !r.writable.length));
     assert(!JSON.stringify(spec).includes(root));
     assert(state.assigned&&!state.validation&&!state.contribution.enabled&&!state.bindings.length);
+    await page.getByText('Read-only source access',{exact:true}).waitFor();
+    await page.getByText(/open Edit spec and approve specific writable paths/).waitFor();
+    await button('Set up environment').waitFor();
+    await click('Setup guide');
+    await dialog().getByText(/Read-only source access/).waitFor();
+    assert.equal(await dialog().getByText(/reviewed patch|Arrange candidate validation|Define an outcome/).count(),0);
+    await dialog().getByText('Discuss findings',{exact:true}).click();
+    await heading('Communications');
+    await navigate('Organization');
+    await click('New objective');
+    await dialog().getByText(/These sources are read-only/).waitFor();
+    await click('Close');
+    await navigate('Projects');
+    assert.equal(Object.keys((await rpc({op:'status'})).view.objectives).length,0);
     await page.setViewportSize({width:900,height:650});
     await click('Create project');
     await click('Import ProjectSpec');
@@ -789,7 +1336,7 @@ try{
     await click('Preview commits and access');
     await dialog().getByText(/2 editable now/).waitFor();
     await dialog().getByText('Provider permissions · Local only',{exact:true}).click();
-    for(const name of ['Claude API','Codex','Cursor'])
+    for(const name of ['Claude','Codex','Cursor'])
       await dialog().getByRole('checkbox',{name,exact:true}).check();
     assert(await button('Connect project').isDisabled());
     await click('Preview commits and access');
@@ -808,6 +1355,15 @@ try{
     assert.deepEqual(state.view.spec.allowed_providers,['claude','codex','cursor','local']);
     assert.equal(state.view.spec.publish,false);
     assert.equal(Object.keys(state.accounts).length,0);
+    await button('Choose models').waitFor();
+    assert.equal(await page.getByText('Read-only source access',{exact:true}).count(),0);
+    await click('Setup guide');
+    await dialog().getByText('Define an outcome',{exact:true}).waitFor();
+    await dialog().getByText('Connect models',{exact:true}).click();
+    await heading('Workforce');
+    await button('Connect provider').waitFor();
+    await page.getByRole('button',{name:/^(Find models for my team|Set up local model)$/}).waitFor();
+    await navigate('Projects');
     await click('Project providers');
     assert(await button('Save provider permissions').isDisabled());
     await dialog().getByRole('checkbox',{name:'Cursor',exact:true}).uncheck();
@@ -871,6 +1427,24 @@ try{
     assert.equal(active.intake.settings.limit,2);
     assert.deepEqual(active.view.spec,project.view.spec);
     assert(!active.contribution.enabled&&!active.jobs.length&&!active.bindings.length);
+    await click('Edit spec');
+    await dialog().getByText(/Continuous work will stop/).waitFor();
+    assert(await button('Save spec').isDisabled());
+    await field('ProjectSpec JSON',JSON.stringify(active.view.spec));
+    assert(await button('Save spec').isDisabled());
+    await save('Cancel');
+    assert.deepEqual(await rpc({op:'update_project',project:dev.id,expected:active.spec_hash,
+      spec:active.view.spec}),{ok:true});
+    const repeated=await current();
+    assert.equal(repeated.spec_hash,active.spec_hash);
+    assert.equal(repeated.intake.revision,active.intake.revision);
+    assert.equal(repeated.enrolled,true);
+    for(const label of ['Project providers','Project model licenses']){
+      await click(label);
+      await dialog().getByText(/Continuous work will stop/).waitFor();
+      await save('Cancel');
+    }
+    assert.equal((await current()).intake.revision,active.intake.revision);
     await click('Stop intake');
     await button('Choose sources').waitFor();
     const off=await current();
@@ -881,7 +1455,7 @@ try{
     await dialog().getByText('Try the coding example',{exact:true}).click();
     await button('Create example').waitFor();
     await dialog().getByText('Provider permissions · Local only',{exact:true}).click();
-    for(const label of ['Codex','Claude API','Cursor']){
+    for(const label of ['Codex','Claude','Cursor']){
       await dialog().getByLabel(label,{exact:true}).check();
     }
     await dialog().getByText(/Provider trial · Starts paused/).waitFor();
@@ -898,18 +1472,242 @@ try{
     await page.getByText(/two reviewers independent of the author/).waitFor();
     await fit();
     await capture('provider-trial');
-    for(const [service,title] of [['Claude API','Claude Messages API key'],['Cursor','Cursor SDK key']]){
-      await click('Assign '+service);
-      await dialog().getByText(title,{exact:true}).waitFor();
-      await click('Close');
-    }
+    const initialSettings=await rpc({op:'settings'});
+    await page.evaluate(()=>{window.trialProbe=[];});
+    const subscription=async()=>{
+      await click('Assign Claude');
+      await dialog().getByRole('button',{name:'Subscription',exact:true,pressed:true}).waitFor();
+      await dialog().getByText('Claude Code subscription',{exact:true}).waitFor();
+      assert.equal(await dialog().getByText('Claude Messages API key',{exact:true}).count(),0);
+      assert.equal(await dialog().getByRole('button',{name:'Add a new API key'}).count(),0);
+    };
+    await subscription();
+    await dialog().getByRole('button',{name:'Messages API',exact:true}).click();
+    await dialog().getByRole('button',{name:'Messages API',exact:true,pressed:true}).waitFor();
+    await dialog().getByText('Claude Messages API key',{exact:true}).waitFor();
+    assert.equal(await dialog().getByText('Claude Code subscription',{exact:true}).count(),0);
+    await save('Close');
+    await subscription();
+    await save('Close');
+    await click('Assign Cursor');
+    await dialog().getByText('Manual Cursor SDK key',{exact:true}).waitFor();
+    await save('Close');
+    const box=page.locator('section.trial').filter({has:page.getByRole('heading',{name:'Provider trial'})});
+    const initial=fresh.projects.find(p=>p.id===trial.id).coverage;
+    assert(!fresh.contribution.enabled);
+    trialCoverage={project:trial.id,coverage:initial,limits:fresh.limits_hash};
+    await box.getByRole('button',{name:'Review Codex',exact:true}).waitFor();
+    await page.evaluate(()=>{window.trialSetup=[];});
+    const checks=dialog().getByLabel('Run required candidate checks on this computer');
+    const enable='Enable trial validation';
+    const sendDirect=()=>checks.evaluate(node=>node.form.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})));
+    await click('Set up trial validation');
+    assert.equal(await button('One model').count(),0);
+    assert(await checks.evaluate(node=>node.required&&!node.checked));
+    assert(await button(enable).isDisabled());
+    await sendDirect();
+    assert.equal(await page.evaluate(()=>window.trialSetup.length),0);
+    await checks.check();
+    await dialog().getByText(/restart other authorized projects/).waitFor();
+    await sendDirect();
+    assert.equal(await page.evaluate(()=>window.trialSetup.length),0);
+    await approveActivation(enable);
+    assert(await button(enable).isEnabled());
+    await checks.uncheck();
+    assert.equal(await activation().count(),0);
+    assert(await button(enable).isDisabled());
+    await checks.check();
+    await approveActivation(enable);
+    // A changed device policy invalidates a form, including direct submission.
+    trialCoverage.limits='ab'.repeat(32);
+    await dialog().getByText(/project or device limits changed/).waitFor();
+    assert(await button(enable).isDisabled());
+    await sendDirect();
+    assert.equal(await page.evaluate(()=>window.trialSetup.length),0);
+    await save('Cancel');
+    await click('Set up trial validation');
+    await checks.check();
+    await approveActivation(enable);
+    await save(enable);
+    // A normal environment setup can still preserve a stopped machine.
+    await click('Set up environment');
+    assert(!await checks.isChecked());
+    assert.equal(await activation().count(),0);
+    await save('Save environment');
+    assert.deepEqual(await page.evaluate(()=>{
+      const requests=window.trialSetup;
+      delete window.trialSetup;
+      return requests;
+    }),[true,false].map(validation=>({op:'setup_environment',project:trial.id,validation,replicated:true,
+      roots:{},expected_limits:trialCoverage.limits,approved_spec:fresh.spec_hash})));
+    const one={...initial.directed,agents:2,planners:1,authors:1,reviewers:1,independent:1};
+    trialCoverage={project:trial.id,coverage:{validation:true,pending:1,directed:one,general:one}};
+    await box.getByText(/one more independent reviewer/).waitFor();
+    await box.getByText(/1 awaiting registration/).waitFor();
+    assert.equal(await box.getByText(/Local assignments cover/).count(),0);
+    const two={...one,agents:3,reviewers:2,independent:2,covered:true};
+    trialCoverage.coverage={validation:true,directed:two,general:one};
+    await box.getByText(/cover human requests and critical work only/).waitFor();
+    trialCoverage.coverage={validation:true,directed:two,general:two};
+    await box.getByText(/cover a routine proposal/).waitFor();
+    trialCoverage=null;
+    await box.getByText(/two reviewers independent of the author/).waitFor();
+    assert.deepEqual(await page.evaluate(()=>{
+      const calls=window.trialProbe;
+      delete window.trialProbe;
+      return calls;
+    }),[]);
     const still=await read();
     assert(still.view.paused&&!still.bindings.length&&!still.jobs.length);
     assert.equal(Object.keys(still.accounts).length,0);
+    assert.deepEqual(still.model_usage,[]);
+    assert.deepEqual(still.view,fresh.view);
+    assert.deepEqual(await rpc({op:'settings'}),initialSettings);
     assert(!(await current()).view.paused);
     console.log('Created a paused four-provider example with private inputs and no account access.');
     assert.equal(await readFile(join(app.dir,'Cargo.toml'),'utf8'),'This edit must stay outside the project.\n');
     console.log('Reviewed pinned checkouts, rejected a moved branch, connected both self projects, verified continuous work consent and preserved working edits');
+    await click('Create project');
+    await click('Import ProjectSpec');
+    await field('ProjectSpec JSON',JSON.stringify({...state.view.spec,name:'Hosted scheduling',allowed_providers:['codex']}));
+    await save('Create project');
+    await button('View providers').waitFor();
+    assert.equal(await button('Set up local model').count(),0);
+    await click('Setup guide');
+    await dialog().getByText('Connect models',{exact:true}).click();
+    await heading('Workforce');
+    assert.equal(await page.getByRole('button',{name:/^(Find models for my team|Set up local model)$/}).count(),0);
+    await click('Connect provider');
+    await dialog().getByText(/approve local access before connecting a provider/).waitFor();
+    assert.equal(await button('Check connection and list models').count(),0);
+    await click('Review local setup');
+    await dialog().getByText(/Approve the input paths and guest tools/).waitFor();
+    assert(await button('One model').isDisabled());
+    assert(await button('Local team').isDisabled());
+    await click('Close');
+    assert.deepEqual(await rpc({op:'settings'}),initialSettings);
+    console.log('Verified read-only project guidance and mixed and hosted model setup without connecting an account.');
+  }
+  async function projectRecap(){
+    const add=async name=>(await rpc({op:'create',spec:{version:1,name,vision:'Write clear notices for a local library.'}})).project;
+    const one=await add('Catalog');
+    const two=await add('Reading room');
+    const cli=(...args)=>JSON.parse(execFileSync(binary,['--home',home,'recap',...args],{cwd:root,encoding:'utf8'}));
+    const intro='Place the entrance sign beside the reading room';
+    const {objective}=await rpc({op:'objective',project:two,title:intro+'\n\nPrivate source details'});
+    await rpc({op:'plan',project:two,objective,revision:1,tasks:[{
+      key:'entrance',title:'Check the entrance sign',domain:'design',criteria:['Direction and distance must be visible']
+    }]});
+    for(let i=0;i<13;i++)await rpc({op:'objective',project:one,title:'Describe how to locate shelf '+i});
+    const before=cli();
+    assert.equal(before.total,14);
+    assert.equal(before.projects,2);
+    assert.equal(cli('--after',before.next).items.length,2);
+    await page.reload();
+    await heading('Organization');
+    await click('Catch up across projects');
+    await dialog().getByText('14 changed',{exact:true}).waitFor();
+    await click('Next page');
+    await dialog().getByText(/13–14 of 14/).waitFor();
+    await dialog().getByLabel('Project',{exact:true}).selectOption(two);
+    await dialog().getByText('1 changed',{exact:true}).waitFor();
+    await dialog().getByText(intro,{exact:true}).waitFor();
+    assert(!(await dialog().textContent()).includes('Private source details'));
+    await fit();
+    await capture('recap');
+    const map='Provide a plain-language entrance map.';
+    const {objective:successor}=await rpc({op:'objective',project:two,title:map});
+    await click('Mark this page seen');
+    await dialog().getByText(/progress changed/).waitFor();
+    assert.equal(cli('--project',two).changed,2);
+    await click('Refresh recap');
+    await dialog().getByText('2 changed',{exact:true}).waitFor();
+    await click('Mark this page seen');
+    await dialog().getByText('0 changed',{exact:true}).waitFor();
+    assert.equal(cli().changed,13);
+    await dialog().getByLabel('Include updates already seen').check();
+    await dialog().getByText(intro,{exact:true}).waitFor();
+    renewalProbe={project:two,predecessor:objective,successor};
+    await click('Open task');
+    await dialog().getByRole('heading',{name:'Task details'}).waitFor();
+    await dialog().getByText('Check the entrance sign',{exact:true}).waitFor();
+    await click('Close');
+    await heading('Task board');
+    const filter=page.getByLabel('Filter by objective');
+    assert.equal(await filter.inputValue(),objective);
+    // The board stays mounted when navigating back from a renewal.
+    const report=page.getByRole('region',{name:'Objective outcome'});
+    await filter.selectOption(successor);
+    await report.getByText(map,{exact:true}).waitFor();
+    await page.getByLabel('Filter tasks').fill('successor only');
+    await page.getByRole('button',{name:/^After adoption of Place the entrance sign/}).click();
+    await report.getByText(intro,{exact:true}).waitFor();
+    assert.equal(await filter.inputValue(),objective,'Linked maintenance history must select the predecessor');
+    assert.equal(await page.getByLabel('Filter tasks').inputValue(),'','A previous search must not hide the linked task');
+    await page.locator('.task-card').getByText('Check the entrance sign',{exact:true}).waitFor();
+    await click('Revise objective');
+    assert.equal(await dialog().getByLabel('Desired outcome').inputValue(),intro+'\n\nPrivate source details');
+    await click('Close');
+    renewalProbe=null;
+    await navigate('Organization');
+    await click('Catch up across projects');
+    await dialog().getByLabel('Include updates already seen').check();
+    await dialog().getByLabel('Project',{exact:true}).selectOption(one);
+    await dialog().getByText('13 changed',{exact:true}).waitFor();
+    await dialog().getByRole('button',{name:'Open objective'}).first().click();
+    await heading('Task board');
+    assert.notEqual(await page.getByLabel('Filter by objective').inputValue(),objective);
+    assert.equal(cli().changed,13);
+    assert.equal((await rpc({op:'status',project:two})).contribution.enabled,false);
+    const maintenance=(...args)=>JSON.parse(execFileSync(binary,['--home',home,'maintenance',...args],
+      {cwd:root,encoding:'utf8'}));
+    await navigate('Projects');
+    const panel=page.getByRole('region',{name:'Idle maintenance'});
+    await panel.getByText('Standard limit',{exact:true}).waitFor();
+    assert.equal(maintenance('status',one).window,null);
+    await panel.getByRole('button',{name:'Allow more suggestions'}).click();
+    await panel.getByLabel('Extra suggestions').fill('9');
+    const inspect=panel.getByRole('button',{name:'Review limits'});
+    assert(await inspect.isDisabled());
+    await panel.getByLabel('Extra suggestions').fill('2');
+    await inspect.click();
+    const approve=panel.getByRole('button',{name:'Sign these limits'});
+    await approve.waitFor();
+    await panel.getByLabel('Window in hours').fill('72');
+    assert.equal(await approve.count(),0);
+    assert.equal(maintenance('status',one).window,null);
+    await inspect.click();
+    await approve.waitFor();
+    await capture('renewal-terms');
+    alternateProbe=one;
+    await approve.click();
+    await panel.getByText('0 of 2 extra suggestions used',{exact:true}).waitFor();
+    await panel.getByText(/different approved local model can try once/).waitFor();
+    await panel.getByText('Local model status · Waiting for GPU load to settle').waitFor();
+    assert.equal(await panel.getByText(/wait for new direction/).count(),0);
+    inspectingProbe=true;
+    await panel.getByText('Inspecting project',{exact:true}).waitFor({timeout:12000});
+    assert.equal(await panel.getByText(/Waiting for GPU|can try once/).count(),0);
+    inspectingProbe=false;
+    alternateProbe=null;
+    const active=maintenance('status',one);
+    assert.deepEqual(active.window.terms,{count:2,hours:72,cooldown_hours:6});
+    assert(!active.local_enabled);
+    assert.equal(maintenance('status',two).window,null);
+    await panel.getByRole('button',{name:'Stop extra suggestions'}).click();
+    await panel.getByText('Standard limit',{exact:true}).waitFor();
+    const args=[one,'--count','1','--hours','12','--cooldown-hours','2'];
+    const preview=maintenance('inspect',...args);
+    assert.equal(maintenance('status',one).window.terms,null);
+    const signed=maintenance('enable',...args,'--approve',preview.approval);
+    assert.notEqual(signed.window.revision,active.window.revision);
+    assert.equal(maintenance('stop',one,'--revision',signed.window.revision).progress.phase,'disabled');
+    const final=await rpc({op:'status',project:one});
+    assert(!final.contribution.enabled&&!final.jobs.length&&!final.bindings.length);
+    assert.equal(Object.keys(final.accounts).length,0);
+    assert.equal(cli().changed,13);
+    console.log('Verified owner-only extra maintenance limits and revocation across CLI and dashboard, with no automatic enrollment.');
+    console.log('Verified encrypted catch-up across two projects, paging, stale acknowledgement rejection, scope and links without worker access.');
   }
   async function projectFocus(){
     const settings=await rpc({op:'settings'});
@@ -944,9 +1742,63 @@ try{
     assert.equal(await localProjects.count(),3);
     assert.equal(await localProjects.getByText('0 independent reviewers',{exact:true}).count(),3);
     assert.equal(await localProjects.getByText('Needs a planner, an author, and two independent reviewers',{exact:true}).count(),3);
+    assert.equal(await localProjects.getByText(/No eligible local models/).count(),3);
     await fit();
     await capture('team-coverage');
     await toggle.click();
+    // A third model is available only against the directed reserve.
+    // Keep all model counts fixed while changing the local validation grant.
+    const project=await page.evaluate(()=>window.currentTeam.project);
+    const profile=await rpc({op:'status',project});
+    const initial=profile.projects.find(p=>p.id===project).coverage;
+    assert(initial.enrolled&&!initial.operator_reviews);
+    const general={...initial.general,agents:2,planners:1,authors:1,reviewers:1,independent:1,covered:false};
+    const directed={...general,agents:3,reviewers:2,independent:2,covered:true};
+    for(const [validation,expected] of [
+      [false,'Candidate checks need a trusted validator'],
+      [true,'Enough models for human requests and critical work only']
+    ]){
+      trialCoverage={project,coverage:{general,directed,validation}};
+      await page.reload();
+      await heading('Organization');
+      await toggle.getByText(expected,{exact:true}).waitFor();
+      await click('Setup guide');
+      const models=dialog().getByRole('button',{name:/Connect models/});
+      await models.getByText(expected).waitFor();
+      await models.getByText('1 agent needs the reserved allowance').waitFor();
+      await dialog().getByText('Review provider allowances',{exact:true}).waitFor();
+      assert.equal(await dialog().getByText('Arrange candidate validation',{exact:true}).count(),Number(!validation));
+    }
+    // Keep ordinary coverage full. Only the first project snapshot relies on
+    // hosted reviewers. Inspect the warning before supplying any identity.
+    const author={...general,agents:1,independent:0};
+    const sources={issues:{remote:'fixture/demo',repository_id:'402',selection:'labelled'},limit:2,follow_ups:true};
+    for(const [local_models,expected,account,settings] of [
+      [author,'Needs two independent reviewers','claude-included',sources],
+      [directed,'Routine model roles covered','messages-api',null]
+    ]){
+      const mixed={...directed,agents:local_models.agents+2,reviewers:local_models.reviewers+2,independent:local_models.independent+2};
+      trialCoverage={project,coverage:{general:mixed,directed:mixed,validation:true,local_models},invite:{account,settings}};
+      await page.reload();
+      await heading('Organization');
+      await toggle.getByText('Routine work covered',{exact:true}).waitFor();
+      await toggle.click();
+      await team.getByText(/This snapshot counts eligible agents/).waitFor();
+      const fallback=localProjects.first().locator('.local-models');
+      await fallback.getByText('Local models only',{exact:true}).waitFor();
+      assert((await fallback.innerText()).includes(expected));
+      await click('Invite');
+      await dialog().getByLabel('Device identity').waitFor();
+      assert.equal(await dialog().getByText(/Signing immediately makes personal Claude Code unavailable/).count(),Number(account==='claude-included'));
+      assert.equal(await dialog().getByText(/Signing immediately pauses GitHub issue imports and review follow-ups/).count(),Number(!!settings));
+      assert.equal(await dialog().getByText(/Reapprove the sources in Projects → Continuous work/).count(),Number(!!settings));
+      assert.equal(await dialog().getByText(/invalidates pending approvals/).count(),1);
+      await fit();
+    }
+    trialCoverage=null;
+    await page.reload();
+    await heading('Organization');
+    await toggle.getByText('Needs a planner, an author, and two independent reviewers',{exact:true}).waitFor();
     await click('Project focus');
     const mode=name=>dialog().getByRole('button',{name:new RegExp('^'+name)});
     const rule=dialog().getByLabel('Priority rule');
@@ -1042,6 +1894,90 @@ try{
     assert.equal((await rpc({op:'settings'})).contribution.enabled,false);
     assert.equal((await rpc({op:'status'})).jobs.length,0);
     console.log('Verified dynamic weights, live draft estimates, work mix, strict focus, CLI, stale edits and restart');
+    await projectSwitches(one,two,three);
+  }
+  async function projectSwitches(catalog,reading,events){
+    const selector=page.getByLabel('Current project',{exact:true});
+    const opening=page.getByText('Opening project…',{exact:true});
+    await selector.selectOption(events);
+    await button('Resume').waitFor();
+    // Hold real status replies at the webview boundary. A second selection
+    // queues behind the first, so release each one explicitly without sleeps.
+    await page.evaluate(()=>{
+      const api=window.__TAURI_INTERNALS__;
+      const invoke=api.invoke;
+      const probe=window.switchProbe={};
+      probe.finish=()=>{api.invoke=invoke;probe.release?.();delete window.switchProbe;};
+      api.invoke=async(command,args)=>{
+        const reply=await invoke(command,args);
+        if(command==='control'&&args.request.op==='status'&&probe.next&&args.request.project===probe.next){
+          probe.waiting=probe.next;
+          probe.next=null;
+          const result=await new Promise(resolve=>probe.release=resolve);
+          probe.waiting=null;
+          if(result==='reject')throw Error('Project status unavailable');
+          if(result)return invoke(command,{request:{...args.request,project:result}});
+        }
+        return reply;
+      };
+    });
+    const select=async id=>{
+      await page.evaluate(id=>{window.switchProbe.next=id;},id);
+      await selector.selectOption(id);
+      await opening.waitFor();
+    };
+    const held=id=>page.waitForFunction(id=>window.switchProbe.waiting===id,id);
+    const release=result=>page.evaluate(result=>window.switchProbe.release(result),result);
+    try{
+      await select(catalog);
+      await held(catalog);
+      for(const name of ['Resume','Invite','New objective'])assert.equal(await button(name).count(),0,name+' still targets Events');
+      for(const name of ['Search workspace','Setup guide','Attention queue'])assert(await button(name).isDisabled(),name+' opened a stale project');
+      assert(await button('Stop local').isEnabled(),'Emergency stop must remain available');
+      await page.keyboard.press('Control+k');
+      assert.equal(await dialog().count(),0,'Search shortcut exposed the previous project');
+      await navigate('Memory');
+      assert.equal(await button('Record decision').count(),0);
+      await navigate('Organization');
+      await select(reading);
+      await release('reject');
+      await held(reading);
+      assert.equal(await page.getByText(/The dashboard lost its connection/).count(),0,'Superseded failure disconnected the current project');
+      assert.equal(await page.getByRole('alert').count(),0);
+      await release();
+      await button('New objective').waitFor();
+      assert.equal(await selector.inputValue(),reading);
+
+      await select(catalog);
+      await held(catalog);
+      await select(events);
+      await release();
+      await held(events);
+      assert(await opening.isVisible(),'Superseded success ended the current switch');
+      assert.equal(await selector.inputValue(),events);
+      await release(catalog);
+      await page.getByRole('alert').filter({hasText:'Couldn’t open Events. Still viewing Reading room.'}).waitFor();
+      assert.equal(await selector.inputValue(),reading,'An unrelated fallback project replaced the prior selection');
+      await select(catalog);
+      await held(catalog);
+      await release('reject');
+      await page.getByRole('alert').filter({hasText:'Couldn’t open Catalog. Still viewing Reading room.'}).waitFor();
+      assert.equal(await selector.inputValue(),reading,'Rejected switch left the selector on the failed project');
+    }finally{
+      await page.evaluate(()=>window.switchProbe.finish());
+    }
+    await selector.selectOption(catalog);
+    await click('New objective');
+    await dialog().getByText('Catalog',{exact:true}).waitFor();
+    const title='Add references to the new library catalog.';
+    await field('Desired outcome',title);
+    await save('Submit objective');
+    for(const project of [catalog,reading,events]){
+      const {view}=await rpc({op:'status',project});
+      assert.equal(Object.values(view.objectives).some(o=>o.title===title),project===catalog,'The objective must land only in Catalog');
+      if(project===events)assert(view.paused,'Switching must not resume paused work');
+    }
+    console.log('Verified delayed, stale, mismatched and rejected project switches, emergency stop availability and objective destination.');
   }
   async function ollamaImport(){
     const source=process.env.KITHRAIL_TEST_OLLAMA;
@@ -1396,6 +2332,28 @@ try{
     assert.equal(await dialog().getByText(/Loading artifact/).count(),0);
     await capture('validation-away');
     await click('Close');
+    validationProbe.scope='review';
+    const badge=page.locator('nav button[aria-label="Reviews"] small');
+    await badge.waitFor({timeout:12000});
+    assert.equal(await badge.textContent(),'1');
+    await page.locator('.review-card').click();
+    await dialog().getByRole('button',{name:/^Retry with /}).click();
+    const retry=dialog().getByRole('button',{name:'Allow another attempt'});
+    await retry.waitFor();
+    validationProbe.scope='superseded';
+    await dialog().getByText(/The objective changed.*earlier revision/).waitFor({timeout:12000});
+    assert.equal(await retry.count(),0);
+    await click('Close');
+    assert.equal(await badge.count(),0);
+    await page.getByText('No open reviews',{exact:true}).waitFor();
+    await click('All candidates · 1');
+    await page.locator('.review-card').filter({hasText:'earlier revision'}).waitFor();
+    validationProbe.scope='round';
+    await page.locator('.review-card').filter({hasText:'earlier task round'}).waitFor({timeout:12000});
+    await click('Attention queue');
+    await dialog().getByText('No outstanding decisions',{exact:true}).waitFor();
+    await click('Close');
+    delete validationProbe.scope;
     validationProbe.correction=true;
     await navigate('Task board');
     const card=page.locator('button.task-card').filter({hasText:'Plan express services'});
@@ -1474,9 +2432,53 @@ try{
   await click('Close');
   await click('Revise');
   assert.equal(await dialog().getByLabel('Desired outcome').inputValue(),'Check station spacing before defining local lines');
-  await field('Desired outcome','Define local lines before adding express services');
-  await save('Save revision');
+  const revisedOutcome='Define local lines before adding express services';
+  await field('Desired outcome',revisedOutcome);
+  if(process.env.KITHRAIL_TEST_LIMITS==='1'){
+    // Hold an actual poll of revision 2 across the write, then hold the read
+    // of revision 3. Neither the write receipt nor the old poll can unlock
+    // a new editor. Leave the daemon and the captured snapshots unmodified.
+    await page.evaluate(()=>{
+      const api=window.__TAURI_INTERNALS__;
+      const invoke=api.invoke;
+      const probe=window.revisionProbe={};
+      const old=new Promise(resolve=>probe.releaseOld=resolve);
+      const fresh=new Promise(resolve=>probe.releaseFresh=resolve);
+      probe.finish=()=>{
+        api.invoke=invoke;
+        probe.releaseOld();
+        probe.releaseFresh();
+        delete window.revisionProbe;
+      };
+      api.invoke=async(command,args)=>{
+        const reply=await invoke(command,args);
+        if(command==='control'){
+          if(args.request.op==='steer')probe.saved=true;
+          if(args.request.op==='status'){
+            if(probe.saved){probe.fresh=true;await fresh;}
+            else{probe.old=true;await old;}
+          }
+        }
+        return reply;
+      };
+    });
+    try {
+      await page.waitForFunction(()=>window.revisionProbe.old,null,{timeout:15000});
+      const submit=dialog().getByRole('button',{name:'Save revision',exact:true});
+      await submit.click();
+      await page.waitForFunction(()=>window.revisionProbe.saved);
+      await page.evaluate(()=>window.revisionProbe.releaseOld());
+      await page.waitForFunction(()=>window.revisionProbe.fresh);
+      assert(await dialog().isVisible());
+      assert(await submit.isDisabled());
+    } finally {
+      await page.evaluate(()=>window.revisionProbe.finish());
+    }
+    await dialog().waitFor({state:'hidden'});
+  }else await save('Save revision');
   await click('Define tasks');
+  await dialog().getByText(revisedOutcome,{exact:true}).waitFor();
+  assert.equal(await dialog().getByText(/This objective changed while you were editing/).count(),0);
   await field('Acceptance criteria','Include a map and stop list.');
   await save('Add to board');
   await navigate('Control center');
@@ -1518,8 +2520,12 @@ try{
   for (const provider of ['Codex','Claude','Cursor','Local']) {
     const input=dialog().getByLabel(provider+' agents',{exact:true});
     assert.equal(await input.inputValue(),'1');
-    await input.fill('0');
+    const minimum=provider==='Local'?1:0;
+    assert.equal(await input.getAttribute('min'),String(minimum));
+    await input.fill(String(minimum-1));
     assert.equal(await input.evaluate(el=>el.validity.rangeUnderflow),true);
+    await input.fill(String(minimum));
+    assert.equal(await input.evaluate(el=>el.validity.valid),true);
     await input.fill('17');
     assert.equal(await input.evaluate(el=>el.validity.rangeOverflow),true);
     await input.fill(provider==='Codex'?'2':provider==='Claude'?'3':'1');
@@ -1577,11 +2583,22 @@ try{
   await page.reload();await heading('Organization');
   if(process.env.KITHRAIL_TEST_LIMITS==='1'){
     for(const [mode,text] of [['sync','at least 9 MiB per sync'],['disabled','Artifact transfers are paused'],
+            ['minute','at least 9 MiB in a single minute'],
+            ['minute-exact','The largest artifact and its request need at least 9 MiB in a single minute'],
+            ['window','Waiting for space in this computer’s rolling peer allowance'],
+            ['clock','A recorded transfer is ahead of this computer’s clock'],
             ['quota','at least 9 MiB of total capacity'],['disk','Free space on the disk containing this profile']]){
       transferProbe=mode;
       await page.reload();await heading('Organization');await navigate('Resources');
       await page.getByText(text,{exact:false}).waitFor();
       await page.getByText('Last project sync finished in 5.3s',{exact:true}).waitFor();
+      if(mode==='minute'||mode==='minute-exact')await page.getByText('Review Device budgets in Control center.',{exact:false}).waitFor();
+      if(mode==='minute-exact'){
+        await page.getByText('Sync records and other transfers can raise that minimum.',{exact:false}).waitFor();
+        assert.equal(await page.getByText('Waiting for space in this computer’s rolling peer allowance',{exact:false}).count(),0);
+      }
+      if(mode==='window')await page.getByText('8.0 MiB remains for all peers.',{exact:false}).waitFor();
+      if(mode==='clock')assert.equal(await page.getByText('Waiting for space in this computer’s rolling peer allowance',{exact:false}).count(),0);
       const recovered=mode==='disk'?'2 interrupted syncs':'1 interrupted sync';
       await page.getByText('Recovered '+recovered+' for this project since startup',{exact:true}).waitFor();
       if(hostProbe){
@@ -1594,9 +2611,17 @@ try{
           await page.getByText(mode==='disk'?'The Linux service has used its available memory':'Linux reports that tasks are stalled',{exact:false}).waitFor();
         }
       }
+      if(mode==='clock'){
+        await navigate('Control center');
+        await page.getByText('Reserved for the recorded day',{exact:true}).waitFor();
+        await page.getByText('The clock is earlier than a recorded electricity reservation.',{exact:false}).waitFor();
+        await page.getByText('Peer synchronization is waiting for the clock',{exact:false}).waitFor();
+        assert.equal(await page.getByText('Compute paused until the next allowance',{exact:false}).count(),0);
+      }
       if(mode==='disk'){
         if(hostProbe)await page.getByText('Reserved for this job · 512.0 MiB memory · 1.0 GiB disk').waitFor();
         if(hostProbe)await page.getByText('VM transfers · 12.0 MiB of 16.0 MiB · 10 source files').waitFor();
+        if(hostProbe)await page.getByText('Generating · 1 CPU thread · First text in 15.2 s · 32 B',{exact:true}).waitFor();
         await capture('disk-pressure');
         if(hostProbe){
           await navigate('Intelligence');
@@ -1791,7 +2816,9 @@ try{
        env:{PATH:'/usr/bin:/bin',HOME:root,GIT_CONFIG_NOSYSTEM:'1'},encoding:'utf8'}).trim();
   }
   git('init','-q','-b','work/rail');
-  git('remote','add','origin','https://name:fixture-secret@github.com/private/rail.git');
+  if(process.env.KITHRAIL_TEST_ACCESS!=='1'){
+    git('remote','add','origin','https://name:fixture-secret@github.com/private/rail.git');
+  }
   await writeFile(join(checkout,'links.sh'),'echo train\n');
   await writeFile(join(checkout,'.env'),'fixture-secret');
   await writeFile(join(checkout,'Cargo.lock'),`version = 4
@@ -1884,6 +2911,59 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
   assert(!JSON.stringify(local).includes('fixture-secret'));
   assert.equal(await readFile(join(checkout,'links.sh'),'utf8'),'unsaved edit');
   await capture('imported');
+  if(process.env.KITHRAIL_TEST_ACCESS==='1'){
+    assert.equal(git('remote'),'');
+    const panel=page.locator('section.continuous');
+    await panel.getByRole('button',{name:'Choose sources'}).click();
+    const source=panel.getByLabel('Public GitHub issues');
+    assert.equal(await source.inputValue(),'');
+    await panel.getByText(/review follow-ups work without GitHub/).waitFor();
+    await source.selectOption(repo.name);
+    const warning=panel.getByText(/Check the GitHub path before previewing/);
+    await warning.waitFor();
+    assert((await warning.innerText()).includes(repo.remote));
+    assert.equal(intakePreviews.length,0);
+    const terms=panel.getByLabel('New issue work on this publisher');
+    const review=panel.getByRole('button',{name:'Review issue holds…'});
+    assert.equal(await terms.inputValue(),'');
+    await terms.selectOption('reward');
+    await panel.getByText(/Only this publisher waits for a paid permit/).waitFor();
+    await panel.getByRole('button',{name:'Preview sources'}).click();
+    await review.waitFor();
+    await terms.selectOption('funded');
+    await review.waitFor({state:'hidden'});
+    await panel.getByRole('button',{name:'Preview sources'}).click();
+    await review.click();
+    await source.selectOption('');
+    assert.deepEqual(heldPreviews.map(p=>p.request.issue_hold),['reward','funded']);
+    assert.deepEqual(heldReviews,[{...heldPreviews[1].request,project:imported.id,device:local.device.id,
+      expected:'b'.repeat(64),spec:local.spec_hash,revision:local.intake.revision}]);
+    assert.deepEqual((await rpc({op:'status',project:imported.id})).intake,local.intake);
+    await warning.waitFor({state:'hidden'});
+    await panel.getByRole('button',{name:'Preview sources'}).click();
+    await panel.getByRole('button',{name:'Enable continuous work'}).waitFor();
+    assert.equal(intakePreviews.length,1);
+    assert.equal(intakePreviews[0].project,imported.id);
+    assert.equal(intakePreviews[0].request.follow_ups,true);
+    assert.equal(intakePreviews[0].request.issue_hold,undefined);
+    await panel.getByRole('button',{name:'Cancel'}).click();
+    const after=await rpc({op:'status',project:imported.id});
+    assert.deepEqual(after.intake,local.intake);
+    assert(!after.contribution.enabled);
+    intakeProbe=imported.id;
+    await panel.getByText('7 skipped',{exact:true}).waitFor({timeout:13000});
+    await panel.getByText(/#11, #15 · Shorten the title/).waitFor();
+    await panel.getByText(/#12 · Use a clear/).waitFor();
+    await panel.getByText(/#13 · Reserved work/).waitFor();
+    await panel.getByText(/2 · Already known/).waitFor();
+    await panel.getByText(/1 · Could not verify the issue/).waitFor();
+    await panel.getByText(/Issue intake resumes when a slot opens/).waitFor();
+    await panel.getByText(/New issues require external funding on this publisher/).waitFor();
+    intakeProbe=null;
+    await panel.getByText('7 skipped',{exact:true}).waitFor({state:'hidden',timeout:13000});
+    assert.deepEqual((await rpc({op:'status',project:imported.id})).intake,local.intake);
+    assert.equal(intakePreviews.length,1);
+  }
   if(process.env.KITHRAIL_TEST_LIMITS==='1'){
     partialProbe=imported.id;
     await navigate('Projects');
@@ -1999,8 +3079,11 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
   const consent=dialog().getByLabel(/Allow local generation and automatic VM work/);
   assert.equal(await consent.isChecked(),false);
   await dialog().getByText(/All projects wait for 10 minutes without input/).waitFor();
+  await approveActivation('Save environment');
   await capture('environment');
   await consent.check();
+  assert(!await activation().isChecked());
+  assert(await button('Save environment').isDisabled());
   await dialog().getByText(/This applies to every project on this computer/).waitFor();
   await click('Cancel');
   assert.equal((await rpc({op:'status',project:imported.id})).contribution.idle_seconds,600);
@@ -2016,7 +3099,22 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
   assert.equal(await button('Check subscription').count(),0);
   await capture('provider-restricted');
   await click('Close');
-  await click('Find models for my team');
+  // The form freezes its recommendation at the click. Free disk space and
+  // memory can change between that sample and a later independent RPC.
+  async function openTeam(label,project){
+    const trigger=button(label).first();
+    await trigger.evaluate(node=>{
+      window.openedTeam=null;
+      node.addEventListener('click',()=>{
+        window.openedTeam=structuredClone(window.currentTeam);
+      },{capture:true,once:true});
+    });
+    await trigger.click();
+    const snapshot=await page.evaluate(()=>window.openedTeam);
+    assert.equal(snapshot?.project,project);
+    return snapshot;
+  }
+  const offered=await openTeam('Find models for my team',imported.id);
   assert(await button('Local team').evaluate(b=>b.classList.contains('selected')));
   await dialog().getByText('Recommended here',{exact:true}).waitFor();
   await capture('team');
@@ -2032,6 +3130,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
     const supplied=models.filter(id=>profile.installed.includes(id)).length;
     const consent=dialog().getByRole('checkbox',{name:/Download .*Apache/});
     assert.equal(await dialog().getByText('Installed',{exact:true}).count(),supplied);
+    await approveActivation('Enable local team');
     if(supplied===models.length){
       assert.equal(await consent.count(),0);
       assert(await button('Enable local team').isEnabled());
@@ -2041,7 +3140,14 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
       assert(await consent.evaluate(node=>node.required && !node.checkValidity()));
     }
   }
-  await checkTeamConsent(await rpc({op:'status',project:imported.id}));
+  await checkTeamConsent(offered);
+  // An approval for the recommended team cannot silently switch to one
+  // model. Neither selection is sent to the daemon in this display case.
+  await click('One model');
+  await approveActivation('Enable local work');
+  await click('Local team');
+  assert(!await activation().isChecked());
+  assert(await button('Enable local team').isDisabled());
   await click('Cancel');
   const afterwards=await rpc({op:'status',project:imported.id});
   assert(!afterwards.bindings.length && !afterwards.contribution.enabled);
@@ -2132,7 +3238,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
   assert(seeded.example && seeded.replicated_input && !seeded.contribution.enabled);
   assert.equal(Object.keys(seeded.view.objectives).length,1);
   assert(!seeded.view.spec.publish && !seeded.bindings.length);
-  await click('Set up local team');
+  const exampleTeam=await openTeam('Set up local team',example.id);
   if(seeded.guest_gaps?.length){
     assert(!testGuest);
     assert(seeded.guest_gaps.some(g=>g.detail.includes('python3')));
@@ -2143,7 +3249,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
   assert(await button('Local team').evaluate(b=>b.classList.contains('selected')));
   assert(await dialog().getByLabel('Use the signed shared snapshot').isChecked());
   assert(await dialog().getByLabel('Run required candidate checks on this computer').isChecked());
-  await checkTeamConsent(seeded);
+  await checkTeamConsent(exampleTeam);
   await button('Enable local team').waitFor();
   await capture('example-team');
   }
@@ -2238,6 +3344,7 @@ async function schedulerProject(checkout){
   await dialog().getByLabel('Run required candidate checks on this computer').check();
   await dialog().getByText('Guest checks · 1',{exact:true}).click();
   await dialog().getByText('Protected inputs · 5',{exact:true}).waitFor();
+  assert.equal(await activation().count(),0);
   await save('Save environment');
   const approved=await state();
   assert.deepEqual(approved.contribution,{...initial.contribution,enabled:true});
@@ -2334,6 +3441,7 @@ async function selfProject(checkout) {
   assert.equal(await command.textContent(),'/bin/sh -ec\n'+reference.checks[0].argv[2]);
   assert.equal(await command.evaluate(el=>getComputedStyle(el).whiteSpace),'pre-wrap');
   await capture('self-environment');
+  await approveActivation('Save environment');
   await save('Save environment');
   const [record]=(await rpc({op:'status'})).projects;
   const current=()=>rpc({op:'status',project:record.id});
@@ -2444,6 +3552,7 @@ async function liveSample(){
   const foreground=process.env.KITHRAIL_TEST_WHILE_ACTIVE==='1';
   if(foreground) await allowActive.check();
   await capture('live-team');
+  await approveActivation('Enable local team');
   await click('Enable local team');
   await heading('Workforce');
   assert.deepEqual((await status()).contribution,{
@@ -2466,7 +3575,15 @@ async function liveSample(){
       for(const job of d.jobs){
         const progress=job.progress;
         if(!progress)continue;
-        assert.deepEqual(Object.keys(progress).sort(),['phase','response_bytes','step','transfer','turns','usage']);
+        assert.deepEqual(Object.keys(progress).sort(),['cpu_threads','first_text_ms','phase','response_bytes','step','transfer','turns','usage']);
+        if(progress.cpu_threads!=null){
+          assert(Number.isInteger(progress.cpu_threads)&&progress.cpu_threads>=1&&progress.cpu_threads<=64);
+          assert(['Loading weights','Reading prompt','Generating'].includes(progress.phase));
+        }
+        if(progress.first_text_ms!=null){
+          assert(Number.isSafeInteger(progress.first_text_ms)&&progress.first_text_ms>=0);
+          assert(progress.response_bytes>0);
+        }
         if(progress.transfer){
           const meter=progress.transfer;
           assert.deepEqual(Object.keys(meter).sort(),['last_transfer','limit','source_bytes','source_files','used']);

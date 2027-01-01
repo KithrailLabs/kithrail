@@ -1,7 +1,8 @@
 <script lang="ts">
   import WorkSource from './WorkSource.svelte';
+  import HeldCall from './HeldCall.svelte';
   import type { Desk } from './workspace.svelte';
-  import { samples, focusLabel, inFocus, elapsed, ratio, label, short, type Objective } from './client';
+  import { samples, focusLabel, inFocus, elapsed, ratio, label, short, workerActivity, type Objective } from './client';
   import Portrait from './Portrait.svelte';
   import TeamCoverage from './TeamCoverage.svelte';
   import Badge from './Badge.svelte';
@@ -16,12 +17,12 @@
     {title:'Agents',count:ws.agents.length,desc:ws.live.length+(ws.live.length===1?' active claim':' active claims'),icon:UsersRound,color:'lilac',page:'Workforce' as const},
     {title:'Objectives',count:ws.objectives.length,desc:d.metrics.objectives+' achieved',icon:Flag,color:'blue',page:'Task board' as const},
     {title:'Tasks completed',count:ws.current?.done??0,desc:'of '+(ws.current?.tasks??0)+' current tasks',icon:CheckCheck,color:'mint',page:'Task board' as const},
-    {title:'In review',count:ws.candidates.filter(c=>['review','visual'].includes(d.gates[c.id])).length,desc:ws.pending+' need attention',icon:ShieldCheck,color:'amber',page:'Reviews' as const}
+    {title:'In review',count:ws.reviews.open.filter(c=>['review','visual'].includes(d.gates[c.id])).length,desc:ws.pending+' need attention',icon:ShieldCheck,color:'amber',page:'Reviews' as const}
   ]);
   let feed=$derived([...d.activity.filter(a=>!a.project||a.project===ws.project),...(d.history??[]).map(h=>({project:ws.project,time:h.time,message:h.summary,error:false}))].sort((a,b)=>b.time-a.time).slice(0,8));
   function progress(o:Objective){
     const items=ws.tasks.filter(t=>t.objective===o.id && t.revision===o.revision);
-    return {total:items.length,done:items.filter(t=>t.accepted).length};
+    return {total:items.length,done:items.filter(t=>t.accepted).length,cancelled:items.filter(t=>t.cancelled).length};
   }
 </script>
 {#snippet node()}
@@ -127,10 +128,10 @@
     <section class="banner">
       <span class="symbol lilac"><Cpu size={21}/></span>
       <div class="grow"><strong>Choose a worker for this computer</strong><p>Choose an approved model or invite a trusted peer to handle execution.</p></div>
-      {#if view.spec.allowed_providers.includes('local')}
+      {#if ws.localAllowed&&!ws.hostedAllowed}
         <button onclick={()=>ws.open('setup',d.local_team?'team':undefined)}>{d.local_team?'Find models for my team':'Set up local model'}<ArrowRight size={15}/></button>
       {:else}
-        <button onclick={()=>ws.navigate('Workforce')}>View providers<ArrowRight size={15}/></button>
+        <button onclick={()=>ws.navigate('Workforce')}>{ws.localAllowed?'Choose models':'View providers'}<ArrowRight size={15}/></button>
       {/if}
     </section>
   {:else if d.blocked==='Memory pressure'&&(d.health.memory_pressure||d.health.linux_memory)}
@@ -160,6 +161,7 @@
         {#each ws.objectives.slice(0,6) as o}
           {@const p=progress(o)}
           {@const dismissed=ws.view?.dismissed?.includes(o.id)}
+          {@const hold=d.subscription_holds?.planning[o.id]}
           <article class="objective">
             <div class="row"><Badge value={o.priority}/><span class="subtle">Revision {o.revision}</span><span class="space"></span><small>{elapsed(o.created,d.time)}</small></div>
             <h3>{view?.origins?.[o.id]?o.title.split('\n')[0]:o.title}</h3>
@@ -168,6 +170,10 @@
             {#if dismissed}<small>Dismissed · Revise to bring this request back</small>
             {:else if p.total}
               <div class="row"><progress max={p.total} value={p.done}></progress><small>{p.done} / {p.total}</small></div>
+              {#if p.cancelled&&!d.goal_status?.[o.id]?.problem}<small class="amber">Incomplete · {p.cancelled} cancelled · Revise to update the plan</small>{/if}
+            {:else if d.goal_status?.[o.id]?.problem}
+              {#if !view?.goals?.[o.id]}<small class="amber">{d.goal_status?.[o.id]?.problem}</small>{/if}
+            {:else if hold}<HeldCall {ws} {hold}/>
             {:else}<div class="row muted"><Clock3 size={14}/>Awaiting a plan</div>{/if}
             <div class="row actions">
               {#if !o.planned&&!dismissed}<button class="small-btn" onclick={()=>ws.open('plan',o.id)}><ListTree size={14}/>Define tasks</button>{/if}
@@ -176,14 +182,14 @@
             </div>
           </article>
         {:else}
-          <div class="empty"><span class="symbol"><Flag/></span><h3>What should the team build?</h3>
-            <p>Describe an outcome and how to verify it. You can revise it as work progresses.</p>
+          <div class="empty"><span class="symbol"><Flag/></span><h3>{ws.readOnlySources?'What should the team investigate?':'What should the team build?'}</h3>
+            <p>{ws.readOnlySources?'You can plan work and discuss the pinned sources. Changes require writable paths in Projects.':'Describe an outcome and how to verify it. You can revise it as work progresses.'}</p>
             <button onclick={()=>ws.open('objective')}><Plus size={15}/>Add first objective</button>
           </div>
         {/each}
       </section>
       <section class="panel">
-        <div class="panel-title"><h2>Recent activity</h2><Activity size={17} class="muted"/></div>
+        <div class="panel-title"><h2>Recent activity</h2><button class="text-btn" onclick={()=>ws.open('recap')}>Catch up across projects<ArrowUpRight size={14}/></button></div>
         {#each feed as a}
           <div class="feed-row">{#if a.error}<TriangleAlert size={15} class="amber"/>{:else}<CircleCheck size={15} class="mint"/>{/if}
             <span class="grow">{a.message}</span><small>{elapsed(a.time,d.time)}</small>
@@ -197,13 +203,11 @@
       <section class="panel">
         <div class="panel-title"><h2>Workforce</h2><button class="text-btn" onclick={()=>ws.navigate('Workforce')}>See all<ArrowUpRight size={14}/></button></div>
         {#each ws.agents.slice(0,6) as [id,a]}
-          {@const remote=d.peer_work?.find(j=>j.agent===id)}
-          {@const claim=ws.live.find(c=>c.agent===id)}
-          {@const job=d.jobs.find(j=>j.agent===id)}
+          {@const activity=workerActivity(d,id,a,ws.live.find(c=>c.agent===id))}
           <button class="list-item bare" onclick={()=>ws.open('agent',id)}>
             <Portrait avatar={a.profile.avatar} size={40} name={ws.name(id)}/>
-            <div class="grow"><strong>{ws.name(id)}</strong><small class="clip">{claim?view.tasks[claim.task]?.work.title:a.model}</small></div>
-            <Badge value={job||claim||remote?'running':a.node!==d.device.id&&!d.peers[a.node]?.online?'offline':'idle'} text={job?.label??remote?.label}/>
+            <div class="grow"><strong>{ws.name(id)}</strong><small class="clip">{activity.task?view.tasks[activity.task]?.work.title??a.model:a.model}</small></div>
+            <Badge value={activity.value} text={activity.text}/>
           </button>
         {:else}
           <div class="empty small-empty"><UsersRound size={24}/><h3>No agents connected</h3><p>Each model chooses its own name and portrait the first time it connects through a provider on this device.</p>

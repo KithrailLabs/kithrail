@@ -4,21 +4,25 @@
   import {request,size,type RegistryPlan} from './client';
   import type {Desk} from './workspace.svelte';
   import Installation from './Installation.svelte';
+  import {defaultRegistryLimit,registryRequest,runtimeSuggestion} from './registry';
   let {ws}:Desk=$props();
   const project=untrack(()=>ws.project);
   const expected=untrack(()=>ws.data?.spec_hash);
-  let stale=$derived(expected!==ws.data?.spec_hash || project!==ws.project);
   let installed=$derived(ws.data?.cargo);
   let paths=$state<string[]>([]);
   let selected=$state<string[]>([]);
   let preview=$state.raw<RegistryPlan>();
-  let limit=$state(128);
+  let stale=$derived(expected!==ws.data?.spec_hash||project!==ws.project||
+    (!!preview&&preview.installed?.id!==installed?.id));
+  let limit=$state<number|undefined>(defaultRegistryLimit);
+  let suggestion=$derived(runtimeSuggestion(preview));
   let count=$derived(preview?.plan?.packages.length??0);
   let missing=$derived(count-(preview?.cached??0));
   let busy=$state(false);
   let message=$state('');
   let removing=$state(false);
   let confirmed=$state(false);
+  let approval=$derived(registryRequest({preview,selected,limit,confirmed,stale}));
   let active=$derived(ws.data?.installation);
   let filter=$state('');
   let rows=$derived((preview?.plan?.packages??[]).filter(p=>p.name.toLowerCase().includes(filter.trim().toLowerCase())));
@@ -38,8 +42,8 @@
   onMount(()=>{void inspect(true);});
   async function submit(event:SubmitEvent){
     event.preventDefault();
-    if(!preview?.id || ws.working || stale || !confirmed || !count)return;
-    await ws.act('prepare_cargo',{project,locks:selected,id:preview.id,quota_mib:missing?limit:0},'Offline dependencies ready. Run baseline checks to verify the project.');
+    if(!approval||ws.working||busy||active)return;
+    await ws.act('prepare_cargo',{project,...approval},'Offline dependencies ready. Run baseline checks to verify the project.');
   }
 </script>
 
@@ -55,7 +59,7 @@
   </div>
 {:else}
   <form onsubmit={submit}>
-    <p>Prepare an offline registry from committed Cargo.lock files. Guests unpack the verified crates on a private disk.</p>
+    <p>Review the committed Cargo.lock files on this computer. Guests unpack the verified crates on a private disk.</p>
     {#if installed}
       <div class="row"><Box size={16}/><span class="space">{installed.count} packages installed · {size(installed.bytes)}</span>
         <button type="button" class="small-btn" disabled={ws.working} onclick={()=>removing=true}>Remove…</button>
@@ -91,18 +95,25 @@
           </div>
           {#if missing}
             <label>Maximum registry download in MiB
-              <input required type="number" min="1" max="4096" step="1" bind:value={limit} disabled={ws.working} onchange={()=>confirmed=false}/>
+              <input required type="number" min="1" max="4096" step="1" bind:value={limit} disabled={ws.working} oninput={()=>confirmed=false}/>
             </label>
+            {#if suggestion}
+              <small>A previous Kithrail runtime setup downloaded about 136 MiB with an empty cache. This revision may differ.</small>
+              {#if limit===undefined||limit<suggestion}
+                <button type="button" class="text-btn" disabled={ws.working}
+                  onclick={()=>{limit=suggestion;confirmed=false;}}>Use a {suggestion} MiB limit for this download</button>
+              {/if}
+            {/if}
             <small>The limit covers index data and compressed archives. Kithrail sends the requested package names and versions to crates.io. Private registries and Git dependencies need a custom image.</small>
           {/if}
           <label class="check"><input type="checkbox" bind:checked={confirmed} required disabled={ws.working}/>
-            {missing?'Allow this one-time download and prepare the registry':'Use the verified cache without network access'}{installed?', replacing the existing layer':''}</label>
+            {missing?'Allow this one-time download'+(limit?' up to '+limit+' MiB':'')+' and prepare the registry':'Use the verified cache without network access'}{installed?', replacing the existing layer':''}</label>
         {:else}<p>This selection has no external crates.io dependencies.</p>{/if}
       {/if}
     {/if}
     <div class="modal-actions">
       <button type="button" disabled={ws.working} onclick={()=>ws.close()}>Cancel</button>
-      <button class="primary" type="submit" disabled={stale||busy||!count||ws.working||!confirmed}>Prepare registry</button>
+      <button class="primary" type="submit" disabled={busy||ws.working||!approval}>Prepare registry</button>
     </div>
   </form>
 {/if}

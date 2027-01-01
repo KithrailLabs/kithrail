@@ -2,6 +2,7 @@
   import {untrack} from 'svelte';
   import {ShieldCheck} from '@lucide/svelte';
   import type {Desk} from './workspace.svelte';
+  import {projectRevisionNotice} from './client';
   import ProviderOptions,{hosted} from './ProviderOptions.svelte';
 
   let {ws}:Desk=$props();
@@ -26,9 +27,9 @@
 <form onsubmit={save}>
   <h3>{spec.name}</h3>
   <ProviderOptions bind:selected disabled={ws.working||stale} expanded local={retained.includes('local')}/>
-  <div class="hint"><ShieldCheck size={17}/><span>This changes the shared project specification and invalidates earlier evidence. Review access again on each computer. Local model licenses, account limits and publishing permissions stay unchanged.</span></div>
+  <div class="hint"><ShieldCheck size={17}/><span>{projectRevisionNotice(ws.data!)} Local model licenses and account limits stay unchanged.</span></div>
   {#if affected.length}
-    <p class="amber">Removing access blocks {affected.length} connected {affected.length===1?'model':'models'} on this device. Other projects keep their settings.</p>
+    <p class="amber">Removing access blocks {affected.length} connected {affected.length===1?'model':'models'} on this device. Before re-enrolling, withdraw each blocked model under Projects → Local access. Other projects keep their settings.</p>
   {/if}
   {#if stale}<p role="alert" class="amber">The project changed. Reopen this panel to review the new settings.</p>{/if}
   <div class="modal-actions">

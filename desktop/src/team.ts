@@ -12,12 +12,14 @@ export function roleSummary(r:WorkerRoles) {
 }
 
 export function roleNotes(c:TeamCoverage) {
+  const reserved=c.directed.agents-c.general.agents;
   return [
     c.pending&&c.pending+' awaiting registration',
     c.restricted&&c.restricted+' outside provider or license rules',
     c.delayed&&c.delayed+' waiting to retry',
     c.unfunded&&c.unfunded+' without available allowance',
-    c.directed.agents>c.general.agents&&(c.directed.agents-c.general.agents)+' limited to human requests and critical work'
+    c.provider_paused&&c.provider_paused+' paused by provider limits',
+    reserved>0&&reserved+(reserved===1?' agent needs':' agents need')+' the reserved allowance'
   ].filter(Boolean).join(' · ');
 }
 
@@ -28,6 +30,15 @@ export function operatorSummary(c:TeamCoverage) {
   return 'Routine changes need four operators across authorship, validation and review.';
 }
 
+export function teamSummary(c:TeamCoverage) {
+  if(c.operator_reviews)return operatorSummary(c);
+  if(!c.directed.covered)return roleSummary(c.directed);
+  // The reserve covers model calls. Candidate checks need a separate grant.
+  if(!c.validation)return 'Candidate checks need a trusted validator';
+  if(!c.general.covered)return 'Enough models for human requests and critical work only';
+  return roleSummary(c.general);
+}
+
 export function coverageSummary(p:Project,focus?:ProjectMode) {
   if(p.role==='contributor')return 'Contributor access';
   if(p.paused)return 'Project paused';
@@ -35,11 +46,8 @@ export function coverageSummary(p:Project,focus?:ProjectMode) {
   if(focus&&!inFocus(focus,p.id))return 'Outside project focus';
   const c=p.coverage;
   if(!c?.enrolled)return 'Review project access';
+  if(c.provider_paused&&!c.directed.agents)return 'Check provider limits';
   if(c.pending&&!c.directed.agents)return 'Awaiting registration';
   if(c.unfunded&&!c.directed.agents)return 'Check the allowance';
-  if(c.operator_reviews)return operatorSummary(c);
-  if(!c.general.covered&&c.directed.covered)return 'Ready for human requests and critical work';
-  if(!c.directed.covered)return roleSummary(c.directed);
-  if(!c.validation)return 'Candidate checks need a trusted validator';
-  return roleSummary(c.general);
+  return teamSummary(c);
 }

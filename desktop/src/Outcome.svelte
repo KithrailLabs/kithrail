@@ -2,6 +2,7 @@
   import {ArrowUpRight, Copy, FileCheck2, RotateCw} from '@lucide/svelte';
   import {elapsed,label,number,request,reviewWeight,short,type ExternalCommit} from './client';
   import ReviewTally from './ReviewTally.svelte';
+  import {budgetNotice,type BudgetWindow} from './allowance';
   import type {Desk} from './workspace.svelte';
   import Badge from './Badge.svelte';
 
@@ -16,15 +17,18 @@
     checks:{name:string;proof:string;reviewer:string|null;here:boolean;passed:boolean;reading:string|null}[];
     findings:Finding[];witness_needed:boolean;witness_problem:string|null};
   type Summary = {title:string;status:string;checked_at:number;total_tasks:number;next:string|null;after:string|null;
+    planning_hold?:string|null;
+    maintenance?:{agent:string;note:string}|null;
     snapshot:string;offset:number;
     revision:number;paused:boolean;problem:string|null;publication:{label:string;detail:string};
+    cancellation?:{cancelled:number;blocked:number;independent_remaining:number;next:string}|null;
     local_baseline:{check:string;value:string}|null;
     page_counts:{attempts:number;suspensions:number;additional_proposals:number;implementation_tokens:number};
     tasks:{task:string;title:string;state:string;next:string;resumable:string|null;question:string|null;total_results:number;
       attempts:{attempt:string;model:string|null;agent:string;provider:string|null;failure:string|null;checkpoint:string|null}[];
       results:Result[]}[];
-    local_allowances:{provider:string;remaining:number;directed:number;estimated:boolean;cap_micros:number;
-      billed_micros:number;held_micros:number;open:number}[];
+    local_allowances:(BudgetWindow & {provider:string;remaining:number;directed:number;estimated:boolean;
+      expires?:number|null;authorized?:boolean;cap_micros:number;billed_micros:number;held_micros:number;open:number})[];
     decisions:{id:string;title:string;current:boolean;text:string}[]};
   function approvalCount({reviews}:Result){
     if(!reviews.length)return 'No reviews yet';
@@ -100,10 +104,22 @@
   {#if data}
     <div class="report">
       <div class="line">
-        <strong>{data.status==='paged'?'Task evidence':label(data.status)}</strong>
+        <strong>{data.planning_hold?'Planning on hold here':data.status==='paged'?'Task evidence':label(data.status)}</strong>
         <small>Revision {data.revision} · checked {elapsed(data.checked_at,d.time)}</small>
       </div>
       {#if data.problem}<p class="amber">{data.problem}</p>{/if}
+      {#if data.cancellation}
+        {@const c=data.cancellation}
+        <p class="amber">Entire revision · {c.cancelled} cancelled · {c.blocked} blocked by cancellation{data.problem?'':` · ${c.independent_remaining} other unfinished`}</p>
+        {#if !data.problem}<p>{c.next}</p>{/if}
+      {/if}
+      {#if data.planning_hold}<p class="amber">{data.planning_hold}</p>{/if}
+      {#if data.maintenance}
+        {@const source=data.maintenance}
+        <button class="text-btn" onclick={()=>ws.open('memory',source.note)}>
+          Why {ws.name(source.agent)} proposed this work<ArrowUpRight size={14}/>
+        </button>
+      {/if}
       {#if data.status==='separate_proposals'}
         <p class="amber">The proposals passed separately. Combine the changes and run the checks again before treating the objective as verified.</p>
       {/if}
@@ -116,7 +132,7 @@
         {/each}
       </div>
       {#if data.next||data.after}
-        <small>{data.tasks.length===1?`Task ${data.offset+1}`:`Tasks ${data.offset+1}–${data.offset+data.tasks.length}`} of {data.total_tasks}. Checks and counts cover this page only.</small>
+        <small>{data.tasks.length===1?`Task ${data.offset+1}`:`Tasks ${data.offset+1}–${data.offset+data.tasks.length}`} of {data.total_tasks}. Checks and the four figures above cover this page only.</small>
       {/if}
       {#each data.tasks as task (task.task)}
         <details open={data.tasks.length===1}>
@@ -253,7 +269,8 @@
         <summary>Allowances on this computer</summary>
         <small>Current account windows include other work using the same account.</small>
         {#each data.local_allowances as a}
-          <p>{label(a.provider)} · {a.estimated?'estimated ':''}{number(a.remaining)} regular units available · {number(a.directed)} for directed work</p>
+          {@const notice=a.authorized===false?'The device grant is inactive.':budgetNotice(a,a.expires,ws.data?.time)}
+          <p>{label(a.provider)} · {#if notice}{notice}{:else}{a.estimated?'estimated ':''}{number(a.remaining)} regular units in the local budget · {number(a.directed)} for directed work{/if}</p>
           <small>{a.cap_micros?(a.billed_micros/1e6).toFixed(6)+' USD recorded · '+(a.held_micros/1e6).toFixed(6)+' USD reserved':'Additional spending disabled'} · {a.open} reservations</small>
         {:else}<p>No hosted account is assigned here.</p>{/each}
       </details>

@@ -38,7 +38,9 @@
   <small>{panel.count} independent {panel.count===1?'result':'results'} · {panel.missing.length} outstanding</small>
   {#if panel.suspended}<strong class="amber">Recommendations suspended</strong>{/if}
   {#if panel.reason}<small class:amber={panel.suspended||panel.pending}>{panel.reason}</small>
-  {:else if panel.eligible_for_comparison}<small class="mint">Eligible for a local comparison when resources permit</small>{/if}
+  {:else if panel.eligible_for_comparison&&!panel.suspended&&!panel.pending}
+    <small class="mint">Eligible for automatic discovery when local permissions, timing and resources allow.</small>
+  {/if}
   {#if panel.needed_mib}<small>{panel.needed_mib.toLocaleString()} MiB needed · {panel.free_mib.toLocaleString()} MiB free after reserve</small>{/if}
   {#each panel.missing as peer}
     <small>{ws.device(peer.device)} · {peer.eligible?peer.online?'Awaiting result':'Offline':'Evaluation access changed'}</small>

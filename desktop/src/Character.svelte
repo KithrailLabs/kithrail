@@ -4,13 +4,15 @@
   import { samples, label, number, clone, catalog, rate, fullName, strengths } from './client';
   import { Dices, RotateCcw, ShieldCheck } from '@lucide/svelte';
   import Portrait from './Portrait.svelte';
+  import AgentLifecycle from './AgentLifecycle.svelte';
   let {ws}:Desk=$props();
   const {kind,id}=untrack(()=>ws.modal!);
   const preview=kind==='portrait';
   const agent=untrack(()=>ws.view?.agents[id]);
   const stats=untrack(()=>ws.data?.experience[id]);
   const best=$derived(strengths(ws.data?.fit?.[id],!ws.view?.spec.repos.length));
-  const editable=preview||agent?.node===untrack(()=>ws.data?.device.id);
+  const retired=$derived(!!ws.view?.retired_agents?.[id]||ws.data?.lifecycle?.[id]?.state==='retired');
+  const editable=$derived(preview||(!retired&&agent?.node===ws.data?.device.id));
   const initial=agent?.profile??{name:'',presentation:'',avatar:samples[1]};
   const slots=Object.keys(catalog) as (keyof typeof catalog)[];
   let profile=$state(clone(initial));
@@ -29,6 +31,7 @@
     {#if agent}
       <h2>{ws.name(id)}</h2>
       <p>{label(agent.provider)} · {agent.model}</p><small>{number(agent.context)} context · {ws.device(agent.node)}</small>
+      {#if agent.profile.personality}<p>{label(agent.profile.personality)}</p>{/if}
       <div class="tags">{#each best.slice(0,2) as item}<code>{item.label}</code>{:else}<small>Learning strengths</small>{/each}</div>
     {:else}<small>Kithrail catalog · v1</small><p>Preview original parts. Each new agent makes its own selection.</p>{/if}
   </div>
@@ -61,7 +64,9 @@
           </label>
         {/each}
       </div>
+    {:else if retired}<p>Retired · This agent’s contributions and history are preserved.</p>
     {:else}<p>{profile.presentation} · Only the originating computer can edit this agent.</p>{/if}
+    {#if agent&&ws.data?.lifecycle?.[id]}<AgentLifecycle {ws} {id}/>{/if}
   </div>
 </div>
 <div class="modal-actions">

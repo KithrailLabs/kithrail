@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { Copy, GitPullRequest } from '@lucide/svelte';
+  import { Copy, GitPullRequest, Lightbulb } from '@lucide/svelte';
   import type { Desk } from './workspace.svelte';
   let {ws,objective,report=false}:Desk & {objective:string;report?:boolean}=$props();
   let confirming=$state('');
   let origin=$derived(ws.view?.origins?.[objective]);
+  let maintenance=$derived(ws.view?.maintenance?.[objective]);
   let item=$derived(ws.view?.objectives[objective]);
   let key=$derived([ws.project,objective,item?.revision].join('/'));
   let body=$derived(item?.title.split('\n').slice(1).join('\n').trim());
@@ -39,6 +40,21 @@
       <details><summary>{item.revision>1?'Current request':origin.kind==='github'?'Imported report':'Verification criterion'}</summary>
         <p class="prose">{body}</p>
       </details>
+    {/if}
+  </div>
+{:else if maintenance && item}
+  <div class="source">
+    <button class="text-btn" onclick={()=>ws.open('memory',maintenance!.note)}>
+      <Lightbulb size={14}/> {item.revision>1?'Originally suggested':'Suggested'} by {ws.name(maintenance.agent)} · Why this work?
+    </button>
+    {#if item.revision>1}<small>Revised by the team</small>{/if}
+    {#if maintenance.renewal}
+      {@const previous=ws.view?.objectives[maintenance.renewal.predecessor]}
+      {#if previous}
+        <button class="text-btn" disabled={ws.working} onclick={()=>void ws.reveal({
+          project:ws.project,objective:previous.id,revision:previous.revision,task:null,candidate:null
+        })}>After adoption of {previous.title}</button>
+      {/if}
     {/if}
   </div>
 {/if}

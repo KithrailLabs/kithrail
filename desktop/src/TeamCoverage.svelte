@@ -2,7 +2,7 @@
   import {ChevronRight, UsersRound} from '@lucide/svelte';
   import {inFocus, type WorkerRoles} from './client';
   import type {Desk} from './workspace.svelte';
-  import {coverageSummary, roleNotes} from './team';
+  import {coverageSummary, roleNotes, roleSummary} from './team';
 
   let {ws}:Desk=$props();
   let d=$derived(ws.data!);
@@ -27,7 +27,7 @@
     <ChevronRight size={15} class="arrow"/>
   </summary>
   <div class="inside">
-    <p>One agent can cover several kinds of work. Counts reflect current access and available allowance. Authors cannot review their own changes.</p>
+    <p>This snapshot counts eligible agents on this computer, including hosted models. It reflects current access and available allowance. One agent can fill several roles. Authors cannot review their own changes.</p>
     {#each [current,...others] as project (project.id)}
       {@const c=project.coverage}
       {@const here=project.id===current.id}
@@ -54,6 +54,27 @@
             {@render count(c.directed)}
           {/if}
           {#if roleNotes(c)}<small class="amber">{roleNotes(c)}</small>{/if}
+          {#if c.local_models}
+            {@const local=c.local_models}
+            <small class="local-models" class:amber={!local.covered&&c.general.covered}>
+              <strong>Local models only</strong> ·
+              {#if !local.agents}No eligible local models
+              {:else if c.operator_reviews}Requires other operators
+              {:else if local.covered}Routine model roles covered
+              {:else}{roleSummary(local)}{/if}
+            </small>
+            {#if local.agents&&local.agents!==c.general.agents}
+              {@render count(local)}
+            {/if}
+          {/if}
+          {#if c.review_test_needed}
+            <div class="line">
+              <small class="amber">{c.review_test_needed} local {c.review_test_needed===1?'reviewer needs':'reviewers need'} a passing private test. Other assignments keep their existing permissions.</small>
+              {#if here&&d.model_trials?.retest}
+                <button class="text-btn" onclick={()=>ws.open('trials','retest')}>Review tests<ChevronRight size={14}/></button>
+              {/if}
+            </div>
+          {/if}
           <small>{c.validation?'Candidate checks enabled':'Candidate checks off here'} · {c.general.assistants} for assistance · {c.general.discovery} for discovery</small>
           {#if c.visual_checks}
             <small>Visual checks · {c.directed.visual} with image review access. Text-only approvals need a separate signed inspection.</small>

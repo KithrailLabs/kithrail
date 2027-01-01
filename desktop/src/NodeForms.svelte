@@ -14,6 +14,11 @@
   const d=untrack(()=>ws.data!);
   const view=d.view;
   const project=view?.project;
+  const inviteStatus=$derived(kind==='invite'&&project&&ws.data?.view?.project===project?ws.data:null);
+  const personalClaude=$derived(project&&inviteStatus?.bindings.some(b=>b.provider==='claude'&&b.account==='claude-included'&&
+    !b.disabled&&!b.personal_blocked&&b.projects.includes(project)));
+  const intake=$derived(inviteStatus?.intake);
+  const sources=$derived([intake?.settings?.issues&&'GitHub issue imports',intake?.settings?.follow_ups&&'review follow-ups'].filter(Boolean).join(' and '));
   const limits=$state(clone(d.contribution));
   const providerSlots=limits.provider_slots;
   const resources=$state(clone(d.resource_limits));
@@ -62,11 +67,24 @@
   const missing=group.filter(m=>!d.installed.includes(m.name));
   const total=missing.reduce((bytes,m)=>bytes+m.bytes,0);
   const largest=Math.max(0,...group.map(m=>m.ram_mib));
+  // A live sample can clear a warning, but never changes the models or
+  // the downloads this person is about to approve.
+  const teamReserve=resources.guest.memory_mib+limits.min_free_mib;
+  let teamMemory=$derived.by(()=>{
+    const current=ws.data;
+    if(!current||current===d||current.limits_hash!==d.limits_hash){
+      return {available:plan?.available_memory_mib,extra:plan?.extra_memory_mib};
+    }
+    const {total_mib,free_mib}=current.health;
+    if(!total_mib||free_mib>total_mib)return {available:null,extra:null};
+    return {available:Math.max(0,free_mib-teamReserve),extra:Math.max(0,largest+teamReserve-free_mib)};
+  });
   const reviewBlock=evaluationBlock(d);
   const trustedHere=!reviewBlock;
   const localAllowed=view?.spec.allowed_providers.includes('local');
-  let environment=$state(id==='environment'||!localAllowed);
-  let validation=$state(!!trustedHere&&!planningOnly&&(d.validation||!configuredHere()));
+  const trialValidation=kind==='setup'&&id==='trial-validation';
+  let environment=$state(trialValidation||id==='environment'||!localAllowed);
+  let validation=$state(!trialValidation&&trustedHere&&!planningOnly&&(d.validation||!configuredHere()));
   function configuredHere(){return d.bindings.some(b=>b.projects.includes(project??''));}
   async function browse(name:string){
     try{
@@ -74,7 +92,7 @@
       if(folder)roots[name]=folder;
     }catch(e){ws.issue=String(e);}
   }
-  const usable=!plan?.problem&&group.length>0&&group.length===members.length&&largest+resources.guest.memory_mib+limits.min_free_mib<=d.health.total_mib;
+  const usable=!plan?.problem&&group.length>0&&group.length===members.length&&largest+teamReserve<=d.health.total_mib;
   const configured=!!view && d.bindings.some(b=>b.provider==='local'&&b.projects.includes(view.project));
   let selected=$derived(models.find(m=>m.name===model));
   let rules=$derived(ws.data?.model_licenses);
@@ -86,6 +104,19 @@
   let discover=$state(false);
   let teamDiscover=$state(false);
   let active=$state(d.contribution.idle_seconds===0);
+  // Validation and local model setup both enable the device scheduler.
+  // An environment-only save with checks off leaves the scheduler alone.
+  let activates=$derived(kind==='setup'&&!d.contribution.enabled&&(!environment||validation));
+  let activationApproved=$state(false);
+  let setupChanged=$derived(kind==='setup'&&(!d.limits_hash||ws.data?.limits_hash!==d.limits_hash||
+    ws.data?.contribution.enabled!==d.contribution.enabled||ws.project!==project||ws.data?.spec_hash!==d.spec_hash));
+  let setupBlocked=$derived(setupChanged||activates&&!activationApproved||
+    trialValidation&&(!validation||!trustedHere||planningOnly||!environment));
+  function setupMode(mode:'model'|'team'|'environment'){
+    environment=mode==='environment';
+    team=mode==='team';
+    activationApproved=false;
+  }
   $effect(()=>{
     const b=d.bindings.find(b=>b.model===model&&b.provider==='local'&&b.projects.includes(project??''));
     gpu=d.bindings.find(binding=>binding.model===model&&binding.provider==='local')?.gpu??false;
@@ -115,7 +146,8 @@
         const expires=days?Math.floor(Date.now()/1000)+days*86400:0;
         await ws.act('invite',{project,grant:{device,role,trusted:role!=='contributor'&&trusted,expires},ttl:valid*3600},'Invitation signed',v=>output=JSON.stringify(v));
       }else if(kind==='setup'){
-        const access={project,approved_spec:d.spec_hash,validation,roots:replicated?{}:Object.fromEntries(Object.entries(roots).filter(([,v])=>v?.trim())),replicated};
+        if(setupBlocked)return;
+        const access={project,approved_spec:d.spec_hash,expected_limits:d.limits_hash,validation,roots:replicated?{}:Object.fromEntries(Object.entries(roots).filter(([,v])=>v?.trim())),replicated};
         if(environment){
           const change=validation&&!d.contribution.headless&&active!==(d.contribution.idle_seconds===0);
           await ws.act('setup_environment',change?{...access,while_active:active}:access,validation?'Candidate validation enabled':'Environment saved');
@@ -184,6 +216,12 @@
         <label class="check"><input type="checkbox" bind:checked={trusted}/>Trust validation and review evidence from this device</label>
       {/if}
       <div class="hint amber"><KeyRound size={18}/>Signing grants access to project history and shared files. It rotates the project key and invalidates pending approvals.</div>
+      {#if personalClaude}
+        <div class="hint amber"><AlertTriangle size={18}/>Signing immediately makes personal Claude Code unavailable for this project, even before the device joins. Check local team coverage first.</div>
+      {/if}
+      {#if intake?.active&&sources}
+        <div class="hint amber"><AlertTriangle size={18}/>Signing immediately pauses {sources}. {intake.publisher?'Reapprove the sources':'Ask the publisher to reapprove the sources'} in Projects → Continuous work.</div>
+      {/if}
     {:else if kind==='join'}
       <p>Confirm the owner’s full device ID separately. Never paste a recovery key or a provider credential.</p>
       <label>Verified owner ID<input class="mono" required bind:value={expectedOwner} minlength="64" maxlength="64" spellcheck="false"/></label>
@@ -194,24 +232,58 @@
     {:else if kind==='setup'&&view}
       <GuestGaps issue={d.guest_issue} {gaps} edit={()=>ws.open('settings','guest')}/>
       {#if planningOnly&&d.validation}<p class="warning">Saving this setup turns off local validation for this project.</p>{/if}
-      <div class="segmented stretch">
-        <button type="button" class:selected={!team&&!environment} disabled={!localAllowed} onclick={()=>{environment=false;team=false;}}>One model</button>
-        <button type="button" class:selected={team} disabled={!localAllowed||!plan} onclick={()=>{environment=false;team=true;}}>Local team</button>
-        <button type="button" class:selected={environment} onclick={()=>{environment=true;team=false;}}>Environment</button>
-      </div>
+      {#if trialValidation}
+        <strong>Trial validation</strong>
+        <p>Run the required checks on each proposed fix for {view.spec.name}. Existing provider assignments stay unchanged.</p>
+        {#if planningOnly}<p class="warning">This trial needs a compatible guest before you can enable validation.</p>{/if}
+        {#if view.paused}<small>The trial stays paused until you resume it separately.</small>{/if}
+      {:else}
+        <div class="segmented stretch">
+          <button type="button" class:selected={!team&&!environment} disabled={!localAllowed} onclick={()=>setupMode('model')}>One model</button>
+          <button type="button" class:selected={team} disabled={!localAllowed||!plan} onclick={()=>setupMode('team')}>Local team</button>
+          <button type="button" class:selected={environment} onclick={()=>setupMode('environment')}>Environment</button>
+        </div>
+      {/if}
       {#if environment}
-        <p>Approve the input paths and guest tools for this project without adding a model or downloading weights.</p>
-        {#if configuredHere()}<p>Existing models keep their project access. Withdraw them in Local access if you only want to run checks here.</p>{/if}
+        {#if !trialValidation}
+          <p>Approve the input paths and guest tools for this project without adding a model or downloading weights.</p>
+          {#if configuredHere()}<p>Existing models keep their project access. Withdraw them in Local access if you only want to run checks here.</p>{/if}
+        {/if}
       {:else if team}
         <div class="stack">
           <strong>Find models for my team</strong>
           {#if plan}
             {#if Object.keys(holds).length}
-              <small class="amber" role="status">Recommendations on hold · {Object.keys(holds).length}. See Project reports in Resources.</small>
+              <small class="amber" role="status">Recommendations on hold · {Object.keys(holds).length}. Check private tests and project reports in Resources.</small>
+              {#if !group.length}
+                {#each Object.entries(holds) as [name,reason]}
+                  <small>{imports[name]??names[name]??name} · {reason}</small>
+                {/each}
+                <p>Kithrail skipped these weights. Other authorized providers can keep working. You can import a compatible model or wait for qualified peers.</p>
+                {#if ws.data?.model_trials?.retest?.models.some(item=>item.held)}
+                  <button type="button" onclick={()=>ws.open('trials','retest')}>Review private test results</button>
+                {/if}
+              {/if}
             {/if}
-            <small>{plan.peers} trusted {plan.peers===1?'peer':'peers'} online · {plan.reviewers} peer {plan.reviewers===1?'reviewer':'reviewers'} · {size(plan.memory_mib*1048576)} for a model here</small>
+            <small>{plan.peers} trusted {plan.peers===1?'peer':'peers'} online · {plan.reviewers} peer {plan.reviewers===1?'reviewer':'reviewers'}</small>
+            <small>RAM for one model after the guest and your reserve · {teamMemory.available==null?'Waiting for a reading':size(teamMemory.available*1048576)+' available'} · {size(plan.memory_mib*1048576)} maximum</small>
+            {#if usable && !groupBlocked && teamMemory.extra}
+              <div class="hint amber" role="status">
+                <strong>The largest model may need to wait</strong>
+                <p>It needs {teamMemory.extra.toLocaleString()} MiB more free RAM to run with the guest. You can save this team now or reopen the list to check for lighter models.</p>
+              </div>
+            {/if}
             {#if d.policy?.public_reviews}
               <p>Each independent operator counts once. Extra models here can help with other tasks, but a change written here needs three other operators for validation and review.</p>
+            {:else if plan.review_gap && !planningOnly && group.length && !groupBlocked}
+              {@const gap=plan.review_gap}
+              <div class="hint amber" role="status">
+                <strong>{gap.missing===1?'One more reviewer needed':'Two more reviewers needed'}</strong>
+                <p>A routine change written here needs {gap.missing===1?'another independent reviewer':'two more independent reviewers'} to finish. Other connected providers can help.</p>
+                {#if gap.extra_disk_mib}
+                  <small>To fit a full team, free at least {gap.extra_disk_mib.toLocaleString()} MiB before downloading and reopen this list. Kithrail may suggest different models.</small>
+                {/if}
+              </div>
             {/if}
             {#if plan.peer_strengths.length}<small>Peers have a track record in {plan.peer_strengths.map(key=>trialSkill[key].toLowerCase()).join(', ')}.</small>{/if}
             <p>{planningOnly?'This computer can help with planning, classification and assistance. Compatible peers handle implementation and validation.':'Kithrail looks for coverage across the project, checks available licenses and prefers weights already here. The models can take turns using memory.'}</p>
@@ -313,8 +385,8 @@
         {/if}
       {/if}
       {#if !!trustedHere&&!planningOnly}
-        <label class="check"><input type="checkbox" bind:checked={validation}
-          onchange={e=>{if(e.currentTarget.checked&&view.spec.git_metadata?.length)replicated=false;}}/>Run required candidate checks on this computer</label>
+        <label class="check"><input type="checkbox" required={trialValidation} bind:checked={validation}
+          onchange={e=>{activationApproved=false;if(e.currentTarget.checked&&view.spec.git_metadata?.length)replicated=false;}}/>Run required candidate checks on this computer</label>
         {#if validation}
           <small>Uses a fresh VM for each candidate. Results and approved evidence are shared with authorized peers.</small>
           {#if view.spec.checks.length}<details class="item"><summary>Guest checks · {view.spec.checks.length}</summary>
@@ -326,7 +398,7 @@
         {#if d.contribution.headless}
           <div class="hint"><ShieldCheck size={17}/>Headless mode skips the idle check for this computer. You can change it in Control center.</div>
         {:else}
-          <label class="check"><input type="checkbox" bind:checked={active}/>Allow local generation and automatic VM work while I’m active</label>
+          <label class="check"><input type="checkbox" bind:checked={active} onchange={()=>activationApproved=false}/>Allow local generation and automatic VM work while I’m active</label>
           <div class="hint"><ShieldCheck size={17}/>
             {#if active}
               This applies to every project on this computer. Power and load limits still apply.
@@ -335,6 +407,15 @@
             {/if}
           </div>
         {/if}
+      {/if}
+      {#if setupChanged}
+        <p class="warning" role="alert">The project or device limits changed. Reopen setup to review the current settings.</p>
+      {:else if activates}
+        <fieldset>
+          <strong>Background contributions are off</strong>
+          <p>Enabling work on this computer can also restart other authorized projects, including provider calls and publication under their existing permissions and limits.</p>
+          <label class="check"><input type="checkbox" required bind:checked={activationApproved}/>Enable background contributions for all authorized projects on this computer</label>
+        </fieldset>
       {/if}
     {:else if kind==='settings'}
       {#if id!=='agents'}
@@ -348,15 +429,15 @@
           <strong>Active agents per provider</strong>
           <div class="form-grid">
             {#each agentProviders as provider}
-              <label>{label(provider)} agents<input type="number" required min="1" max="16" step="1" bind:value={providerSlots[provider]}/></label>
+              <label>{label(provider)} agents<input type="number" required min={provider==='local'?1:0} max="16" step="1" bind:value={providerSlots[provider]}/></label>
             {/each}
           </div>
           {#if Number.isInteger(limits.slots)&&limits.slots>=1&&limits.slots<=16&&Object.values(providerSlots).some(n=>n>limits.slots)}
             <small class="amber">Raise Concurrent jobs to use a higher provider limit. The device currently allows {limits.slots} {limits.slots===1?'job':'jobs'} at once.</small>
           {/if}
-          <small>All models stay enrolled. Each limit covers introductions and work across all accounts on this computer.</small>
+          <small>Set a hosted provider to 0 to pause new jobs and introductions across all its accounts and projects on this computer. Agents stay enrolled. Restore a positive limit to allow new starts under existing permissions.</small>
         {/if}
-        <small>Changing only concurrency lets active jobs finish. A lower limit holds back new starts.</small>
+        <small>Changing only concurrency lets active jobs finish. They may still use calls. Use Stop local to interrupt work across all providers on this computer.</small>
       </fieldset>
       {#if id!=='agents'}
       <div class="form-grid">
@@ -448,7 +529,7 @@
     {#if risk}<label class="check"><input type="checkbox" required bind:checked={ready}/>I confirm the scope of this change</label>{/if}
     <div class="modal-actions">
       <button type="button" onclick={()=>ws.close()} disabled={ws.working}>Cancel</button>
-      <button type="submit" class={kind==='revoke'||kind==='detach'?'danger':'primary'} disabled={ws.working||risk&&!ready||team&&(!usable||!!groupBlocked)||kind==='setup'&&!environment&&!team&&(!selected||!!blocked||!!imports[model]&&!installed)}>{kind==='setup'&&environment?'Save environment':team?'Enable local team':submitLabels[kind]}</button>
+      <button type="submit" class={kind==='revoke'||kind==='detach'?'danger':'primary'} disabled={ws.working||setupBlocked||risk&&!ready||team&&(!usable||!!groupBlocked)||kind==='setup'&&!environment&&!team&&(!selected||!!blocked||!!imports[model]&&!installed)}>{trialValidation?'Enable trial validation':kind==='setup'&&environment?'Save environment':team?'Enable local team':submitLabels[kind]}</button>
     </div>
   </form>
 {/if}

@@ -1,5 +1,6 @@
 <script lang="ts">
   import {onMount,untrack} from 'svelte';
+  import {budgetNotice,type BudgetWindow} from './allowance';
   import {Copy,LockKeyhole,RefreshCw,ShieldOff} from '@lucide/svelte';
   import type {Desk} from './workspace.svelte';
   import {request,short,number,type AccountUsage,type TokenTotals,type MeteredBatch} from './client';
@@ -13,7 +14,7 @@
     usage:AccountUsage;
     model_usage:{model:string;provider:string;tokens:TokenTotals}[];
     authorization:{provider:string;payment:Payment}|null;
-    allowance:{capacity:number;spent:number;billed_micros:number;cap_micros:number;outstanding:Record<string,Cost>;batch?:MeteredBatch};
+    allowance:BudgetWindow & {capacity:number;spent:number;billed_micros:number;cap_micros:number;outstanding:Record<string,Cost>;batch?:MeteredBatch};
     in_flight:string[];remaining:Cost;urgent:Cost;
     models:{id:string;provider:string;model:string;payment:Payment}[]
   };
@@ -34,6 +35,8 @@
   let active=true;
   let grant=$derived(data?.authorization);
   let authorized=$derived(grant&&grant.payment.expires>(ws.data?.time??0));
+  let notice=$derived(data&&grant?budgetNotice(data.allowance,grant.payment.expires,ws.data?.time):null);
+  let open=$derived(authorized&&!notice);
   async function read(append=false){
     if(loading)return;
     loading=true;
@@ -84,11 +87,25 @@
     {/if}
     <dl>
       <dt>Settled invocations</dt><dd>{data.allowance.spent} / {data.allowance.capacity}</dd>
-      <dt>Routine calls in local budget</dt><dd>{authorized?data.remaining.units:0}</dd>
-      <dt>Directed calls in local budget</dt><dd>{authorized?data.urgent.units:0}</dd>
+      <dt>Routine calls in local budget</dt><dd>{open?data.remaining.units:0}</dd>
+      <dt>Directed calls in local budget</dt><dd>{open?data.urgent.units:0}</dd>
       <dt>Settled charges</dt><dd>{money(data.allowance.billed_micros)}</dd>
       <dt>Local spending limit</dt><dd>{money(data.allowance.cap_micros)}</dd>
     </dl>
+    {#if grant?.payment.kind==='hard_cap'&&notice}
+      <p class="warning" role="status">{notice} Existing charges and reservations stay on record.</p>
+    {/if}
+    {#if grant?.payment.kind==='included'&&(notice||data.remaining.units===0)}
+      <p class="warning" role="status">
+        {#if notice}{notice}
+        {:else if data.urgent.units>0}Only human requests and critical work can use the remaining calls.
+        {:else}No calls are available in this device allowance.{/if}
+        A subscription reset cannot refill the device allowance or extend the grant.
+        {#if Object.keys(data.allowance.outstanding).length}Check open reservations against provider records first.{/if}
+        {#if !authorized}Review existing assignments in Workforce → Connect provider before renewing.
+        {:else}Check the device grant’s expiration above. Eligible models on other accounts can continue.{/if}
+      </p>
+    {/if}
     {#if data.models.length}
       <h4>Assigned models</h4>
       {#each data.models as m}<div class="line"><span>{m.model}</span><small>{m.provider}</small></div>{/each}
@@ -99,7 +116,7 @@
           {@const batch=data.allowance.batch}
           {@const active=data.in_flight.includes(id)}
           {@const uncertain=batch&&!active&&cost.units>batch.completed}
-          {@const continuing=authorized&&batch&&batch.completed===cost.units&&batch.completed<batch.limit.calls}
+          {@const continuing=open&&batch&&batch.completed===cost.units&&batch.completed<batch.limit.calls}
           <div class="item">
             <div class="line"><b>{active?'In progress':uncertain?'Response unconfirmed':continuing?'Open statement':'Awaiting reconciliation'}</b><span>{cost.units} {cost.units===1?'call':'calls'} · {money(cost.micros)} held</span></div>
             {#if batch}
@@ -114,7 +131,7 @@
     {/if}
     {#if grant||data.models.length}
       {#if confirm}
-        <p class="warning">Stop calls and remove all models billed to {account} from this computer’s projects. Credentials, history and unresolved charges stay on this device.</p>
+        <p class="warning">Withdrawing access permanently retires all agents tied to {account} on this computer, including unassigned agents. It cancels active work on the account and removes its models from all local projects. Credentials, history and unresolved charges stay on this device. To pause new jobs without retiring agents, set this provider to 0 in Workforce → Agent limits.</p>
         <div class="row">
           <button disabled={ws.working} onclick={()=>confirm=false}>Cancel</button>
           <button class="danger" disabled={ws.working} onclick={()=>ws.act('withdraw',{account},'Local account access withdrawn')}>Confirm withdrawal</button>

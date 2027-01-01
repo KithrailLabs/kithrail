@@ -1,11 +1,12 @@
 <script lang="ts">
+  import {invoke} from '@tauri-apps/api/core';
   import {untrack} from 'svelte';
   import ProviderOptions from './ProviderOptions.svelte';
   import LicenseOptions from './LicenseOptions.svelte';
   import FileAccess from './FileAccess.svelte';
   import CheckoutPicker from './CheckoutPicker.svelte';
   import type {Desk} from './workspace.svelte';
-  import {type Spec,type Checkout,type LocalTemplate,type ReviewedCheckouts,short,request,size,chooseRepository} from './client';
+  import {type Spec,type Checkout,type LocalTemplate,type ReviewedCheckouts,short,request,size,chooseRepository,projectRevisionNotice,projectSyncing} from './client';
   import {Plus, Trash2, FolderGit2, FileText, ArrowRight, ShieldCheck} from '@lucide/svelte';
   let {ws}:Desk=$props();
   const {kind,id}=untrack(()=>ws.modal!);
@@ -13,6 +14,12 @@
   const project=view?.project;
   const expected=untrack(()=>ws.data?.spec_hash);
   const followUp=kind==='objective'&&id!=='';
+  let localHold=$state<''|'reward'|'funded'>('');
+  let canHold=$derived(kind==='objective'&&ws.execute&&!!ws.current&&!projectSyncing(ws.current)
+    &&!!ws.data?.farm&&!ws.data.farm.clock_hold&&ws.data.assigned&&ws.data.enrolled
+    &&!!expected&&ws.data.spec_hash===expected&&ws.project===project&&!ws.connectionError);
+  // Never revert a paid choice to ordinary work when a refresh changes access.
+  let holdBlocked=$derived(!!localHold&&(!canHold||ws.saving||ws.switching));
   const baseline=untrack(()=>followUp?ws.data?.baseline_key:null);
   const check=followUp?view?.spec.checks.find(c=>c.name===id):null;
   const source=check?view?.spec.repos.find(r=>r.name===check.repo):null;
@@ -27,15 +34,25 @@
   const revision=o?.revision;
   const canSetGoal=untrack(()=>!!(view?.spec.repos.length && ws.manage && ws.data?.goal_status && (kind==='objective'||kind==='steer')));
   const originalGoal=kind==='steer'?view?.goals?.[id]:undefined;
+  // A project edit can remove every repository while keeping signed goals.
+  // Omitting the goal on a revision would preserve the unusable policy.
+  const detachedGoal=view?.spec.repos.length===0?originalGoal:undefined;
+  let removeGoal=$state(false);
   const goalChecks=view?.spec.checks.filter(c=>!c.visual && c.expected_stdout==null)??[];
   let persistent=$state(originalGoal?.persistent??kind==='objective');
   let goalCheck=$state(originalGoal?.target?.check??'');
   let goalComparison=$state(originalGoal?.target?.comparison??'at_most');
   let threshold=$state(originalGoal?.target?.value??'');
   let recipe=$derived(goalChecks.find(c=>c.name===goalCheck));
-  let goalChanged=$derived(canSetGoal&&(ws.project!==project||expected!==ws.data?.spec_hash));
-  let invalidGoal=$derived(goalChanged||!!(canSetGoal && goalCheck&&(!recipe||!/^-?\d{1,18}(?:\.\d{1,9})?$/.test(threshold.trim()))));
+  let goalChanged=$derived((canSetGoal||!!detachedGoal)&&
+    (ws.project!==project||!expected||expected!==ws.data?.spec_hash||!ws.manage||!ws.data?.goal_status));
+  let invalidGoal=$derived(goalChanged||(detachedGoal?!removeGoal:
+    !!(canSetGoal&&goalCheck&&(!recipe||!/^-?\d{1,18}(?:\.\d{1,9})?$/.test(threshold.trim())))));
   function goal(){
+    if(detachedGoal){
+      if(invalidGoal)throw Error('Review and confirm removal of the repository goal.');
+      return {expected,persistent:false,target:null};
+    }
     if(!canSetGoal)return undefined;
     if(invalidGoal)throw Error('Review the current check and its numeric target.');
     return {expected,persistent,target:goalCheck?{check:goalCheck,comparison:goalComparison,value:threshold.trim()}:null};
@@ -104,7 +121,15 @@
     }catch(e){ws.issue=String(e);}
     finally{ws.working=false;}
   }
-  let raw=$state(editing?JSON.stringify(view?.spec,null,2):'');
+  const original=editing?JSON.stringify(view?.spec,null,2):'';
+  let raw=$state(original);
+  let staleEdit=$derived(editing&&(ws.project!==project||ws.data?.spec_hash!==expected));
+  let unchanged=$derived.by(()=>{
+    if(!editing)return false;
+    if(raw===original)return true;
+    try{return JSON.stringify(JSON.parse(raw),null,2)===original;}
+    catch{return false;}
+  });
   let picker=$state<HTMLInputElement>();
   let template=$state<Spec|null>(null);
   const presets={game:'game_pilot',exports:'game_exports',read:'kithrail_checks',test:'kithrail_regression',schedule:'kithrail_scheduling',develop:'kithrail_development',runtime:'kithrail_runtime'} as const satisfies Record<string,LocalTemplate>;
@@ -170,9 +195,25 @@
     return JSON.stringify({root:root.trim(),spec});
   });
   let outdatedAccess=$derived(mode==='repository'&&!!review&&review.configuration!==configuration);
+  async function submitHeld(selection:Record<string,unknown>){
+    if(!localHold||holdBlocked||ws.working)return;
+    const dialog=ws.modal;
+    ws.working=true;
+    ws.issue='';
+    try{
+      const saved=await invoke<boolean>('create_held_objective',{selection});
+      if(!saved)return;
+      await ws.refresh();
+      if(dialog===ws.modal)ws.close();
+      ws.notify('Objective shared. Local provider work is on hold.');
+    }catch(e){
+      await ws.refresh();
+      ws.issue='Check the task board and local holds before retrying. '+String(e);
+    }finally{ws.working=false;}
+  }
   async function submit(e:SubmitEvent){
     e.preventDefault();
-    if(ws.working||changed||outdated||outdatedAccess)return;
+    if(ws.working||changed||outdated||outdatedAccess||unchanged||staleEdit||holdBlocked)return;
     try{
       if(kind==='create'||editing){
         if(mode==='example'){
@@ -207,10 +248,15 @@
         else await ws.act<{project:string}>('create',{spec},'Project created',r=>ws.select(r.project,spec.repos?.length?'Projects':'Organization'));
       }else if(kind==='objective'){
         const from_baseline=followUp?{check:id,expected:baseline}:undefined;
+        const objective={project,title:title.trim(),priority,from_baseline,goal:goal()};
+        if(localHold){
+          await submitHeld({...objective,mode:localHold,expected});
+          return;
+        }
         const another=!followUp&&e.submitter?.getAttribute('name')==='another';
         // Only a confirmed write gets a fresh form. Reopening also resets
         // critical priority and any suggested text for the next request.
-        await ws.act('objective',{project,title:title.trim(),priority,from_baseline,goal:goal()},
+        await ws.act('objective',objective,
           'Objective submitted',another?()=>ws.open('objective'):undefined);
       }else if(kind==='steer'){
         await ws.act('steer',{project,objective:id,revision,title:title.trim(),goal:goal()},'Saved the new revision');
@@ -304,7 +350,13 @@
         <div class="hint"><ShieldCheck size={17}/>Proposals only. Importing does not start any workers, share source files or change the checkout.</div>
       {/if}
     {:else if mode==='spec'}
-      <p>{editing?'Changes invalidate earlier evidence. Review local permissions again before work can resume.':'Choose a template or import a version 1 specification. Local checkout paths stay on your computer.'}</p>
+      {#if staleEdit}
+        <p role="alert" class="amber">The project changed. Copy any edits and reopen the current specification.</p>
+      {:else if editing}
+        <p>{projectRevisionNotice(ws.data!)}</p>
+      {:else}
+        <p>Choose a template or import a version 1 specification. Local checkout paths stay on your computer.</p>
+      {/if}
       {#if !editing}
         <div class="row" style="flex-wrap: wrap">
           <input type="file" hidden bind:this={picker} accept=".json,application/json"
@@ -389,13 +441,28 @@
         {#if ws.view?.paused}<small class="amber">Paused</small>{/if}
       </div>
     {/if}
+    {#if ws.readOnlySources}
+      <p class="hint">These sources are read-only. You can plan work now. Code changes require approved writable paths in Projects.</p>
+    {/if}
     {#if suggestion&&suggestion===ws.data?.suggested_objective&&!outdated&&title===draft}
       <button type="button" class="list-item bare" onclick={()=>{title=suggestion;usingSuggestion=true;}}>
         <FileText size={18} class="lilac"/><div class="grow"><strong>Use regression objective</strong><small>Fill in the Rust test template and review it before submitting.</small></div><ArrowRight size={15}/>
       </button>
     {/if}
     <label>Desired outcome<textarea readonly={ws.working} rows={usingSuggestion?12:followUp?8:5} maxlength="16384" required bind:value={title} placeholder="Describe the outcome, constraints and acceptance criteria."></textarea></label>
-    {#if canSetGoal}
+    {#if kind==='steer'&&ws.data?.goal_status?.[id]?.problem}
+      <small class="amber">{ws.data?.goal_status?.[id]?.problem}</small>
+    {/if}
+    {#if detachedGoal}
+      <fieldset class="goal-setup" disabled={ws.working||goalChanged}>
+        <small>This project no longer has a repository. Restore the repository and its checks to keep the goal, or remove the goal to continue with documents.</small>
+        {#if detachedGoal.persistent}<small>Continuation from saved drafts will stop.</small>{/if}
+        {#if detachedGoal.target}
+          <small>The new revision will drop the target <code>{detachedGoal.target.check} {detachedGoal.target.comparison==='at_most'?'≤':'≥'} {detachedGoal.target.value}</code>.</small>
+        {/if}
+        <label class="check"><input type="checkbox" required bind:checked={removeGoal}/>Remove the repository goal for this revision</label>
+      </fieldset>
+    {:else if canSetGoal}
       <fieldset class="goal-setup" disabled={ws.working}>
         <label class="check"><input type="checkbox" bind:checked={persistent}/>Continue from saved drafts</label>
         <small>An agent can leave new edits and a next step for another attempt. Each task has three attempts per round, including continuations. Provider limits and budgets still apply.</small>
@@ -421,18 +488,33 @@
             <small class="amber">Choose an available check or remove the numeric target.</small>
           {/if}
         {/if}
-        {#if originalGoal?.target&&ws.data?.goal_status?.[id]?.problem}
-          <small class="amber">The previous result is out of date. Review the current command and target before starting a new revision.</small>
-        {/if}
-        {#if goalChanged}<small role="alert" class="amber">Project inputs changed. Reopen this form to see current checks.</small>{/if}
       </fieldset>
     {/if}
+    {#if goalChanged}<small role="alert" class="amber">Project inputs changed. Reopen this form to see current checks.</small>{/if}
     {#if kind==='objective'}
       <label>Priority<select disabled={ws.working} bind:value={priority}>
         {#if ws.manage}<option value="critical">Critical defect</option><option value="directed">Human directed</option><option value="dependency">Blocking dependency</option>{/if}
         <option value="improvement">Improvement</option><option value="evolution">New feature</option>
       </select></label>
-      <p>Eligible planners can propose a task graph. You can also define tasks directly.</p>
+      {#if canHold||localHold}
+        <label>Provider work on this computer
+          <select bind:value={localHold} disabled={ws.working}>
+            <option value="">Use ordinary project permissions</option>
+            <option value="reward">Wait for a KITH reward permit</option>
+            <option value="funded">Wait for a project-funded permit</option>
+          </select>
+        </label>
+      {/if}
+      {#if localHold}
+        <small>This objective is shared. Only this computer waits for a paid permit. Other devices and independent checks keep their permissions. The hold survives restarts and revisions. It guarantees no payment.</small>
+        {#if holdBlocked}
+          <small role="alert" class="amber">Check the connection and local project access. Your hold choice is still selected.</small>
+        {:else}
+          <small>After submitting, open Control center → Local scheduler to plan the held objective.</small>
+        {/if}
+      {:else}
+        <p>Eligible planners can propose a task graph. You can also define tasks directly.</p>
+      {/if}
     {:else}
       <div class="hint">Revision {(o?.revision??0)+1} will supersede the current tasks. Their checkpoints and results stay in history.</div>
     {/if}
@@ -466,10 +548,10 @@
   {/if}
   <div class="modal-actions" class:pinned={kind==='create'&&mode==='spec'}>
     <button type="button" onclick={()=>ws.close()} disabled={ws.working}>Cancel</button>
-    {#if kind==='objective'&&!followUp}
+    {#if kind==='objective'&&!followUp&&!localHold}
       <button type="submit" name="another" disabled={ws.working||outdated||invalidGoal||!title.trim()}><Plus size={15}/>Submit and add another</button>
     {/if}
-    <button class="primary" type="submit" disabled={ws.working||changed||outdated||invalidGoal||outdatedAccess||(connecting&&!access)||(mode==='spec'&&!!template&&showJSON)}>{kind==='create'?(connecting?'Connect project':mode==='example'?(trialProviders.length?'Create paused trial':'Create example'):mode==='repository'&&!checkout?'Inspect checkout':'Create project'):editing?'Save spec':kind==='plan'?'Add to board':kind==='objective'?'Submit objective':kind==='steer'?'Save revision':'Record decision'}<ArrowRight size={15}/></button>
+    <button class="primary" type="submit" disabled={ws.working||holdBlocked||changed||outdated||invalidGoal||outdatedAccess||unchanged||staleEdit||(connecting&&!access)||(mode==='spec'&&!!template&&showJSON)}>{kind==='create'?(connecting?'Connect project':mode==='example'?(trialProviders.length?'Create paused trial':'Create example'):mode==='repository'&&!checkout?'Inspect checkout':'Create project'):editing?'Save spec':kind==='plan'?'Add to board':kind==='objective'?(localHold?'Review and hold…':'Submit objective'):kind==='steer'?'Save revision':'Record decision'}<ArrowRight size={15}/></button>
   </div>
 </form>
 <style>

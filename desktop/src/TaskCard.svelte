@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Desk } from './workspace.svelte';
   import type { Task } from './client';
-  import { elapsed, label, size, resumeLabel } from './client';
+  import { elapsed, label, phaseDetails, resumeLabel } from './client';
   import Portrait from './Portrait.svelte';
   import Badge from './Badge.svelte';
   import { CircleAlert, CornerDownRight, MessageCircle, CheckCheck, GitMerge, Hourglass } from '@lucide/svelte';
@@ -10,6 +10,7 @@
   const d=$derived(ws.data!);
   const v=$derived(ws.view!);
   const state=$derived(d.states[t.id]);
+  const needsRevision=$derived(ws.cancelledDependencies.has(t.id) || !!d.goal_status?.[t.objective]?.problem);
   const resume=$derived(resumeLabel(d,t.id));
   const saved=$derived(d.resumptions?.[t.id]);
   // Use the exact claim and integration choice the daemon made. A concurrent
@@ -44,7 +45,11 @@
   </div>
   <h3>{heading}</h3>
   <Badge value={resume?'ready':state} text={resume}/>
-  {#if t.question}
+  {#if ws.cancelledDependencies.has(t.id)}
+    <div class="row amber"><CornerDownRight size={14}/>Prerequisite cancelled · Revise objective</div>
+  {:else if needsRevision&&state==='blocked'}
+    <div class="row amber"><CircleAlert size={14}/>Objective needs revision</div>
+  {:else if t.question&&state==='blocked'}
     <div class="row amber"><MessageCircle size={14}/>Needs input</div>
   {:else if needed.length}
     <div class="row muted"><CornerDownRight size={14}/><span>Waiting for {needed.length===1?v.tasks[needed[0]]?.work.key||'one task':needed.length+' tasks'}</span></div>
@@ -73,10 +78,10 @@
     {/if}
   {/if}
   {#if job?.progress?.phase}
-    <small class="task-step">{job.progress.phase}{#if job.progress.response_bytes} · {size(job.progress.response_bytes)}{/if}</small>
+    <small class="task-step">{phaseDetails(job.progress)}</small>
   {:else if job?.progress?.step}
     <small class="task-step">{job.progress.step}</small>
-  {:else if waiting&&!resume&&!t.question&&(!proposal||state==='rejected')&&state!=='completed'}
+  {:else if waiting&&!needsRevision&&!resume&&!t.question&&(!proposal||state==='rejected')&&state!=='completed'}
     <small class="task-step" title={d.waiting[t.id].join('\n')}>Local · {waiting}</small>
   {/if}
   {#if agent}

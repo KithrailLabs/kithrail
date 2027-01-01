@@ -5,6 +5,8 @@
   import type {Desk} from './workspace.svelte';
   import Installation from './Installation.svelte';
   import TrialPanel from './TrialPanel.svelte';
+  import ModelStudy from './ModelStudy.svelte';
+  import LocalRetest from './LocalRetest.svelte';
   let {ws}:Desk=$props();
   const d=untrack(()=>ws.data!);
   const project=d.view?.project;
@@ -13,7 +15,7 @@
   const policy=original?.policy;
   const mib=1048576;
   const start=untrack(()=>ws.modal?.id);
-  let tab=$state(start==='reports'||start==='history'?start:'settings');
+  let tab=$state(start==='reports'||start==='history'||start==='retest'?start:'settings');
   let publishers=$state(policy?.publishers.join(', ')??'Qwen');
   let budget=$state(policy?.budget_mib??4096);
   let file=$state(policy?.max_file_mib??1536);
@@ -74,8 +76,10 @@
   {/if}
   <div class="segmented stretch tabs">
     <button aria-pressed={tab==='settings'} class:selected={tab==='settings'} onclick={()=>tab='settings'}>Preferences</button>
+    {#if current.retest}<button aria-pressed={tab==='retest'} class:selected={tab==='retest'} onclick={()=>tab='retest'}>Private test</button>{/if}
     <button aria-pressed={tab==='history'} class:selected={tab==='history'} onclick={()=>tab='history'}>On this device · {history.tested}</button>
     <button aria-pressed={tab==='reports'} class:selected={tab==='reports'} onclick={()=>tab='reports'}>Project reports · {current.reports.length}</button>
+    <button aria-pressed={tab==='study'} class:selected={tab==='study'} onclick={()=>tab='study'}>Study</button>
   </div>
 
   {#if tab==='settings'}
@@ -130,6 +134,14 @@
         </button>{/if}
       </div>
     </form>
+  {:else if tab==='retest' && current.retest && project}
+    <LocalRetest {ws} {project} data={current.retest}/>
+  {:else if tab==='study'}
+    {#if !project||changed}
+      <p class="hint amber">Project settings changed. Reopen model discovery to inspect the current study.</p>
+    {:else}
+      <ModelStudy {ws} {project} eligible={trusted&&ws.execute&&!!current.policy?.share_reports&&!current.problem&&!current.stale}/>
+    {/if}
   {:else if tab==='reports'}
     <div class="stack">
       <p><ShieldCheck size={15}/> Signed CPU tests from the last 60 days. Each {ws.data?.policy?.public_reviews?'operator':'trusted device'} counts once per model, license manifest, skill and suite. Each computer repeats the checks before adopting a model.</p>

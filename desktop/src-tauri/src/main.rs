@@ -2,9 +2,13 @@
 //! small UI intent set below crosses the IPC boundary.
 mod account;
 mod consent;
+mod cursor_auth;
+mod farm;
 mod files;
 mod provider_key;
 mod publication;
+mod study;
+mod supervision;
 mod upgrade;
 use kithrail_protocol::{home, rpc};
 use serde::{Deserialize, Serialize};
@@ -23,7 +27,13 @@ use tauri::{
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Intent {
+    PhysicalLimits,
+    Farm,
+    Agent,
     Status,
+    Rewards,
+    ConfirmMachine,
+    TrackVolume,
     Doctor,
     CheckRelease,
     InspectIntake,
@@ -32,6 +42,9 @@ enum Intent {
     CheckIntake,
     IntakeStatus,
     DismissIntake,
+    MaintenanceStatus,
+    RenewalWindow,
+    StopRenewals,
     CheckGuest,
     CheckGraphics,
     Portrait,
@@ -71,6 +84,8 @@ enum Intent {
     VerifyHoldings,
     ChangeTrial,
     Outcome,
+    NetworkActivity,
+    Recap,
     ChallengeFinding,
     ResolveFinding,
     ReviewGroups,
@@ -106,6 +121,7 @@ enum Intent {
     ImportOllama,
     TestOllama,
     ModelTrials,
+    RetestLocal,
     SetModelTrials,
     TrialTerms,
     InspectCargo,
@@ -134,6 +150,38 @@ struct Request {
 #[tauri::command]
 async fn control(request: Request) -> Result<Value, String> {
     let data = serde_json::to_value(request).map_err(|e| e.to_string())?;
+    if data["op"] == "enable_intake" && !data["request"]["issue_hold"].is_null() {
+        return Err("Confirm issue payment terms in the native dialog".into());
+    }
+    if data["op"] == "farm"
+        && !matches!(
+            data["request"]["action"].as_str(),
+            Some("status" | "revoke" | "stop")
+        )
+    {
+        return Err(
+            "Pin schedulers and import permits through the local administration tool".to_owned(),
+        );
+    }
+    // File imports, registration and challenges require a native picker.
+    // The webview cannot submit wallet responses through generic control.
+    if data["op"] == "rewards"
+        && !matches!(
+            data["request"]["action"].as_str(),
+            Some(
+                "status"
+                    | "enable"
+                    | "disable"
+                    | "revoke"
+                    | "withdraw"
+                    | "parts"
+                    | "forget_pool_statement"
+                    | "forget_statement"
+            )
+        )
+    {
+        return Err("Use the native wallet file commands".to_owned());
+    }
     tokio::task::spawn_blocking(move || {
         let dir = home();
         let mut reply = rpc(&dir, &data).map_err(|e| e.to_string())?;
@@ -242,11 +290,32 @@ fn node_command(offline: bool) -> anyhow::Result<Command> {
 // project's entire signed history before the control socket becomes available.
 const PROFILE_OPEN_LIMIT: Duration = Duration::from_secs(90);
 
+// No renderer-supplied network options. Only the upgrade handoff can pass
+// an explicit direct mode, after checking the current daemon's live status.
+fn dashboard_start(mut command: Command, verification: bool) -> Command {
+    command.arg(if verification {
+        "--offline"
+    } else {
+        "--resume-network"
+    });
+    command
+}
+
+#[test]
+fn dashboard_start_always_pins_or_resumes_the_peer_mode() {
+    for (verify, mode) in [(false, "--resume-network"), (true, "--offline")] {
+        let mut cmd = Command::new("kithraild");
+        cmd.arg("serve");
+        let launch = dashboard_start(cmd, verify);
+        assert!(launch.get_args().eq(["serve", mode]));
+    }
+}
+
 fn connect_as(dir: &Path, offline: bool) -> anyhow::Result<()> {
     if rpc(dir, &json!({"op":"revision"})).is_ok() {
         return Ok(());
     }
-    let mut child = node_command(offline)?.spawn()?;
+    let mut child = dashboard_start(node_command(false)?, offline).spawn()?;
     let started = std::time::Instant::now();
     while started.elapsed() < PROFILE_OPEN_LIMIT {
         if rpc(dir, &json!({"op":"revision"})).is_ok() {
@@ -254,7 +323,7 @@ fn connect_as(dir: &Path, offline: bool) -> anyhow::Result<()> {
         }
         if child.try_wait()?.is_some() {
             anyhow::bail!(
-                "Cannot launch kithraild. Check the private profile, available disk space and access to your credential store."
+                "Cannot launch kithraild. For loopback, a fixed port or a relay, start the service with its original settings and reconnect. Otherwise check the private profile, available disk space and credential store."
             )
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -355,8 +424,22 @@ fn main() {
             files::choose_repository,
             files::choose_ollama_directory,
             files::save_record,
+            files::pair_wallet,
+            files::contract_challenge,
+            files::import_statement,
+            files::import_pool_statement,
             files::verify_backup,
+            study::model_study,
+            supervision::supervise_device,
+            farm::release_farm_hold,
+            farm::hold::create_farm_hold,
+            farm::intake::enable_held_issues,
+            farm::objective::create_held_objective,
+            farm::plan_farm_hold,
+            farm::pickup::public_task_pickup,
+            farm::pin::pin_farm_scheduler,
             provider_key::add_provider_key,
+            cursor_auth::cursor_login,
             account::review_account,
             publication::review_publication
         ])

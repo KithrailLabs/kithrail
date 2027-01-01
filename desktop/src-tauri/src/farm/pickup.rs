@@ -11,7 +11,7 @@ pub enum Action {
     Pause,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Mode {
     Volunteer,
@@ -102,6 +102,42 @@ fn listed_task(p: &Project) -> bool {
         && parts.next().is_none()
 }
 
+// Match Core's public-work terms. A volunteer can pick up directly or
+// wait for a separate scheduler. Only the latter can watch an inbox.
+fn valid_scheduler(p: &Policy) -> bool {
+    let rules = &p.rules;
+    match &rules.scheduler {
+        None => rules.mode == Mode::Volunteer && !rules.watch_permits,
+        Some(signer) => {
+            hold_digest(signer) && signer != &p.device && !rules.publishers.contains(signer)
+        }
+    }
+}
+
+fn consistent_stage(row: &Project, status: &Status) -> bool {
+    // Old listings remain visible after a new policy or revocation.
+    if matches!(
+        row.status,
+        Stage::Expired | Stage::Revoked | Stage::Disabled
+    ) {
+        return true;
+    }
+    let Some(policy) = status.policy.as_ref().map(|p| &p.value) else {
+        return false;
+    };
+    status.enabled
+        && policy.rules.mode == row.mode
+        && policy.rules.publishers.contains(&row.publisher)
+        && row.expires_at > policy.issued_at
+        && row.expires_at <= policy.expires_at
+        && match row.status {
+            Stage::Enrolled => policy.rules.scheduler.is_none(),
+            Stage::PermitRequired => policy.rules.scheduler.is_some(),
+            Stage::AwaitingVerifiedSnapshot => true,
+            _ => false,
+        }
+}
+
 // Project history survives revocation. Never infer current authority from
 // an old listing. Reject incomplete replies rather than reporting "off".
 fn display_status(action: Action, reply: Value) -> Option<Status> {
@@ -118,6 +154,7 @@ fn display_status(action: Action, reply: Value) -> Option<Status> {
                 || !hold_digest(&p.listing)
                 || !(1..=32).contains(&p.listings_received)
                 || !listed_task(p)
+                || !consistent_stage(p, &status)
         })
     {
         return None;
@@ -131,7 +168,10 @@ fn display_status(action: Action, reply: Value) -> Option<Status> {
             || p.issued_at >= p.expires_at
             || !identifier(&rules.binding)
             || !(1..=32).contains(&rules.publishers.len())
-            || !rules.publishers.iter().all(|s| hold_digest(s))
+            || !rules
+                .publishers
+                .iter()
+                .all(|s| hold_digest(s) && s != &p.device)
             || !(1..=32).contains(&rules.licenses.len())
             || !rules.licenses.iter().all(|s| identifier(s))
             || !(1..=5).contains(&rules.languages.len())
@@ -139,10 +179,7 @@ fn display_status(action: Action, reply: Value) -> Option<Status> {
             || !(1..=32).contains(&rules.max_projects)
             || !(1..=32).contains(&rules.max_tasks_per_project)
             || !(1..=512).contains(&rules.max_snapshot_mib)
-            || match rules.mode {
-                Mode::Volunteer => rules.scheduler.is_some() || rules.watch_permits,
-                _ => !rules.scheduler.as_deref().is_some_and(hold_digest),
-            }
+            || !valid_scheduler(p)
         {
             return None;
         }
@@ -257,6 +294,36 @@ mod tests {
     }
 
     #[test]
+    fn pickup_allows_scheduled_volunteers_without_exposing_private_terms() {
+        let mut reply = approved();
+        reply["policy"]["value"]["rules"]["scheduler"] = json!("b".repeat(64));
+        assert!(display_status(Action::Status, reply.clone()).is_none());
+        reply["projects"][0]["status"] = json!("permit_required");
+        for watched in [false, true] {
+            reply["policy"]["value"]["rules"]["watch_permits"] = json!(watched);
+            let display = display_status(Action::Status, reply.clone()).unwrap();
+            let shown = serde_json::to_value(display).unwrap();
+            assert_eq!(shown["projects"][0]["status"], "permit_required");
+            assert_eq!(shown["policy"]["value"]["rules"]["watch_permits"], watched);
+            assert!(!shown.to_string().contains("private-"));
+        }
+        for bad in [
+            json!(null),
+            json!("invalid"),
+            json!("a".repeat(64)),
+            json!("d".repeat(64)),
+        ] {
+            reply["policy"]["value"]["rules"]["scheduler"] = bad;
+            assert!(display_status(Action::Status, reply.clone()).is_none());
+        }
+        // A previous paid listing may still be displayed under a new policy.
+        let mut prior = approved();
+        prior["projects"][0]["mode"] = json!("reward");
+        prior["projects"][0]["status"] = json!("disabled");
+        assert!(display_status(Action::Status, prior).is_some());
+    }
+
+    #[test]
     fn pickup_rejects_unrecognized_or_ambiguous_content() {
         let mut reply = approved();
         reply.as_object_mut().unwrap().remove("policy");
@@ -267,6 +334,13 @@ mod tests {
             ("/policy", json!(null)),
             ("/policy/value/version", json!(2)),
             ("/policy/value/rules/licenses/0", json!("Apache\nStop")),
+            ("/policy/value/rules/publishers/0", json!("d".repeat(64))),
+            ("/policy/value/rules/mode", json!("personal")),
+            ("/policy/value/rules/watch_permits", json!(true)),
+            ("/projects/0/mode", json!("funded")),
+            ("/projects/0/status", json!("permit_required")),
+            ("/projects/0/expires_at", json!(3700)),
+            ("/projects/0/publisher", json!("b".repeat(64))),
             ("/projects/0/publisher", json!("another publisher")),
             ("/projects/0/project", json!("<button>Approve</button>")),
             ("/projects/0/task", json!("goal/1/..")),
@@ -275,7 +349,10 @@ mod tests {
             ("/projects/0/status", json!("trusted")),
         ] {
             let mut reply = approved();
-            *reply.pointer_mut(field).unwrap() = bad;
+            // Legacy replies omit this optional field. Materialize its default
+            // before trying the malformed override.
+            reply["policy"]["value"]["rules"]["watch_permits"] = json!(false);
+            *reply.pointer_mut(field).expect(field) = bad;
             assert!(display_status(Action::Status, reply).is_none(), "{field}");
         }
     }

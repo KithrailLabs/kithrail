@@ -1,5 +1,5 @@
 // The ordinary profile uses the real disposable daemon. Only projected
-// public receipts are fixtures. No policy, agent or permit is installed.
+// pickup, permit and job status are fixtures. No policy, agent or permit is installed.
 import assert from 'node:assert/strict';
 
 export function publicPickupFixture(rpc){
@@ -7,15 +7,49 @@ export function publicPickupFixture(rpc){
   const title='<button id="fake-approval">Resume pickup</button>';
   const now=Math.floor(Date.now()/1000);
   let device,project,task;
-  let state='off',pauses=0;
+  let state='off',pauses=0,sample={};
+  const payment=()=>state==='manual'||state==='watched'?'funded':'volunteer';
+  function projectActivity(data){
+    const mode=payment(),objective=task.objective;
+    const summary=data.projects.find(p=>p.id===project);
+    Object.assign(summary,{role:'executor',tasks:1,paused:!!sample.pauseProject});
+    Object.assign(data.policy,{owner:publisher,publisher,allow_publish:false});
+    Object.assign(data.policy.grants[device],{role:'executor',trusted:false,expires:now+500,...sample.membership});
+    data.contribution.enabled=!sample.disabled;
+    data.view.tasks[task.id]=task;
+    Object.assign(data.view.objectives[objective],{planned:true,revision:sample.revised?2:1});
+    data.states[task.id]='ready';
+    data.bindings=[{id:'local-cpu',agent:worker,provider:'local',model:'Offline fixture',
+      disabled:false,projects:[project],skills:['implement'],benchmark:null,account:null}];
+    if(!sample.accepted)return;
+    const permit={project,objective,id:'9'.repeat(64),agent:worker,kind:'implement',
+      mode,expires_at:data.time+120,...sample.permit};
+    const grant={project,mode,signer,expires_at:data.time+240,...sample.grant};
+    data.farm={active:[permit],grants:sample.noGrant?[]:[grant],holds:[{project,objective,mode,expected:null}]};
+    if(!sample.start)return;
+    const id='current-attempt';
+    data.active_attempts[task.id]=id;
+    data.states[task.id]=sample.taskState??'running';
+    data.view.attempts[id]={id,task:task.id,agent:worker,round:0,started:true,until:data.time+180,
+      score:100,suspended:false,result:null,failure:null,usage:{input:0,output:0,millis:0},...sample.attempt};
+    if(!sample.noJob)data.jobs.push({
+      key:project+'/work/'+task.id,project,task:task.id,agent:worker,provider:'local',started:data.time-1,
+      label:'Implementing',operation:{kind:'implement',attempt:id},
+      progress:{phase:'Reading prompt',turns:1,response_bytes:0,usage:{input:0,output:0,tools:0,millis:0}},
+      ...sample.job});
+  }
   async function respond(request){
+    if(request.op==='status'&&sample.disconnected)throw Error('Temporary dashboard disconnection');
     const reply=await rpc(request);
     if(request.op==='status'){
       device=reply.device.id;
       if(reply.view){
         project=reply.view.project;
-        task=Object.values(reply.view.tasks)[0];
+        const objective=Object.keys(reply.view.objectives)[0];
+        task={id:objective+'/1/implement',objective,revision:1,round:0,question:null,accepted:null,
+          cancelled:false,work:{key:'implement',title:'Exercise',depends:[],criteria:[],risk:'routine'}};
         reply.projects.find(p=>p.id===project).name=title;
+        if(state!=='off')projectActivity(reply);
       }
     }
     return reply;
@@ -35,7 +69,7 @@ export function publicPickupFixture(rpc){
       return off;
     }
     const expired=state==='expired',paused=state==='paused';
-    const mode=state==='manual'||state==='watched'?'funded':'volunteer';
+    const mode=payment();
     const rules={binding:'local-cpu',mode,publishers:[publisher],languages:['rust','go'],
       licenses:['MIT','Apache-2.0'],max_projects:2,max_snapshot_mib:16,
       scheduler:mode==='funded'||state==='scheduled'?signer:null,
@@ -95,6 +129,36 @@ export function publicPickupFixture(rpc){
     await panel.getByText(/No wallet is needed and these assignments earn no KITH/).waitFor();
     assert.equal(await panel.getByText(/A listing alone cannot start paid work/).count(),0);
     await text(signer);
+    const receipt=panel.locator('details.listing').first();
+    async function observe(display,options){
+      sample=options;
+      await refresh.click();
+      await page.waitForFunction(()=>!document.querySelector('button[aria-label="Refresh public pickup status"]').disabled);
+      await receipt.getByText(display,{exact:true}).waitFor();
+      assert.equal(await receipt.getByText('Reading prompt',{exact:true}).count(),Number(display==='Local job active'));
+    }
+    await observe('Permit received',{accepted:true});
+    await receipt.getByText(/Queued · Permit ends/).waitFor();
+    await observe('Local job active',{accepted:true,start:true});
+    await observe('Progress unconfirmed',{disconnected:true});
+    await status('Unconfirmed');
+    await observe('Start recorded',{accepted:true,start:true,noJob:true});
+    await observe('Permit received',{accepted:true,start:true,attempt:{until:now-1}});
+    await observe('Inactive',{accepted:true,start:true,disabled:true});
+    await observe('Inactive',{accepted:true,start:true,pauseProject:true});
+    await observe('Listing no longer current',{accepted:true,start:true,revised:true});
+    await observe('Proposal under evaluation',{accepted:true,start:true,taskState:'review'});
+    await observe('Progress unconfirmed',{accepted:true,start:true,membership:{expires:now-1}});
+    for(const job of [{task:'another/1/task'},{agent:signer},{project:'outside'},{provider:'hosted'},
+      {operation:{kind:'review',attempt:'current-attempt'}},{operation:{kind:'implement',attempt:'previous'}}])
+      await observe('Start recorded',{accepted:true,start:true,job});
+    for(const permit of [{agent:publisher},{project:'outside'},{objective:'other'},{kind:'review'},
+      {mode:'funded'},{expires_at:now-1},{expires_at:now+900}])
+      await observe('Separate permit required',{accepted:true,start:true,permit});
+    for(const grant of [{signer:publisher},{mode:'reward'},{project:'outside'},{expires_at:now-1}])
+      await observe('Separate permit required',{accepted:true,start:true,grant});
+    await observe('Separate permit required',{accepted:true,start:true,noGrant:true});
+    sample={};
     state='manual';
     await refresh.click();
     await text('Manual delivery');
@@ -104,6 +168,8 @@ export function publicPickupFixture(rpc){
     await text('Watch after enrollment');
     await text('3 per project, one at a time');
     await text(signer);
+    await observe('Local job active',{accepted:true,start:true});
+    sample={};
     state='expired';
     await refresh.click();
     await status('Policy expired');

@@ -121,6 +121,10 @@ To revoke the current grant, read `window.revision` from the status and run `kit
 
 ## Catch up across projects
 
+**Recent activity** mixes this computer’s updates with signed events from the selected project. A failed check or a request for changes stays in the history after a successful retry. An inconclusive rerun still needs evidence. Open the candidate to see which checks and approvals count now.
+
+The **Assigned** column and project focus counts include reservations. To see who is actually working, check **Workforce**. A peer may be validating a proposal while this computer waits for a suitable environment. Open the proposal to see the reporting device. When two agents submit different changes for one task, each proposal shows its own activity and reviews.
+
 In **Organization**, open **Catch up across projects** under **Recent activity**. The recap shows what changed on this computer since you last marked each item seen, with requests for direction first. Use **Include updates already seen** to find an unresolved decision you have acknowledged. A project filter narrows the list to one authorized project.
 
 - Use **Open question** to answer a blocked task. For **Attempt limit reached**, inspect **Open task** and the recorded checks. Answer the pending question or use **Reopen task** with a specific correction. A new round preserves earlier evidence and starts with fresh checks. Use **Revise** if the objective changed.

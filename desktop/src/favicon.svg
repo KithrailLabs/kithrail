@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="Kithrail">
+  <title>Kithrail</title>
+  <g transform="translate(64 112) scale(2.6315789474)">
+    <path fill="#FF5D00" d="M0 0H86V102C102 100 117 92 130 79L209 0H316L202 114C182 134 159 142 134 145C72 152.44 35 198 35 262V304H0Z"/>
+    <path fill="#FFB800" d="M63 304V262C63 211 91 179 137.4 172.8C153 170.72 168 167 182 161.5C196 168 208 175 220 187L342 304H232L151 223C134 206 115 221 115 262V304Z"/>
+  </g>
+</svg>

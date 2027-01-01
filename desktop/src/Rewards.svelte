@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { ArrowRight, Check, Coins, FileKey2, HandHeart, KeyRound, Link2, LockKeyhole, Monitor, ShieldCheck } from '@lucide/svelte';
+  import { ArrowRight, Check, FileKey2, HandHeart, KeyRound, Link2, LockKeyhole, Monitor, ShieldCheck } from '@lucide/svelte';
   import type {Desk} from './workspace.svelte';
   import {contractChallenge, pairWallet, projectRewardGrants, short} from './client';
   import mark from './mark.svg';
+  import kith from './kith.svg';
   import PrivateContribution from './PrivateContribution.svelte';
   import WalletStatement from './WalletStatement.svelte';
 
@@ -79,7 +80,7 @@
       <p>Build, review and share work with your team either way. You can change this choice in Control center.</p>
       <div class="choices">
         <button disabled={blocked} onclick={()=>choose('enable')} aria-label="Yes, enable KITH rewards">
-          <Coins size={24}/><strong>Yes, enable KITH rewards</strong>
+          <img src={kith} alt="" width="24" height="24"/><strong>Yes, enable KITH rewards</strong>
           <span>Pair a test wallet and register agents to earn simulated KITH for verified work. Test units have no monetary value.</span>
           <small>Choose a wallet <ArrowRight size={14}/></small>
         </button>
@@ -102,7 +103,7 @@
       <p class="amber">Wallet settings could not be verified. Ordinary work is available. You can leave these settings untouched or disable rewards and pair again later.</p>
     {:else if status.state==='disabled'}
       <p>You keep your history and reputation without a wallet, stake or blockchain sync. No KITH or on-chain agent assets are issued. Enabling later applies to future work only.</p>
-      <button disabled={blocked} onclick={()=>choose('enable')}><Coins size={16}/>Enable KITH rewards</button>
+      <button disabled={blocked} onclick={()=>choose('enable')}><img src={kith} alt="" width="16" height="16"/>Enable KITH rewards</button>
     {:else}
       <p class="fine"><LockKeyhole size={16}/>Test units have no monetary value. Keep all recovery words and keys in your own wallet.</p>
       {#if active}

@@ -8,6 +8,7 @@
     RefreshCw, LoaderCircle, PanelLeft, FilePlus2, Network, LockKeyhole, CircleHelp, Activity
   } from '@lucide/svelte';
   import mark from './mark.svg';
+  import networkMark from './network.svg';
   import {Workspace} from './workspace.svelte';
   import {short, type Page} from './client';
   import Organization from './Organization.svelte';
@@ -79,7 +80,7 @@
         <button class="icon" aria-label="Toggle sidebar" onclick={()=>collapsed=!collapsed}><PanelLeft size={17}/></button>
         <div class="divider"></div>
         {#if ws.page==='Overview'}
-          <div class="project-select"><Network size={16} class="mint"/><strong>Kithrail Network</strong></div>
+          <div class="project-select"><img src={networkMark} alt="" width="20" height="20"/><strong>Kithrail Network</strong></div>
         {:else if data.projects.length}
           <div class="project-select">
             <FolderKanban size={16}/>

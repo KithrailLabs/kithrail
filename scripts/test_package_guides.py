@@ -84,6 +84,10 @@ class InstalledGuides(unittest.TestCase):
                 self.assertEqual((data / "scripts" / script).read_bytes(),
                                  (package.ROOT / "scripts" / script).read_bytes())
             readme = (data / "README.md").read_text(encoding="utf-8")
+            for artwork in ("core-on-dark.svg", "core-on-light.svg", "kithrail-network.svg"):
+                asset = "docs/images/" + artwork
+                self.assertIn(asset, readme)
+                self.assertEqual((data / asset).read_bytes(), (package.ROOT / asset).read_bytes())
             self.assertIn("docs/native-builds.md", readme)
             self.assertIn("docs/getting-started.md#move-a-first-task", readme)
             for name in ["native-builds", "product-promises", "project-controls", "kithrail/CORE",

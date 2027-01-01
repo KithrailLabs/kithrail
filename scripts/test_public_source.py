@@ -21,6 +21,18 @@ def repository(root):
 
 
 class PublicSource(unittest.TestCase):
+    def test_packaged_icons_are_reviewed_by_path_and_exact_bytes(self):
+        root = Path(__file__).resolve().parents[1]
+        for name in ("desktop/src-tauri/icons/icon.png", "desktop/src-tauri/icons/icon.ico",
+                     "desktop/src/favicon.ico"):
+            with self.subTest(name=name):
+                icon = (root / name).read_bytes()
+                check_file(name, b"100644", icon, ())
+                with self.assertRaisesRegex(ValueError, "unreviewed binary"):
+                    check_file(name, b"100644", icon + b"extra", ())
+                with self.assertRaisesRegex(ValueError, "unreviewed binary"):
+                    check_file("other/icon.ico", b"100644", icon, ())
+
     def test_risky_files_and_machine_paths_require_review(self):
         cases = [
             ("fresh/key.pem", b"100644", b"secret"),

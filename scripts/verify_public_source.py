@@ -16,12 +16,19 @@ import subprocess
 import tempfile
 
 
-# These are original assets, reviewed visually and by byte digest. A changed
-# image needs a new visual review, including its metadata.
+# Historical icons must still pass the full-history check. Each digest is
+# restricted to its reviewed path. Check artwork and metadata before adding.
 ARTWORK = {
-    "desktop/src-tauri/icons/icon.ico": "66efd91467c90f73cdeeb53b1c512d8c355b202d88dc5801c3a8fc35273409b4",
-    "desktop/src-tauri/icons/icon.png": "3b9bc90982f0b08bdd747b6c39c44321086b669e48799972e8666e90b7d0579a",
-    "docs/images/kithrail-network.png": "89dc6f06b7e0e506f93c6becd48332b468b24b07ed302abf8f17865e54b6371a",
+    "desktop/src-tauri/icons/icon.ico": {
+        "66efd91467c90f73cdeeb53b1c512d8c355b202d88dc5801c3a8fc35273409b4",
+        "fb5ac76ce469ef8425f99281171c0aa15b89da033ff1cd752ca8418a3b8f7cc1",
+    },
+    "desktop/src-tauri/icons/icon.png": {
+        "3b9bc90982f0b08bdd747b6c39c44321086b669e48799972e8666e90b7d0579a",
+        "f4f5d5a6a2dce9946da10987339d1e271b30a1754e4da10e2997fa1eef3298d2",
+    },
+    "desktop/src/favicon.ico": {"695a0492cfa3443068e6f97f235226ba3d69f593f8edec44112ea6efcc4b908d"},
+    "docs/images/kithrail-network.png": {"89dc6f06b7e0e506f93c6becd48332b468b24b07ed302abf8f17865e54b6371a"},
 }
 BLOCKED_DIRS = {".git", "node_modules", "target", ".ssh", ".aws", ".gnupg", "profiles", "claude-code-login",
                 "codex-login", "introductions",
@@ -74,7 +81,7 @@ def check_file(name, mode, data, terms):
     check_text(name.encode(), terms)
     check_text(data, terms)
     if name in ARTWORK or b"\0" in data:
-        require(ARTWORK.get(name) == hashlib.sha256(data).hexdigest(), "unreviewed binary")
+        require(hashlib.sha256(data).hexdigest() in ARTWORK.get(name, ()), "unreviewed binary")
     else:
         data.decode("utf-8")
     if name.startswith("examples/") and name.endswith(".json"):

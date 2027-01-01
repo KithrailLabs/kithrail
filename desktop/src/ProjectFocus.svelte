@@ -95,7 +95,7 @@
   {:else if mode==='full'}
     <p>Only this project gets new work, including urgent fixes. If it has nothing eligible, this computer waits.</p>
   {:else}
-    <p>More waiting work raises a project’s share. Each agent already working there lowers it. Work mix sets the value of each waiting item.</p>
+    <p>More waiting work raises a project’s share. Each agent already assigned there lowers it. Work mix sets the value of each waiting item.</p>
   {/if}
   {#if ids.length}
     <div class="projects">
@@ -110,7 +110,7 @@
           {/if}
           <div class="name">
             <strong>{title(id)}</strong>
-            <small>{waiting} waiting · {row?.active??0} active{#if !allowed} · Excluded{:else if report.skipped[id]} · {report.skipped[id]}{/if}</small>
+            <small>{waiting} waiting · {row?.active??0} assigned{#if !allowed} · Excluded{:else if report.skipped[id]} · {report.skipped[id]}{/if}</small>
           </div>
           <div class="project-share" class:excluded={!allowed}>
             <div class="track"><span style:width={Math.min(100,Math.max(0,share*100))+'%'}></span></div>
@@ -143,10 +143,10 @@
   {#if mix.first==='mixed'}
     <small class="amber">Critical fixes now compete with other work. A lower weight can delay them.</small>
   {:else}
-    <small>Available agents take eligible work from the first queue before moving on. A higher weight and fewer active agents increase a queue’s share.</small>
+    <small>Available agents take eligible work from the first queue before moving on. A higher weight and fewer assigned agents increase a queue’s share.</small>
   {/if}
   <div class="mix">
-    <div class="work-row headings"><small>Queue</small><small>Waiting</small><small>Active</small><small>Estimate</small><small>Weight</small></div>
+    <div class="work-row headings"><small>Queue</small><small>Waiting</small><small>Assigned</small><small>Estimate</small><small>Weight</small></div>
     {#each kinds as kind}
       {@const q=totals(kind)}
       {@const fixed=kind==='critical'&&mix.first!=='mixed'||kind==='directed'&&mix.first==='directed'}
@@ -162,7 +162,7 @@
     {/each}
   </div>
   {#if badMix}<small class="amber" role="alert">Choose whole work weights from 1 to 100.</small>{/if}
-  <small>Estimates use waiting tasks, unplanned requests and known active agents. At dispatch, Kithrail checks worker fit, permissions, resources and budgets again. Weights divide starts, so hours and costs can differ.</small>
+  <small>Assignments include local jobs, reported work and valid claims, even if a peer disconnects. Kithrail rechecks permissions, resources and budgets before work starts. Weights divide starts, so hours and costs can differ.</small>
   </section>
   </div>
   {#if current.last}
@@ -170,7 +170,7 @@
     <div class="decision">
       <div class="row"><History size={14}/><strong>Last start</strong><small>{elapsed(last.at,ws.data!.time)}</small></div>
       <span>{last.step} · {title(last.project)} · {workLabels[last.kind]}</span>
-      <small>{pct(last.project_share)} project share · {pct(last.queue_share)} within that project · {last.waiting} waiting and {last.active} active in this queue at selection</small>
+      <small>{pct(last.project_share)} project share · {pct(last.queue_share)} within that project · {last.waiting} waiting and {last.active} assigned in this queue at selection</small>
     </div>
   {/if}
   {#if stale}<p class="amber" role="alert">Projects or settings changed. Reopen Project focus to see the latest values.</p>

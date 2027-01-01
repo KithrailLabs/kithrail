@@ -20,6 +20,7 @@
   const signal=$derived(taskSignal(d,t.id,ws.workforce.byAgent));
   const proposal=$derived(v.candidates[d.preferred_candidates?.[t.id]]);
   const gate=$derived(proposal&&d.gates[proposal.id]);
+  const peer=$derived(proposal&&ws.peerProgress(proposal.id));
   const job=$derived(ws.workforce.jobs.find(j=>j.task===t.id&&
     (!j.operation?.candidate||j.operation.candidate===proposal?.id)&&
     (!j.operation?.attempt||j.operation.attempt===active?.id)));
@@ -57,8 +58,8 @@
     <div class="row muted"><CornerDownRight size={14}/><span>Waiting for {needed.length===1?v.tasks[needed[0]]?.work.key||'one task':needed.length+' tasks'}</span></div>
   {:else if proposal}
     {#if state==='validation'}
-      <div class="row muted"><Hourglass size={14}/><span class:amber={validation?.needs_another_device}>
-        {job?'Running checks':validation?.needs_another_device?'Another trusted device required':validation?.reason??'Awaiting validation'}
+      <div class="row muted"><Hourglass size={14}/><span class:amber={!peer&&!ws.signal&&validation?.needs_another_device}>
+        {ws.signal?'Live status unavailable':peer??(job?'Running checks':validation?.needs_another_device?'Another trusted device required':validation?.reason??'Awaiting validation')}
       </span></div>
     {:else if gate==='failed'||gate==='rejected'}
       <div class="row amber"><CircleAlert size={14}/>{gate==='failed'?'Check failed':'Changes requested'}</div>
@@ -71,6 +72,7 @@
         <span>{checks} {checks===1?'check':'checks'} · {approvals} {approvals===1?'approval':'approvals'}</span>
       </div>
     {/if}
+    {#if peer&&state!=='validation'}<small class="mint">{peer}</small>{/if}
     {#if gate==='visual'||gate==='permission'}
       <small class="amber">{gate==='visual'?'Visual review needed':'Authorization needed'}</small>
     {:else if queue?.split}<small class="amber">Split vote</small>

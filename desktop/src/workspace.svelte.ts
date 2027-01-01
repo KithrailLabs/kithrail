@@ -255,6 +255,12 @@ export class Workspace {
   }
   name(agent?:string|null) {return (agent && this.names.get(agent))||short(agent);}
   device(id:string) {return this.data?.device.id===id?'This computer':short(id);}
+  peerProgress(candidate:string) {
+    const reports=this.workforce.byCandidate.get(candidate);
+    if(!reports?.length)return;
+    const first=reports[0];
+    return first.label+' on '+this.device(first.node)+(reports.length>1?' + '+(reports.length-1)+' more':'')+' · peer report';
+  }
   async act<T=unknown>(op:Parameters<typeof request>[0],args:Record<string,unknown>,success:string,after?:(v:T)=>void) {
     if (this.working||this.switching) return;
     this.working=true;

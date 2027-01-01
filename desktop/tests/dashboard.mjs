@@ -437,6 +437,7 @@ try{
       const probe={...stuck,last_pull_ms:5300,reconnects:transferProbe==='disk'?2:1};
       reply.links={...reply.links,[key]:probe};
       reply.peers={...reply.peers,'f1039a247bba':{endpoint:stuck.endpoint,online:true,last_sync:reply.time}};
+      reply.policy.grants.f1039a247bba={device:{id:'f1039a247bba',endpoint:stuck.endpoint},role:'executor',trusted:true,expires:0};
       reply.cache_disk_allowance=transferProbe==='disk'?0:100*1048576;
       reply.sync_mib=transferProbe==='sync'?8:transferProbe==='disabled'?0:20;
       reply.cache_mib=transferProbe==='quota'?5:80;

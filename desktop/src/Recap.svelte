@@ -11,8 +11,8 @@
     reviewer_shortage:'More independent reviewers needed',
     source_hold:'Intake on hold',source_delayed:'Check source',source_full:'Intake limit reached',source_active:'Intake enabled',
     syncing:'Waiting for synchronization',incomplete:'Cancelled work',correcting:'Correction needed',reopened:'Reopened',
-    checkpoint:'Work suspended',reviewing:'In review',validating:'Checking changes',integrating:'Ready for integration',
-    active:'In progress',ready:'Ready to start',planning:'Awaiting plan',blocked:'Waiting for dependencies',paused:'Paused',
+    checkpoint:'Work suspended',reviewing:'In review',validating:'Validation stage',integrating:'Ready for integration',
+    active:'Assigned',ready:'Ready to start',planning:'Awaiting plan',blocked:'Waiting for dependencies',paused:'Paused',
     integrated:'Integration recorded',accepted:'Document accepted',dismissed:'Dismissed'
   };
   type Update={
@@ -98,7 +98,7 @@
         </small>
         {#if c.tasks}
           <small>{c.accepted} of {c.tasks} tasks accepted
-            {#if c.active} · {c.active} active{/if}
+            {#if c.active} · {c.active} assigned{/if}
             {#if c.reviews} · {c.reviews} reviews recorded{/if}
             {#if c.proposals} · {c.proposals} awaiting integration{/if}
             {#if c.integrated} · {c.integrated} integrated{/if}

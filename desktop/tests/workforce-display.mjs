@@ -9,6 +9,7 @@ const name=i=>'Fixture '+String.fromCharCode(65+Math.floor(i/10),65+i%10);
 const work=new Map([
   [7,['running','Check the departure signal']],
   [8,['running','Lock doors until stopped']],
+  [16,['validation','Confirm the service interval']],
   [17,['blocked','Clarify the boarding policy']],
   [18,['review','Review platform safety tests']],
   [19,['claimed','Test an empty platform']],
@@ -23,7 +24,10 @@ function display(d){
   assert(objective,'Expected the example objective');
   Object.assign(d,{network:true,loopback_only:false,blocked:null,enrolled:true,assigned:true,
     installation:null,peers:{},links:{},jobs:[],peer_work:[],active_attempts:{},activity:[],
-    experience:{},waiting:{},lifecycle:{},bindings:[],goal_status:{},states:{},preferred_candidates:{}});
+    experience:{},waiting:{},lifecycle:{},bindings:[],goal_status:{},states:{},preferred_candidates:{},
+    gates:{},review_queue:{},validation_queue:{},pending_evidence:{},
+    history:[{id:id(95),author:connected,time:now-2,summary:'Attempt failed · fixture',error:true},
+      {id:id(96),author:connected,time:now-6,summary:'Attempt failed · example title'}]});
   d.contribution.enabled=true;
   Object.assign(v,{agents:{},attempts:{},tasks:{},candidates:{},
     objectives:{[objective.id]:{...objective,planned:true}}});
@@ -59,7 +63,25 @@ function display(d){
       cancelled:false,work:{key:'check-'+i,title,domain:'Rust',risk:'routine',criteria:['Pass tests'],
         needs:{difficulty:2,tokens:2048,seconds:180,context:8000,tools:[]},depends:[]}};
     d.states[task]=state;
-    if(state!=='review'){
+    if(state==='review'||state==='validation'){
+      const checking=state==='validation';
+      for(const n of checking?[116,216]:[118]){
+        const candidate=id(n),artifact=id(n+300),author=id(1),key='submitted-'+n;
+        v.attempts[key]={id:key,agent:author,task,round:1,started:true,updated:now-130,
+          result:candidate,until:now-100,suspended:false,checkpoint:null,failure:null};
+        v.candidates[candidate]={id:candidate,task,artifact,attempt:key,round:1,created:now-n,
+          spec:d.spec_hash,epoch:v.epoch,checks:[],reviews:{},changes:[],authors:[author],
+          staged:{},adopted:[],risk:checking?'high':'routine',reopened:false};
+        d.pending_evidence[candidate]=[artifact];
+        d.gates[candidate]=checking?'tests':'review';
+        if(checking)d.validation_queue[candidate]={reason:'A different trusted device must validate it.',
+          needs_another_device:true,remote:1,remote_online:1};
+      }
+      const candidate=id(100+i);
+      d.preferred_candidates[task]=candidate;
+      d.peer_work.push({agent:checking?null:agent,node,task,candidate,objective:null,
+        label:checking?'Validating':'Reviewing'});
+    }else{
       if(state!=='blocked')d.active_attempts[task]=attempt;
       v.attempts[attempt]={id:attempt,agent,task,score:50,until:now+75,round:1,
         epoch:v.epoch,basis:d.spec_hash,started:state==='running',updated:now-(i===28?125:65),
@@ -70,9 +92,17 @@ function display(d){
       started:now-80,label:'Implementing',provider:'local',operation:{kind:'implement',attempt},
       progress:{phase:'Generating',turns:3,step:'Read source',response_bytes:2850,first_text_ms:600,
         usage:{input:1800,output:950,millis:60000,peak_mib:1024,tools:3}}});
-    if(i===18||i===17||i===28)d.peer_work.push({agent,node,task,objective:null,
-      label:i===18?'Reviewing':'Obsolete peer report'});
+    if(i===17||i===28)d.peer_work.push({agent,node,task,objective:null,label:'Obsolete peer report'});
   }
+  // A local model can spend time choosing its identity before it is an agent.
+  // Do not count its initialization as work on the project.
+  const pending=id(85);
+  d.bindings.push({id:pending,agent:pending,provider:'local',model:'private-init',registered:false,
+    projects:[v.project],disabled:false,budget:true,skills:['review'],account:null});
+  d.jobs.push({key:'fixture-introduction',project:v.project,task:null,agent:pending,
+    started:now-12,label:'Connecting',provider:'local',operation:{kind:'connect'},
+    progress:{phase:'Reading prompt',cpu_threads:1,response_bytes:0,turns:1,
+      usage:{input:0,output:0,millis:0,peak_mib:0,tools:0}}});
   Object.assign(d.projects.find(p=>p.id===v.project),{tasks:work.size,done:0});
   return d;
 }
@@ -133,10 +163,22 @@ export function workforceDisplayFixture(rpc){
       assert.deepEqual((await summary.locator('strong').allTextContents()).slice(0,3),[name(8),name(18),name(19)]);
       assert.deepEqual((await summary.locator('.badge').allTextContents()).slice(0,3),['Implementing','Reviewing','Claimed']);
       assert(await summary.first().getByText('Generating',{exact:true}).isVisible());
+      const feed=page.locator('.feed-row');
+      assert.equal(await feed.filter({hasText:'Attempt failed · fixture'}).locator('svg.amber').count(),1);
+      assert.equal(await feed.filter({hasText:'Attempt failed · example title'}).locator('svg.amber,svg.mint').count(),0);
       await fit();
+
+      await navigate('Resources');
+      const peers=page.locator('section.panel').filter({has:page.getByRole('heading',{name:'Peer status'})});
+      assert.equal(await badge(peers.locator('.list-item').filter({hasText:'bbbbbbbb'})),'Online');
+      assert.equal(await badge(peers.locator('.list-item').filter({hasText:'cccccccc'})),'Offline');
+      await peers.getByText('Synced 1m ago',{exact:true}).waitFor();
 
       await navigate('Workforce');
       await count(30);
+      const onboarding=page.locator('.list-item').filter({hasText:'private-init'});
+      assert.equal(await badge(onboarding),'Setting up profile');
+      assert.match(await onboarding.innerText(),/Reading prompt · 1 CPU thread/);
       await page.evaluate(async()=>{await document.fonts.ready;document.querySelector('main').scrollTop=0;});
       await fit();
       assert.deepEqual((await names()).slice(0,3),[name(8),name(18),name(19)]);
@@ -202,6 +244,11 @@ export function workforceDisplayFixture(rpc){
 
       await navigate('Task board');
       await fit();
+      const assigned=page.locator('.column-label').filter({hasText:'Assigned'});
+      assert.equal(await assigned.locator('small').innerText(),'4');
+      const validating='Validating on bbbbbbbb · peer report';
+      await task(16).getByText(validating,{exact:true}).waitFor();
+      assert(!/Another trusted device required/.test(await task(16).innerText()));
       assert.equal(await badge(task(8)),'Running');
       assert.equal(await task(8).locator('.task-worker small').innerText(),'Implementing');
       assert.match(await task(8).locator('.task-step').innerText(),/^Generating · First text in 600 ms/);
@@ -212,7 +259,7 @@ export function workforceDisplayFixture(rpc){
       assert.equal(await badge(task(7)),'Activity unconfirmed');
       assert.equal(await badge(task(28)),'Offline');
       assert.equal(await task(28).locator('.task-worker small').innerText(),'Last claim');
-      for(const [i,text] of [[28,'Started · activity unconfirmed · Round 2'],[17,'Earlier attempt · Round 2'],
+      for(const [i,text] of [[28,'Started · activity unconfirmed · Round 2'],[17,'Earlier attempt · Round 2'],[16,validating],
         [18,name(18)+' · Reviewing on bbbbbbbb · reported by peer']]){
         await task(i).click();
         await dialog().getByText(text,{exact:true}).waitFor();
@@ -220,6 +267,16 @@ export function workforceDisplayFixture(rpc){
         await click('Close');
         await dialog().waitFor({state:'hidden'});
       }
+      await navigate('Reviews');
+      const card=n=>page.locator('button.review-card').filter({hasText:id(n).slice(0,8)});
+      await card(116).getByText(validating,{exact:true}).waitFor();
+      await card(118).getByText('Reviewing on bbbbbbbb · peer report',{exact:true}).waitFor();
+      assert.equal(await card(216).getByText(validating,{exact:true}).count(),0);
+      await card(216).getByText('A different trusted device must validate it.',{exact:true}).waitFor();
+      await card(116).click();
+      await dialog().getByText(validating,{exact:true}).waitFor();
+      await click('Close');
+      await dialog().waitFor({state:'hidden'});
     }
     const after=await rpc({op:'status'});
     assert.equal(after.rewards.state,'disabled');

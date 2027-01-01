@@ -20,7 +20,9 @@
     {title:'Tasks completed',count:ws.current?.done??0,desc:'of '+(ws.current?.tasks??0)+' current tasks',icon:CheckCheck,color:'mint',page:'Task board' as const},
     {title:'In review',count:ws.reviews.open.filter(c=>['review','visual'].includes(d.gates[c.id])).length,desc:ws.pending+' need attention',icon:ShieldCheck,color:'amber',page:'Reviews' as const}
   ]);
-  let feed=$derived([...d.activity.filter(a=>!a.project||a.project===ws.project),...(d.history??[]).map(h=>({project:ws.project,time:h.time,message:h.summary,error:false}))].sort((a,b)=>b.time-a.time).slice(0,8));
+  let feed=$derived([...d.activity.filter(a=>!a.project||a.project===ws.project),
+    ...(d.history??[]).map(h=>({project:ws.project,time:h.time,message:h.summary,error:h.error,signed:true}))]
+    .sort((a,b)=>b.time-a.time).slice(0,8));
   function progress(o:Objective){
     const items=ws.tasks.filter(t=>t.objective===o.id && t.revision===o.revision);
     return {total:items.length,done:items.filter(t=>t.accepted).length,cancelled:items.filter(t=>t.cancelled).length};
@@ -192,7 +194,7 @@
       <section class="panel">
         <div class="panel-title"><h2>Recent activity</h2><button class="text-btn" onclick={()=>ws.open('recap')}>Catch up across projects<ArrowUpRight size={14}/></button></div>
         {#each feed as a}
-          <div class="feed-row">{#if a.error}<TriangleAlert size={15} class="amber"/>{:else}<CircleCheck size={15} class="mint"/>{/if}
+          <div class="feed-row">{#if a.error}<TriangleAlert size={15} class="amber"/>{:else if 'signed' in a}<ScrollText size={15} class="muted"/>{:else}<CircleCheck size={15} class="mint"/>{/if}
             <span class="grow">{a.message}</span><small>{elapsed(a.time,d.time)}</small>
           </div>
         {:else}

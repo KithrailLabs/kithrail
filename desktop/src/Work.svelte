@@ -2,7 +2,7 @@
   import WorkSource from './WorkSource.svelte';
   import HeldCall from './HeldCall.svelte';
   import type { Desk } from './workspace.svelte';
-  import { samples, elapsed, label, rate, short, number, resumeLabel, modelAccessHold } from './client';
+  import { samples, elapsed, label, rate, short, number, resumeLabel, modelAccessHold, phaseDetails } from './client';
   import Workforce from './Workforce.svelte';
   import {taskSignal} from './workforce';
   import Portrait from './Portrait.svelte';
@@ -19,7 +19,7 @@
   let registered=$derived(hosted.filter(b=>b.registered??!!view?.agents[b.agent]).length);
   const columns=[
     {label:'Queue',states:['ready','proposed','reopened'],color:'blue'},
-    {label:'Working',states:['running','claimed'],color:'mint'},
+    {label:'Assigned',states:['running','claimed'],color:'lilac'},
     {label:'Verification',states:['review','validation','integration'],color:'lilac'},
     {label:'Blocked',states:['blocked','suspended','rejected'],color:'amber'},
     {label:'Completed',states:['completed'],color:'dim'}
@@ -67,16 +67,22 @@
       {@const restriction=modelAccessHold(d,b)}
       {@const showSkills=assigned&&!b.disabled&&!restriction}
       {@const hold=d.subscription_holds?.introductions[b.id]}
+      {@const onboarding=assigned&&!b.disabled&&!restriction&&ws.workforce.jobs.find(j=>
+        j.agent===b.agent&&(j.operation?.kind==='connect'||(!j.operation&&j.label==='Connecting')))}
       {@const ceiling=d.contribution.provider_slots?.[b.provider]}
       {@const full=ceiling&&d.jobs.filter(j=>j.provider===b.provider).length>=ceiling}
       <div class="list-item"><Network size={18}/><div class="grow">
           <strong>{label(b.provider)} · {b.model}</strong>
           <small>{b.account??'On device'}{showSkills&&b.skills.includes('discover')?' · Idle proposals allowed':''}{showSkills&&b.skills.includes('visual')?' · Screenshots allowed':''}{b.retry_threads!=null?' · Next CPU load capped at '+b.retry_threads+' thread'+(b.retry_threads===1?'':'s'):''}{b.load_ms!=null?' · Loaded in '+(b.load_ms/1000).toFixed(1)+' s':''}</small>
           {#if restriction?.detail}<small class="amber">{restriction.detail}</small>{/if}
+          {#if onboarding&&onboarding.progress?.phase}
+            <small>{phaseDetails(onboarding.progress)}</small>
+          {/if}
         </div>
         {#if b.disabled}<Badge value="disabled"/>
         {:else if !assigned}<Badge value="unassigned"/>
         {:else if restriction}<Badge value="blocked" text={restriction.label}/>
+        {:else if ws.signal}<Badge value="unknown" text="Status unavailable"/>
         {:else if ceiling===0}
           <Badge value="blocked" text={d.jobs.some(j=>j.provider===b.provider&&j.agent===b.agent)?'Finishing active job':'New jobs paused'}/>
         {:else if hold}<Badge value="blocked" text="Check introduction"/>
@@ -84,7 +90,7 @@
           <Badge value="blocked" text={(b.provider==='local'?'Memory retry':'Retry')+' in '+(b.retry_at-d.time)+' s'}/>
         {:else if b.connect_retry_at && b.connect_retry_at>d.time}
           <Badge value="blocked" text={'CPU or GPU cooldown · retry in '+(b.connect_retry_at-d.time)+' s'}/>
-        {:else if d.jobs.some(j=>j.agent===b.agent&&j.project===ws.project&&j.label==='Connecting')}<Badge value="running" text="Connecting"/>
+        {:else if onboarding}<Badge value="running" text={b.provider==='local'?'Setting up profile':'Connecting'}/>
         {:else if view?.paused}<Badge value="paused" text="Project paused"/>
         {:else if !d.contribution.enabled}<Badge value="paused" text="Contributions paused"/>
         {:else if b.provider==='local'&&d.blocked}<Badge value="blocked" text={d.blocked}/>
@@ -191,6 +197,7 @@
       {#each candidates as c}
         {@const queue=d.review_queue?.[c.id]}
         {@const validation=d.validation_queue?.[c.id]}
+        {@const peer=ws.peerProgress(c.id)}
         {@const passed=d.passed_checks?.[c.id]??c.checks.filter(f=>f.passed).length}
         {@const approvals=Object.values(c.reviews).filter(r=>r.approve).length}
         <button class="review-card bare" onclick={()=>ws.open('review',c.id)}>
@@ -199,14 +206,19 @@
           <div class="row muted"><CheckCheck size={15}/>{passed} {passed===1?'check':'checks'} passed · {approvals} {approvals===1?'approval':'approvals'}</div>
           {#if ws.reviews.inactive.has(c.id)}
             <small>{ws.reviews.inactive.get(c.id)}</small>
-          {:else if validation}
-            <small class:amber={validation.needs_another_device}>{validation.reason}</small>
-          {:else if queue}
-            {#if queue.need_family}<small class="amber">Reviewer from another model family needed</small>
-            {:else if queue.eligible<queue.remaining}<small class="amber">{queue.remaining-queue.eligible} more independent {queue.remaining-queue.eligible===1?'reviewer':'reviewers'} needed</small>
-            {:else if queue.split}<small class="amber">Split vote · awaiting a third assessment</small>
-            {:else if queue.local.length}<small>{(queue.local.find(r=>!r.hold&&!r.review_test_needed)??queue.local[0]).reason}</small>
-            {:else if !queue.remote_online}<small>Waiting for reviewer devices to reconnect</small>{/if}
+          {:else if ws.signal&&(validation||queue)}
+            <small>Live status unavailable</small>
+          {:else}
+            {#if peer}<small class="mint">{peer}</small>{/if}
+            {#if validation&&!peer}
+              <small class:amber={validation.needs_another_device}>{validation.reason}</small>
+            {:else if queue}
+              {#if queue.need_family}<small class="amber">Reviewer from another model family needed</small>
+              {:else if queue.eligible<queue.remaining}<small class="amber">{queue.remaining-queue.eligible} more independent {queue.remaining-queue.eligible===1?'reviewer':'reviewers'} needed</small>
+              {:else if queue.split}<small class="amber">Split vote · awaiting a third assessment</small>
+              {:else if !peer&&queue.local.length}<small>{(queue.local.find(r=>!r.hold&&!r.review_test_needed)??queue.local[0]).reason}</small>
+              {:else if !peer&&!queue.remote_online}<small>Waiting for reviewer devices to reconnect</small>{/if}
+            {/if}
           {/if}
           <div class="line"><small>{c.authors.map(id=>ws.name(id)).join(', ')} · {elapsed(c.created,d.time)}</small><ChevronRight size={16}/></div>
         </button>

@@ -271,9 +271,10 @@ pub(super) fn summaries(
             } else if !objective.planned {
                 "Planning"
             } else if has(State::Running) || has(State::Claimed) {
-                "In progress"
+                // These states establish a lease, even on a disconnected peer.
+                "Assigned"
             } else if has(State::Validation) {
-                "Validating"
+                "Validation stage"
             } else if has(State::Review) {
                 "In review"
             } else if has(State::Integration) {

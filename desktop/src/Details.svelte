@@ -105,7 +105,15 @@
 {/snippet}
 {#snippet validationStatus(key:string)}
   {@const status=d.validation_queue?.[key]}
-  {#if status}
+  {@const peer=ws.peerProgress(key)}
+  {#if ws.signal}
+    <small>Live status unavailable</small>
+  {:else if peer}
+    <div class="item">
+      <strong class="mint">{peer}</strong>
+      {#if status}<small>This computer · {status.reason}</small>{/if}
+    </div>
+  {:else if status}
     <div class="item">
       <strong class:amber={status.needs_another_device}>{status.reason}</strong>
       {#if status.needs_another_device && !status.remote}
@@ -195,7 +203,7 @@
       </button>
     {/if}
     <div class="tags"><code>{task.work.domain}</code><code>Difficulty {task.work.needs.difficulty}/5</code><code>{task.work.needs.seconds}s</code><code>{number(task.work.needs.tokens)} tokens</code></div>
-    {#each ws.workforce.reports.filter(step=>step.task===id) as step}
+    {#each ws.workforce.reports.filter(step=>step.task===id&&!(d.states[id]==='validation'&&step.candidate&&step.candidate===d.preferred_candidates?.[id])) as step}
       <small>{step.agent?ws.name(step.agent)+' · ':''}{step.label} on {ws.device(step.node)} · reported by peer</small>
     {/each}
     {#if d.states[id]==='validation'&&d.preferred_candidates?.[id]}
@@ -214,7 +222,10 @@
     <div><h4>Acceptance criteria</h4>{#each task.work.criteria as item}<p class="criterion"><CheckCircle2 size={14}/>{item}</p>{/each}</div>
     {#if task.work.depends.length}
       <div><h4>Dependencies</h4>
-        {#each task.work.depends as key}<button class="list-item bare" onclick={()=>ws.open('task',key)}><span class="grow">{view?.tasks[key]?.work.title}</span><Badge value={d.states[key]}/></button>{/each}
+        {#each task.work.depends as key}
+          {@const status=taskSignal(d,key,ws.workforce.byAgent)}
+          <button class="list-item bare" onclick={()=>ws.open('task',key)}><span class="grow">{view?.tasks[key]?.work.title}</span><Badge value={status?.value??d.states[key]} text={status?.text}/></button>
+        {/each}
       </div>
     {/if}
     {#if ws.attempts.some(a=>a.task===id)}
@@ -340,7 +351,7 @@
       {#each candidate.checks as c}
         <div class="line info"><span>{c.check}</span><Badge value={c.passed?'passed':'failed'}/>{@render artifact(c.proof)}</div>
       {:else}
-        {#if !inactive&&d.validation_queue?.[id]}
+        {#if !inactive&&(d.validation_queue?.[id]||(d.gates[id]==='tests'&&ws.peerProgress(id)))}
           {@render validationStatus(id)}
         {:else if !inactive&&d.gates[id]==='tests'}
           <p>Waiting for required checks and a trusted validation device.</p>
@@ -351,6 +362,11 @@
     </div>
     <BaselineComparison {ws} {candidate}/>
     <div><h4>Independent reviewers</h4>
+      {#if !inactive&&d.gates[id]!=='tests'}
+        {#each ws.workforce.byCandidate.get(id)??[] as step}
+          <small class="mint">{step.agent?ws.name(step.agent)+' · ':''}{step.label} on {ws.device(step.node)} · reported by peer</small>
+        {/each}
+      {/if}
       {#if reviewQueue}
         <div class="item">
           <strong>{reviewQueue.split?'Split vote · a third reviewer is required':reviewQueue.remaining+' more '+(reviewQueue.remaining===1?'assessment':'assessments')+' needed'}</strong>

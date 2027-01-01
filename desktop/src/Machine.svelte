@@ -17,6 +17,7 @@
     Radio, ShieldCheck, RefreshCw, Gauge, ArrowRight, Fingerprint, Link2, Clock3, LockKeyhole, CircleAlert } from '@lucide/svelte';
   import {agentProviders, elapsed, idleDuration, short, label, number, size, ratio, rate, phaseDetails} from './client';
   import type {Desk} from './workspace.svelte';
+  import {projectContact} from './workforce';
   import Badge from './Badge.svelte';
   let {ws}:Desk=$props();
   let d=$derived(ws.data!);
@@ -396,13 +397,15 @@
               The dashboard remembers that choice. Provider access and downloads have separate controls.</p>
           </details>
         {/if}
-        {#each Object.entries(d.peers) as [id,p]}
-          {@const link=d.links[(ws.project??'')+'/'+p.endpoint]}
-          {@const seconds=link?.pulling_since?Math.max(0,d.time-link.pulling_since):0}
+        {#if view}<small>Selected project · {view.spec.name}</small>{/if}
+        {#each ws.members as [id,grant]}
+          {@const status=projectContact(d,id,ws.signal)}
+          {@const link=d.links[ws.project+'/'+grant.device.endpoint]}
+          {@const seconds=!ws.signal&&d.network&&link?.pulling_since?Math.max(0,d.time-link.pulling_since):0}
           {@const recoveries=link?.reconnects??0}
           <div class="list-item">
             <div class="grow"><strong>{ws.device(id)}</strong>
-              <small>{id===d.device.id?'Local':elapsed(p.last_sync,d.time)}</small>
+              <small>{id===d.device.id?'Local':ws.signal?'Status unavailable':status.sync?'Synced '+elapsed(status.sync,d.time):'No sync recorded for this project'}</small>
               {#if seconds>=2}
                 <small>Checking this project for {idleDuration(seconds)}</small>
               {:else if link?.last_pull_ms!=null&&link.last_pull_ms>=2000}
@@ -412,7 +415,7 @@
                 <small>Recovered {recoveries} interrupted {recoveries===1?'sync':'syncs'} for this project since startup</small>
               {/if}
             </div>
-            <Badge value={seconds>=2?'syncing':p.online?'online':'offline'}/>
+            <Badge value={seconds>=2?'syncing':status.contact}/>
           </div>
         {:else}<p>No paired devices.</p>{/each}
         {#each Object.values(d.links).filter(l=>l.deferred && l.project===ws.project) as l}
@@ -442,7 +445,7 @@
             {/if}
           </p>
         {/each}
-        {#each Object.values(d.links).filter(l=>l.error) as l}<p class="amber">{short(l.endpoint)} · {l.error}</p>{/each}
+        {#each Object.values(d.links).filter(l=>l.project===ws.project&&l.error) as l}<p class="amber">{short(l.endpoint)} · {l.error}</p>{/each}
         {#if d.network&&view}<div class="foot"><button onclick={()=>ws.open('pair')}><Link2 size={15}/>Pair</button><button class="text-btn" onclick={()=>ws.open('ticket')}>Connection ticket</button></div>{/if}
       </section>
     </div>

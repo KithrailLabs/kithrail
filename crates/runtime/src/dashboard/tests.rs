@@ -1,6 +1,88 @@
 use super::*;
 use kithrail_identity::Identity;
 
+#[test]
+fn signed_history_marks_failed_work_from_the_action_alone() {
+    assert!(HistoryRow::failed(&Action::Failed {
+        attempt: "first".into(),
+        reason: "Private diagnostic".into(),
+        usage: Usage::default(),
+    }));
+    assert!(!HistoryRow::failed(&Action::Objective {
+        id: "goal".into(),
+        title: "Attempt failed · improve this message".into(),
+        revision: 1,
+        priority: Priority::Directed,
+    }));
+    for passed in [true, false] {
+        let action = Action::Validate {
+            candidate: "change".into(),
+            checks: vec![Finding {
+                check: "scope".into(),
+                passed,
+                proof: digest("proof"),
+                failure: None,
+            }],
+        };
+        let event = Event {
+            project: "project".into(),
+            epoch: 1,
+            policy: "policy".into(),
+            author: "peer".into(),
+            seq: 1,
+            time: 42,
+            parents: vec![],
+            lamport: 1,
+            action,
+        };
+        let row = HistoryRow::from_event(&View::default(), event, "record".into()).unwrap();
+        assert_eq!(row.error, !passed);
+        assert_eq!(row.summary.contains("failed"), !passed);
+    }
+    for (results, label, failed) in [
+        (vec![ObservationResult::Passed], "passed", false),
+        (
+            vec![ObservationResult::Passed, ObservationResult::Inconclusive],
+            "inconclusive",
+            false,
+        ),
+        (
+            vec![
+                ObservationResult::Inconclusive,
+                ObservationResult::Failed(digest("check")),
+            ],
+            "failed check",
+            true,
+        ),
+    ] {
+        let event = Event {
+            project: "project".into(),
+            epoch: 1,
+            policy: "policy".into(),
+            author: "peer".into(),
+            seq: 1,
+            time: 42,
+            parents: vec![],
+            lamport: 1,
+            action: Action::Reproduce {
+                candidate: "change".into(),
+                observations: results
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, result)| Observation {
+                        original: digest(&("finding", n)),
+                        proof: digest(&("proof", n)),
+                        result,
+                    })
+                    .collect(),
+            },
+        };
+        let row = HistoryRow::from_event(&View::default(), event, "record".into()).unwrap();
+        assert_eq!(row.error, failed);
+        assert!(row.summary.contains(label));
+    }
+}
+
 // Both projects know the same reviewer. Control link observations directly so
 // neither network timing nor a provider is needed to exercise the dashboard.
 fn share(db: &Store, peer: &Store, name: &str) -> Result<Id> {

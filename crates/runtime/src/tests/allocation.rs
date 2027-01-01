@@ -714,6 +714,26 @@ async fn peer_reviews_count_once_and_leave_the_other_required_seat_open() -> Res
         },
     )?;
     let candidate = db.view(&p)?.attempts["draft"].result.clone().unwrap();
+    // A validator has no agent. The owner still needs to distinguish its
+    // report from work on a different submission for the same task.
+    let pending = db.view(&p)?;
+    let validation = Operation::Validate {
+        candidate: candidate.clone(),
+    };
+    let mut checking = started(&pending, &validation, &ids[0]);
+    checking.agent = None;
+    link.offers.update(Instant::now(), vec![checking]);
+    let links = Map::from([("peer".into(), link.clone())]);
+    let charter = db.charter(&p)?;
+    let policy = charter.current();
+    let peers = coordination::Peers::read(&links, &pending, policy);
+    assert_eq!(
+        json!(peers.activity(&pending, policy).reports),
+        json!([{
+            "node":pending.agents[&ids[0]].node,"agent":null,"label":"Validating",
+            "objective":null,"task":task,"candidate":candidate
+        }])
+    );
     db.append(
         &p,
         Action::Validate {
@@ -727,7 +747,10 @@ async fn peer_reviews_count_once_and_leave_the_other_required_seat_open() -> Res
         },
     )?;
     let view = db.view(&p)?;
-    let op = Operation::Review { candidate };
+    assert!(peers.activity(&view, policy).reports.is_empty());
+    let op = Operation::Review {
+        candidate: candidate.clone(),
+    };
     let rt = Runtime::new(db, dir.path().into(), None)?;
     rt.state
         .lock()
@@ -740,6 +763,13 @@ async fn peer_reviews_count_once_and_leave_the_other_required_seat_open() -> Res
         hints.push(started(&view, &op, &ids[index]));
         link.offers.update(Instant::now(), hints.clone());
         rt.state.lock().links.insert("peer".into(), link.clone());
+        let snapshot = rt.dashboard(Some(&p))?;
+        let reports = snapshot["peer_work"].as_array().unwrap();
+        assert!(!reports.is_empty());
+        for report in reports {
+            assert_eq!(report["candidate"], candidate.as_str());
+            assert_eq!(report["label"], "Reviewing");
+        }
         let report = rt.project_focus(None)?;
         let queue = &report["queues"][&p]["queues"]["directed"];
         assert_eq!(queue["active"], n);

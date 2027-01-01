@@ -446,12 +446,12 @@ export interface Snapshot {
   model_usage:{agent:string;model:string;provider:string;activity:string;calls:number;failures:number;interruptions:number;
     outcomes?:{kind:'implementation'|'review';successful:number;assessed:number;per_100_calls:number|null;tokens_per_success:number|null};
     input:number;output:number;unreported:number;millis:number;peak_mib:number;updated:number}[];
-  peer_work?:{node:string;agent:string|null;label:string;objective:string|null;task:string|null}[];
+  peer_work?:{node:string;agent:string|null;label:string;objective:string|null;task:string|null;candidate?:string}[];
   jobs:{key:string;project:string;task:string|null;agent:string|null;started:number;label:string;provider?:string|null;
     reserved?:{memory_mib:number;disk_mib:number}|null;
     operation?:{kind:string;review?:boolean;objective?:string;revision?:number;candidate?:string;attempt?:string};
     progress?:{phase?:string|null;step?:string|null;cpu_threads?:number|null;first_text_ms?:number|null;transfer?:{limit:number;used:number;source_files:number;source_bytes:number;last_transfer:number|null}|null;turns:number;response_bytes:number;usage:{tools:number;input:number;output:number;millis:number;peak_mib:number}}|null}[];
-  history:{time:number;id:string;author:string;epoch:number;sequence:number;summary:string}[];
+  history:{time:number;id:string;author:string;epoch:number;sequence:number;summary:string;error?:boolean}[];
   activity:{time:number;project:string;message:string;error:boolean}[];
   account_usage?:MapOf<AccountUsage>;
   accounts:MapOf<{capacity:number;spent:number;reserve_percent:number;emergency_percent:number;outstanding:MapOf<Exposure>;batch?:MeteredBatch;

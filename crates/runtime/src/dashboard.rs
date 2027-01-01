@@ -1183,8 +1183,31 @@ struct HistoryRow {
     epoch: u64,
     sequence: u64,
     summary: String,
+    error: bool,
 }
 impl HistoryRow {
+    // Interpret the signed action at that point in history. Later votes and
+    // user-authored titles cannot turn a recorded failure into a success.
+    fn failed(action: &Action) -> bool {
+        match action {
+            Action::Failed { .. }
+            | Action::ReopenAfterCheck { .. }
+            | Action::RejectRepeatedCorrection { .. }
+            | Action::VisualAssessment { approve: false, .. } => true,
+            Action::Validate { checks, .. } => checks.iter().any(|check| !check.passed),
+            Action::Reproduce { observations, .. } => observations
+                .iter()
+                .any(|item| matches!(item.result, ObservationResult::Failed(_))),
+            Action::Review {
+                approve,
+                blocking,
+                reruns,
+                ..
+            } => !approve || *blocking || reruns.iter().any(|check| !check.passed),
+            _ => false,
+        }
+    }
+
     fn from_event(v: &View, e: Event, id: Id) -> Option<Self> {
         if v.conflicts.contains_key(&id) {
             return None;
@@ -1202,6 +1225,7 @@ impl HistoryRow {
                 .unwrap_or_default()
         };
         use Action::*;
+        let error = Self::failed(&e.action);
         let mut summary = match e.action {
             Project { spec, .. } => format!("Project specification recorded · {}", spec.name),
             Snapshot { .. } => "Shared pinned project inputs".into(),
@@ -1268,9 +1292,26 @@ impl HistoryRow {
                 },
                 task(&v.attempts.get(&attempt)?.task)
             ),
+            Validate { candidate: k, .. } if error => {
+                format!("Validation failed · {}", candidate(&k))
+            }
             Validate { candidate: k, .. } => format!("Validation recorded · {}", candidate(&k)),
-            Reproduce { candidate: k, .. } => {
-                format!("Independent rerun recorded · {}", candidate(&k))
+            Reproduce {
+                candidate: k,
+                observations,
+            } => {
+                let summary = if error {
+                    "Independent rerun found a failed check"
+                } else if observations.is_empty()
+                    || observations
+                        .iter()
+                        .any(|item| item.result == ObservationResult::Inconclusive)
+                {
+                    "Independent rerun inconclusive"
+                } else {
+                    "Independent rerun passed"
+                };
+                format!("{summary} · {}", candidate(&k))
             }
             ChallengeFinding { .. } => "Finding challenged".into(),
             ModelTrial { change } => match change {
@@ -1286,6 +1327,9 @@ impl HistoryRow {
                 "Finding withdrawn"
             }
             .into(),
+            Review { candidate: k, .. } if error => {
+                format!("Changes requested · {}", candidate(&k))
+            }
             Review { candidate: k, .. } => format!("Review recorded · {}", candidate(&k)),
             VisualAssessment {
                 candidate: k,
@@ -1357,6 +1401,7 @@ impl HistoryRow {
             epoch: e.epoch,
             sequence: e.seq,
             summary,
+            error,
         })
     }
 }

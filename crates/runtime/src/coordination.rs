@@ -53,6 +53,9 @@ pub(super) struct PeerWork {
     label: &'static str,
     task: Option<Id>,
     objective: Option<Id>,
+    // Matched to this device's authorized view, never an ID supplied by the peer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate: Option<Id>,
 }
 
 /// One snapshot for both the workforce display and the local focus estimate.
@@ -122,6 +125,12 @@ impl Peers {
                     label: op.label(),
                     task: task.cloned(),
                     objective: objective.cloned(),
+                    candidate: match &op {
+                        Operation::Validate { candidate }
+                        | Operation::Review { candidate }
+                        | Operation::Reproduce { candidate } => Some(candidate.clone()),
+                        _ => None,
+                    },
                 });
                 // An authorized collaborator can show what they are doing.
                 // Only trusted executors influence allocation between projects.
@@ -249,6 +258,7 @@ impl Peers {
                     label: op.label(),
                     task: Some(a.task.clone()),
                     objective: None,
+                    candidate: None,
                 });
             }
         }

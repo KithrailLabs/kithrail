@@ -1,7 +1,7 @@
 // Synthetic desktop snapshots. No service, credentials or live devices.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {projectWorkforce,attemptStatus,taskSignal,connectedPeers,sampleStale} from '../src/workforce.ts';
+import {projectWorkforce,attemptStatus,taskSignal,connectedPeers,projectContact,sampleStale} from '../src/workforce.ts';
 import {currentWorkforce} from '../src/private-workforce.ts';
 
 test('private view counts actual activity and hides work between refreshes',()=>{
@@ -263,4 +263,45 @@ test('other projects cannot leak phase, labels or an objective with the same ide
   assert.equal(board().reports.length,0);
   d.jobs[1].operation.revision=2;
   assert.equal(board().working,1);
+});
+
+test('candidate activity names only the exact current submission and expires with the link',()=>{
+  const {d,board,claim}=setup();
+  const {task}=claim('a09');
+  d.states[task]='validation';
+  const proposal={task,round:0,spec:'spec1',epoch:1,reviews:{}};
+  d.view.candidates={first:{...proposal,id:'first'},second:{...proposal,id:'second'}};
+  d.gates={first:'tests',second:'tests'};
+  const report={node:'node1',task,agent:null,label:'Validating',candidate:'second'};
+  d.peer_work=[report,{...report},{node:'node1',task,agent:null,label:'Validating'}];
+  assert.deepEqual([...board().byCandidate],[['second',[report]]]);
+  assert.equal(board().working,0,'a validation device does not add an agent');
+  assert.equal(board('disconnected').byCandidate.size,0);
+  d.links['p/e1'].last_sync=d.time-35;
+  assert.equal(board().byCandidate.size,0);
+  d.links['p/e1'].last_sync=d.time;
+  for(const change of [{task:'another'},{epoch:2},{spec:'old'},{round:1},
+                       {reopened:true},{invalidated_by:'dependency'}]){
+    d.view.candidates.second={...proposal,...change,id:'second'};
+    assert.equal(board().byCandidate.size,0);
+  }
+  d.states[task]='review';
+  d.gates.first='review';
+  d.peer_work=[{...report,label:'Reviewing',candidate:'first',agent:'a12'}];
+  assert.equal(board().byCandidate.get('first')[0].agent,'a12');
+  d.view.candidates.first.reviews.a12={approve:true};
+  assert.equal(board().byCandidate.size,0);
+});
+
+test('project peer status uses the project link even for devices without agents',()=>{
+  const {d}=setup();
+  d.view.agents={};
+  d.links['p/e1']={...d.links['p/e1'],online:false,last_sync:100};
+  d.links['q/e1']={...d.links['p/e1'],project:'q',online:true,last_sync:d.time};
+  assert.deepEqual(projectContact(d,'node1'),{contact:'offline',sync:100});
+  assert.deepEqual(projectContact(d,'node2','stale'),{contact:'stale'});
+  delete d.links['p/e1'];
+  assert.deepEqual(projectContact(d,'node1'),{contact:'offline'});
+  d.policy.grants.node1.expires=d.time;
+  assert.deepEqual(projectContact(d,'node1'),{contact:'unknown'});
 });

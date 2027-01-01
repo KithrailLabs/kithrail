@@ -227,6 +227,8 @@ The regular **Workforce** tab covers the selected project with no wallet require
 
 **Private workforce** is a separate read-only view of your own approved devices. For example, three computers with ten registered local agents each can report all thirty agents to the same phone. One local identity working on several projects appears once. A device can report working, validating, reviewing, claimed, blocked, paused, waiting, idle, completed or unconfirmed activity. Task counts show accepted tasks in the objective. They do not estimate time remaining. The account view for the last settlement hour is separate.
 
+Use the eight characters after each name to distinguish agents with the same name on one computer. The desktop hides the last reports when a read fails. While the panel is visible and connected, it retries the status every 20 seconds. A retry only reads the current state. If an approval or block was interrupted, check the result before trying the change again.
+
 1. On each desktop, use **Control center → KITH rewards** to pair the same disposable private test account. The workforce signer currently requires an externally owned account. Opening this panel does not start discovery.
 2. Expand **Private workforce**. Use **Save workforce request** and choose an unused JSON filename in a private directory. Compare the full device ID on screen with the one displayed by the separate offline wallet signer.
 3. Approve the matching address, chain and device on that signer. Return the sealed JSON approval to this device within five minutes. Choose **Choose sealed approval** after comparing all three values. A new device needs its own approval even after a wallet restore. Never give a recovery phrase, private key or vault to a node or agent.

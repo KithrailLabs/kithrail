@@ -37,7 +37,7 @@
       view=undefined;
       checked='';
       error=change?'Change unconfirmed. Refresh to check the current approval before trying again. Use a new JSON filename for export and a matching sealed approval for import.'
-        :'Could not read private workforce. Check the local node, then refresh or turn off sharing here.';
+        :'Could not read the reports. Kithrail will retry automatically. You can also refresh or turn off sharing here.';
     }finally{
       if(change)ws.saving=false;
       busy=false;
@@ -55,7 +55,11 @@
     // A clock correction must not revive an expired cached report. Only
     // a new native read can establish freshness after a backward jump.
     const timer=window.setInterval(()=>now=Math.max(now,clock()),1000);
-    const poll=window.setInterval(()=>{if(view?.enabled||view?.pending)void update();},20000);
+    // A failed read clears private data. Recover with a status request only,
+    // even when a preceding change could not be confirmed.
+    const poll=window.setInterval(()=>{
+      if(!view||view.enabled||view.pending)void update({action:'status'});
+    },20000);
     document.addEventListener('visibilitychange',visibility);
     return ()=>{
       mounted=false;
@@ -116,7 +120,7 @@
           {#each node.agents as agent (agent.id)}
             <div class="agent">
               <div class="row">
-                <strong>{agent.name}</strong>
+                <strong>{agent.name} · {agent.id.slice(0,8)}</strong>
                 <Badge value={agent.state==='working'?'running':agent.state} text={agent.state[0].toUpperCase()+agent.state.slice(1)}/>
               </div>
               {#if agent.project}<small>{agent.project}</small>{/if}

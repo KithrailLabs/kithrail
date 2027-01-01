@@ -7,6 +7,7 @@ export function privateWorkforceFixture(rpc){
   const owner={device,address:'0x'+'11'.repeat(20),chain_id:82778318700545,since:44};
   const disabled={local_id:device,enabled:false,direct:false,pending:false,expires_at:null,nodes:[]};
   let state=disabled,paired=false,reads=0,exports=0,failed=false;
+  const writes=[];
   const now=()=>Math.floor(Date.now()/1000);
   async function respond(request){
     const data=await rpc(request);
@@ -19,6 +20,7 @@ export function privateWorkforceFixture(rpc){
   function native(action){
     assert(paired);
     const time=now();
+    if(action.action!=='status')writes.push(action.action);
     switch(action.action){
       case 'status':
         assert.deepEqual(action,{action:'status'});
@@ -58,6 +60,64 @@ export function privateWorkforceFixture(rpc){
     }
     return state;
   }
+  async function checkRoster(page,panel,click,fit){
+    const seconds=()=>page.evaluate(()=>Math.floor(Date.now()/1000));
+    const time=await seconds();
+    // The third computer stopped reporting 90 seconds ago.
+    const nodes=[device,'d'.repeat(64),'e'.repeat(64)].map((id,n)=>{
+      const at=n===2?time-90:time;
+      const agents=Array.from({length:10},(_,i)=>({
+        id:(n*10+i+1).toString(16).padStart(8,'0').padEnd(64,'f'),
+        // Each pair shares a name, including one idle and one active agent.
+        name:'Fixture '+String.fromCharCode(65+n,65+Math.floor(i/2)),
+        state:i===1?['working','reviewing','validating'][n]:'idle',
+      }));
+      return {id,name:'Computer '+id.slice(0,8),kind:'computer',at,expires_at:at+120,agents};
+    });
+    const local=nodes[0].agents[1],remote=nodes[2].agents[1];
+    Object.assign(remote,{project:'Project eeff1122',done:4,total:7,updated_at:nodes[2].at-5});
+    state={...state,nodes};
+    await click('Refresh reports');
+    await panel.getByText('3 active agents · 3 of 3 devices with recent reports').waitFor();
+    for(const [i,node] of nodes.entries()){
+      const group=panel.locator('details').filter({hasText:i===0?'This computer':node.name});
+      const summary=group.locator('summary');
+      assert.match(await summary.innerText(),/10 agents · 1 active/);
+      if(await group.getAttribute('open')===null)await summary.click();
+    }
+    const agents=nodes.flatMap(node=>node.agents);
+    const label=a=>a.name+' · '+a.id.slice(0,8);
+    const expected=agents.map(label).sort();
+    const row=a=>panel.locator('.agent').filter({hasText:label(a)});
+    for(const [width,height] of [[1440,940],[960,705]]){
+      await page.setViewportSize({width,height});
+      assert.deepEqual((await panel.locator('.agent:visible strong').allTextContents()).sort(),expected);
+      await fit();
+    }
+    const markup=await panel.locator('.agent').evaluateAll(rows=>rows.map(r=>r.outerHTML).join(''));
+    assert(!agents.some(a=>markup.includes(a.id.slice(0,9))),'Show only short workforce IDs');
+    await row(local).getByText('Working',{exact:true}).waitFor();
+    await row(nodes[0].agents[0]).getByText('Idle',{exact:true}).waitFor();
+    nodes[0].at=await seconds();
+    nodes[0].expires_at=nodes[0].at+120;
+    Object.assign(local,{state:'idle',updated_at:nodes[0].at});
+    await click('Refresh reports');
+    await panel.getByText('2 active agents · 3 of 3 devices with recent reports').waitFor();
+    await row(local).getByText('Idle',{exact:true}).waitFor();
+    await row(remote).getByText('4 of 7 tasks accepted').waitFor();
+    await page.clock.fastForward(31_000);
+    await panel.getByText('1 active agent · 2 of 3 devices with recent reports').waitFor();
+    await row(remote).getByText('Unknown',{exact:true}).waitFor();
+    assert.doesNotMatch(await row(remote).innerText(),/eeff1122|4 of 7|Last activity|Validating/);
+    assert.equal(await panel.locator('.agent:visible').count(),30);
+    nodes[2].at=await seconds();
+    nodes[2].expires_at=nodes[2].at+120;
+    Object.assign(remote,{done:5,updated_at:nodes[2].at});
+    await click('Refresh reports');
+    await panel.getByText('2 active agents · 3 of 3 devices with recent reports').waitFor();
+    await row(remote).getByText('Validating',{exact:true}).waitFor();
+    await row(remote).getByText('5 of 7 tasks accepted').waitFor();
+  }
   async function check({page,heading,navigate,fit}){
     const toggle=page.getByText('Private workforce',{exact:true});
     const panel=page.getByRole('region',{name:'Private workforce settings'});
@@ -67,6 +127,7 @@ export function privateWorkforceFixture(rpc){
     await page.getByRole('button',{name:'Enable KITH rewards'}).waitFor();
     assert.equal(await toggle.count(),0);
     paired=true;
+    await page.clock.install({time:new Date()});
     await page.reload();
     await heading('Organization');
     await navigate('Control center');
@@ -111,11 +172,22 @@ export function privateWorkforceFixture(rpc){
     await click('Refresh reports');
     await panel.getByRole('alert').waitFor();
     assert.equal(await panel.getByText(/fixture diagnostic|Fixture AB|Project aabbccdd/).count(),0);
+    const before=reads;
+    failed=false;
+    await page.clock.fastForward(20_000);
+    await panel.getByText('1 active agent · 1 of 2 devices with recent reports').waitFor();
+    assert(reads>before,'The next poll must recover automatically after a failed read');
+    assert.deepEqual(writes,['prepare','prepare','enable','block']);
+    await checkRoster(page,panel,click,fit);
+    failed=true;
+    await click('Refresh reports');
+    await panel.getByRole('alert').waitFor();
     await click('Turn off sharing here');
     await button('Save workforce request…').waitFor();
+    assert.deepEqual(writes,['prepare','prepare','enable','block','disable']);
     assert(!state.enabled);
     assert.equal((await rpc({op:'rewards',request:{action:'status'}})).state,'disabled');
-    console.log('Private workforce settings, owner checks, agent stages, stale reports and local blocks passed.');
+    console.log('Private workforce settings, 30 agents, owner checks, activity, expiry, read recovery and local blocks passed.');
   }
   return {respond,native,check};
 }

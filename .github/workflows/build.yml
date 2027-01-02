@@ -87,6 +87,9 @@ jobs:
       - name: Check dashboard
         working-directory: desktop
         run: npm run check
+      - name: Test workforce activity, provider limits and model setup
+        working-directory: desktop
+        run: npm test
       - name: Build dashboard
         working-directory: desktop
         run: npm run build

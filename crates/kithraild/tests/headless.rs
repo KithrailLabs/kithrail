@@ -67,6 +67,19 @@ impl Node {
         let dir = tempfile::tempdir()?;
         let inventory = app(dir.path()).args(["doctor", "--verify"]).output()?;
         ensure!(inventory.status.success(), "inspection failed");
+        let report: Value = serde_json::from_slice(&inventory.stdout)?;
+        assert_eq!(report["verify"], true);
+        assert_eq!(report["platform"], std::env::consts::OS);
+        assert_eq!(report["arch"], std::env::consts::ARCH);
+        #[cfg(windows)]
+        {
+            // Report coordination support truthfully even if the package
+            // happens to contain similarly named helper files.
+            assert_eq!(report["hypervisor"], "Coordination only");
+            for field in ["host_present", "vm_helper", "sandbox", "model_worker"] {
+                assert_eq!(report[field], false, "unexpected capability {field}");
+            }
+        }
         assert!(!dir.path().join("profile").exists() && !dir.path().join("key").exists());
         let service = app(dir.path()).args(["serve", "--loopback"]).spawn()?;
         let mut s = Self { dir, service };

@@ -6,7 +6,7 @@ import {currentWorkforce} from '../src/private-workforce.ts';
 
 test('private view counts actual activity and hides work between refreshes',()=>{
   const view={enabled:true,pending:false,direct:true,local_id:'a',expires_at:1000,
-    nodes:['a','b','c'].map((id,i)=>({id,at:300+i,expires_at:420+i,
+    nodes:['a','b','c'].map((id,i)=>({id,name:'Computer '+id,kind:'computer',at:300+i,expires_at:420+i,
       agents:['claimed','blocked','working','reviewing','validating','completed','paused','idle','unknown','waiting']
         .map((state,n)=>({id:id+n,name:'Fixture '+n,state,project:'Project aabbccdd',updated_at:240,done:2,total:4}))}))};
   const live=currentWorkforce(view,419);
@@ -19,13 +19,40 @@ test('private view counts actual activity and hides work between refreshes',()=>
   assert.equal(expired.working,6);
   assert.equal(expired.recent,2);
   for(const agent of expired.nodes[0].agents){
-    assert.deepEqual(Object.keys(agent).sort(),['id','name','state']);
+    assert.deepEqual(Object.keys(agent).sort(),['displayName','id','name','state']);
     assert.equal(agent.state,'unknown');
   }
   assert.equal(currentWorkforce(view,299).recent,0);
   assert.deepEqual(currentWorkforce(view,1000).nodes,[]);
   assert.deepEqual(currentWorkforce({...view,enabled:false},419).nodes,[]);
   assert.equal(currentWorkforce({...view,pending:true,enabled:false},1000).pending,false);
+});
+
+test('private workforce labels stay distinct through reordering and expiry',()=>{
+  const id=(head,tail)=>head+'0'.repeat(56-tail.length)+tail;
+  const local=id('aaaaaaaa','1111aaaa'),peer=id('aaaaaaaa','2222aaaa'),phone=id('aaaaaaaa','3333bbbb');
+  const agents=['0001abcd','0002abcd','0003eeee'].map((tail,i)=>({
+    id:id('12345678',tail),name:i===2?'Agent 12345678':'Fixture AA',state:i===1?'working':'idle'
+  }));
+  const base={kind:'computer',name:'Computer aaaaaaaa',at:300,expires_at:420};
+  const nodes=[{...base,id:local,agents},{...base,id:peer,agents:[agents[0]]},
+    {...base,id:phone,kind:'phone',name:'Travel device',agents:[]}];
+  const view={enabled:true,pending:false,direct:true,local_id:local,expires_at:1000,nodes};
+  const live=currentWorkforce(view,350);
+  assert.equal(live.localOnly,false);
+  assert.deepEqual(live.nodes.map(n=>n.displayName),['This computer','Computer aaaaaaaa…2222aaaa','Travel device · aaaaaaaa…3333bbbb']);
+  assert.deepEqual(live.nodes[0].agents.map(a=>a.displayName),[
+    'Fixture AA · 12345678…0002abcd','Fixture AA · 12345678…0001abcd','Agent 12345678…0003eeee']);
+  assert.equal(live.nodes[1].agents[0].displayName,'Fixture AA · 12345678');
+  const labels=roster=>new Map(roster.nodes.map(n=>[n.id,[n.displayName,new Map(n.agents.map(a=>[a.id,a.displayName]))]]));
+  const expired=currentWorkforce({...view,nodes:[...nodes].reverse()},420);
+  assert.equal(expired.working,0);
+  assert.deepEqual(labels(expired),labels(live));
+  assert.equal(agents[0].displayName,undefined);
+  const only=currentWorkforce({...view,nodes:[nodes[0]]},350);
+  assert.equal(only.localOnly,true);
+  assert.equal(only.working,1);
+  assert.equal(currentWorkforce({...view,nodes:[nodes[1]]},350).localOnly,false);
 });
 
 function setup(){

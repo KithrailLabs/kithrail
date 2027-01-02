@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 
 export function privateWorkforceFixture(rpc){
-  const device='a'.repeat(64),peer='b'.repeat(64),old='c'.repeat(64);
+  const device='a'.repeat(64),peer='b'.repeat(64),old='b'.repeat(8)+'c'.repeat(56);
   const owner={device,address:'0x'+'11'.repeat(20),chain_id:82778318700545,since:44};
   const disabled={local_id:device,enabled:false,direct:false,pending:false,expires_at:null,nodes:[]};
   let state=disabled,paired=false,reads=0,exports=0,failed=false;
@@ -44,7 +44,7 @@ export function privateWorkforceFixture(rpc){
             {id:'3'.repeat(64),name:'Fixture AC',state:'reviewing',updated_at:time-30},
             {id:'4'.repeat(64),name:'Fixture AD',state:'blocked'}]},
           // The report expires in transit. The renderer must suppress these details too.
-          {id:old,name:'Phone cccccccc',kind:'phone',at:time-120,expires_at:time,agents:[
+          {id:old,name:'Phone bbbbbbbb',kind:'phone',at:time-120,expires_at:time,agents:[
             {id:'5'.repeat(64),name:'Fixture AE',state:'validating',updated_at:time-126,project:'Project deadbeef',done:8,total:9}]}
         ]};
         break;
@@ -75,6 +75,9 @@ export function privateWorkforceFixture(rpc){
       return {id,name:'Computer '+id.slice(0,8),kind:'computer',at,expires_at:at+120,agents};
     });
     const local=nodes[0].agents[1],remote=nodes[2].agents[1];
+    // The first pair also shares a short ID. Neither name nor activity
+    // can be used to distinguish the two after a report changes.
+    local.id='00000001'+'e'.repeat(56);
     Object.assign(remote,{project:'Project eeff1122',done:4,total:7,updated_at:nodes[2].at-5});
     state={...state,nodes};
     await click('Refresh reports');
@@ -86,7 +89,7 @@ export function privateWorkforceFixture(rpc){
       if(await group.getAttribute('open')===null)await summary.click();
     }
     const agents=nodes.flatMap(node=>node.agents);
-    const label=a=>a.name+' · '+a.id.slice(0,8);
+    const label=a=>a.name+' · '+a.id.slice(0,8)+(a===local?'…eeee':a===nodes[0].agents[0]?'…ffff':'');
     const expected=agents.map(label).sort();
     const row=a=>panel.locator('.agent').filter({hasText:label(a)});
     for(const [width,height] of [[1440,940],[960,705]]){
@@ -156,16 +159,16 @@ export function privateWorkforceFixture(rpc){
     await panel.getByText('Claimed',{exact:true}).waitFor();
     await panel.getByText('Working',{exact:true}).waitFor();
     await panel.getByText('0 of 5 tasks accepted').waitFor();
-    await panel.locator('summary').filter({hasText:'Computer bbbbbbbb'}).click();
+    await panel.locator('summary').filter({hasText:'Computer bbbbbbbb…bbbb'}).click();
     await panel.getByText('Reviewing',{exact:true}).waitFor();
     await panel.getByText('Blocked',{exact:true}).waitFor();
-    await panel.locator('summary').filter({hasText:'Phone cccccccc'}).click();
+    await panel.locator('summary').filter({hasText:'Phone bbbbbbbb…cccc'}).click();
     await panel.getByText('Unknown',{exact:true}).waitFor();
     assert.equal(await panel.getByText(/deadbeef|8 of 9|Validating/).count(),0);
     await fit();
     await page.setViewportSize({width:960,height:705});
     await fit();
-    await panel.locator('details').filter({hasText:'Computer bbbbbbbb'}).getByRole('button',{name:'Block here'}).click();
+    await panel.locator('details').filter({hasText:'Computer bbbbbbbb…bbbb'}).getByRole('button',{name:'Block here'}).click();
     await panel.getByText('1 active agent · 1 of 2 devices with recent reports').waitFor();
     assert(!state.nodes.some(n=>n.id===peer));
     failed=true;
@@ -178,6 +181,16 @@ export function privateWorkforceFixture(rpc){
     await panel.getByText('1 active agent · 1 of 2 devices with recent reports').waitFor();
     assert(reads>before,'The next poll must recover automatically after a failed read');
     assert.deepEqual(writes,['prepare','prepare','enable','block']);
+    state={...state,nodes:state.nodes.filter(node=>node.id===device)};
+    await click('Refresh reports');
+    await panel.getByText('1 active agent on this computer').waitFor();
+    await panel.getByText('Waiting for reports from other devices.').waitFor();
+    assert.equal(await panel.getByText(/1 of 1 device/).count(),0);
+    state={...state,direct:false};
+    await click('Refresh reports');
+    await panel.getByText('Reports from other devices are unavailable while direct networking is off.').waitFor();
+    await panel.getByText('1 active agent on this computer').waitFor();
+    state={...state,direct:true};
     await checkRoster(page,panel,click,fit);
     failed=true;
     await click('Refresh reports');

@@ -102,14 +102,22 @@
         <small>Until {when(current.expires)}</small>
       </div>
       <button class="danger" disabled={blocked} onclick={()=>update({action:'disable'})}>Turn off sharing here</button>
-      <strong>{current.working} active {current.working===1?'agent':'agents'} · {current.recent} of {current.nodes.length} {current.nodes.length===1?'device':'devices'} with recent reports</strong>
+      {#if current.localOnly}
+        {#if current.recent}
+          <strong>{current.working} active {current.working===1?'agent':'agents'} on this computer</strong>
+        {:else}
+          <strong>No current report from this computer</strong>
+        {/if}
+        <p>{view.direct?'Waiting for reports from other devices.':'Reports from other devices are unavailable while direct networking is off.'}</p>
+      {:else}
+        <strong>{current.working} active {current.working===1?'agent':'agents'} · {current.recent} of {current.nodes.length} {current.nodes.length===1?'device':'devices'} with recent reports</strong>
+      {/if}
       <small>Active includes working, validating and reviewing. A claim reserves work. Task counts show accepted tasks in the objective.</small>
-      {#if current.nodes.length===1}<p>No reports from other devices yet.</p>{/if}
       {#each current.nodes as node (node.id)}
         {@const local=node.id===view.local_id}
         <details>
           <summary>
-            {local?'This computer':node.name} · {node.agents.length} {node.agents.length===1?'agent':'agents'} · {node.fresh?node.working+' active':'Report expired'}
+            {node.displayName} · {node.agents.length} {node.agents.length===1?'agent':'agents'} · {node.fresh?node.working+' active':'Report expired'}
             <small>Last report {when(node.at)}</small>
           </summary>
           {#if !local}
@@ -120,7 +128,7 @@
           {#each node.agents as agent (agent.id)}
             <div class="agent">
               <div class="row">
-                <strong>{agent.name} · {agent.id.slice(0,8)}</strong>
+                <strong>{agent.displayName}</strong>
                 <Badge value={agent.state==='working'?'running':agent.state} text={agent.state[0].toUpperCase()+agent.state.slice(1)}/>
               </div>
               {#if agent.project}<small>{agent.project}</small>{/if}

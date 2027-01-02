@@ -4,7 +4,7 @@
   import type { Desk } from './workspace.svelte';
   import { samples, elapsed, label, rate, short, number, resumeLabel, modelAccessHold, phaseDetails } from './client';
   import Workforce from './Workforce.svelte';
-  import {taskSignal} from './workforce';
+  import {modelRetryLabel,taskSignal} from './workforce';
   import Portrait from './Portrait.svelte';
   import Badge from './Badge.svelte';
   import GoalProgress from './GoalProgress.svelte';
@@ -67,6 +67,7 @@
       {@const restriction=modelAccessHold(d,b)}
       {@const showSkills=assigned&&!b.disabled&&!restriction}
       {@const hold=d.subscription_holds?.introductions[b.id]}
+      {@const retry=modelRetryLabel(b,d.time)}
       {@const onboarding=assigned&&!b.disabled&&!restriction&&ws.workforce.jobs.find(j=>
         j.agent===b.agent&&(j.operation?.kind==='connect'||(!j.operation&&j.label==='Connecting')))}
       {@const ceiling=d.contribution.provider_slots?.[b.provider]}
@@ -86,10 +87,7 @@
         {:else if ceiling===0}
           <Badge value="blocked" text={d.jobs.some(j=>j.provider===b.provider&&j.agent===b.agent)?'Finishing active job':'New jobs paused'}/>
         {:else if hold}<Badge value="blocked" text="Check introduction"/>
-        {:else if b.retry_at && b.retry_at>d.time}
-          <Badge value="blocked" text={(b.provider==='local'?'Memory retry':'Retry')+' in '+(b.retry_at-d.time)+' s'}/>
-        {:else if b.connect_retry_at && b.connect_retry_at>d.time}
-          <Badge value="blocked" text={'CPU or GPU cooldown · retry in '+(b.connect_retry_at-d.time)+' s'}/>
+        {:else if retry}<Badge value="blocked" text={retry}/>
         {:else if onboarding}<Badge value="running" text={b.provider==='local'?'Setting up profile':'Connecting'}/>
         {:else if view?.paused}<Badge value="paused" text="Project paused"/>
         {:else if !d.contribution.enabled}<Badge value="paused" text="Contributions paused"/>

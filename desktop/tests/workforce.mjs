@@ -1,7 +1,7 @@
 // Synthetic desktop snapshots. No service, credentials or live devices.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {projectWorkforce,attemptStatus,taskSignal,connectedPeers,projectContact,sampleStale} from '../src/workforce.ts';
+import {projectWorkforce,attemptStatus,taskSignal,connectedPeers,projectContact,sampleStale,modelRetryLabel} from '../src/workforce.ts';
 import {currentWorkforce} from '../src/private-workforce.ts';
 
 test('private view counts actual activity and hides work between refreshes',()=>{
@@ -94,17 +94,56 @@ test('current limits override an idle badge without hiding an active attempt',()
   for(const [fields,text] of [
     [{directed_budget:false},'Allowance on hold'],[{funding_hold:'private'},'Allowance on hold'],
     [{budget:false,directed_budget:true},'Directed work only'],
-    [{accelerator_hold:'private'},'Waiting for GPU'],[{available:false},'Provider unavailable'],
+    [{accelerator_hold:'private'},'Waiting for GPU'],
     [{personal_blocked:true},'Project access restricted'],[{retry_at:d.time+1},'Waiting to retry']
   ]){
-    d.bindings=[{agent,budget:true,...fields}];
+    d.bindings=[{agent,budget:true,available:false,...fields}];
     assert.equal(status(agent).text,text);
   }
-  d.bindings=[{agent,provider:'local',budget:true}];
+  d.bindings=[{agent,provider:'local',budget:true,available:false}];
   d.contribution.provider_slots={local:0};
   assert.equal(status(agent).value,'paused');
   implement(claim(agent));
   assert.equal(status(agent).value,'running');
+});
+
+test('an earlier provider issue stops counting as blocked once current restrictions clear',()=>{
+  for(const provider of ['codex','claude','cursor','local']){
+    const {d,board,status,claim,implement}=setup();
+    const agent='a02',binding={agent,provider,budget:true,available:false,retry_at:d.time+90};
+    d.bindings=[binding];
+    assert.equal(status(agent).value,'blocked');
+    assert.equal(modelRetryLabel(binding,d.time),'Retry delay · 90 s');
+    d.time=binding.retry_at;
+    assert.equal(modelRetryLabel(binding,d.time),undefined);
+    if(provider!=='local'){
+      binding.budget=false;
+      assert.equal(status(agent).text,'Allowance on hold');
+      binding.budget=true;
+    }
+    assert.deepEqual(status(agent),{value:'idle',text:'Idle · Earlier provider issue'});
+    assert.equal(board().rows.find(r=>r.id===agent).group,'waiting');
+    for(const reason of ['stale','disconnected'])
+      assert.deepEqual(board(reason).byAgent.get(agent),{value:reason});
+    const attempt=claim(agent);
+    attempt.until=d.time+60;
+    implement(attempt);
+    assert.equal(status(agent).value,'running');
+  }
+});
+
+test('profile setup has its own delay and missing status fields imply no failure',()=>{
+  const {d,status}=setup();
+  const agent='a02',binding={agent,budget:true};
+  d.bindings=[binding];
+  assert.deepEqual(status(agent),{value:'idle'});
+  assert.equal(modelRetryLabel(binding,d.time),undefined);
+  Object.assign(binding,{available:null,retry_at:null,connect_retry_at:d.time+45});
+  assert.deepEqual(status(agent),{value:'idle'});
+  assert.equal(modelRetryLabel(binding,d.time),'Profile setup delay · 45 s');
+  binding.retry_at=d.time+30;
+  assert.equal(modelRetryLabel(binding,d.time),'Profile setup delay · 45 s');
+  assert.equal(modelRetryLabel(binding,d.time+46),undefined);
 });
 
 test('thirty reported jobs survive simultaneous local phases and peer assignments',()=>{

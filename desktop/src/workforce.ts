@@ -10,6 +10,12 @@ export function sampleStale(sampledAt:number,now:number){
   const age=now-sampledAt;
   return age>=15000||age<0;
 }
+// A deadline gives the earliest retry time, without a cause or guaranteed start.
+export function modelRetryLabel(binding:Snapshot['bindings'][number],time:number){
+  const retry=binding.retry_at??0,setup=binding.connect_retry_at??0;
+  const remaining=Math.max(retry,setup)-time;
+  if(remaining>0)return (setup>retry?'Profile setup delay':'Retry delay')+' · '+remaining+' s';
+}
 export type Activity={
   value:Contact|'running'|'claimed'|'paused'|'retired'|'idle'|'elsewhere'|'detached'|'blocked';
   text?:string;
@@ -182,8 +188,9 @@ export function projectWorkforce(d:Snapshot|undefined,agents:[string,Agent][],si
         if(binding.funding_hold||(binding.directed_budget??binding.budget)===false)return {value:'blocked',text:'Allowance on hold'};
         if(binding.accelerator_hold)return {value:'blocked',text:'Waiting for GPU'};
         if((binding.retry_at??0)>d!.time)return {value:'blocked',text:'Waiting to retry'};
-        if(binding.available===false)return {value:'blocked',text:'Provider unavailable'};
         if(binding.budget===false&&binding.directed_budget)return {value:'idle',text:'Directed work only'};
+        // A failed request can outlive its cooldown and an allowance refresh.
+        if(binding.available===false)return {value:'idle',text:'Idle · Earlier provider issue'};
       }
     }else{
       if(link.contact!=='online')return {value:link.contact};

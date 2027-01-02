@@ -120,10 +120,14 @@ async function inViewport(locator,description){
 
 export function workforceDisplayFixture(rpc){
   let active=false;
+  let retrying=false;
   async function respond(request){
     if(!active)return rpc(request);
     assert.equal(request.op,'status','The display fixture must stay read-only');
-    return display(await rpc(request));
+    const d=display(await rpc(request));
+    // Same last failure throughout. Only an unexpired retry blocks work.
+    Object.assign(d.bindings[2],{available:false,retry_at:retrying?d.time+30:null});
+    return d;
   }
 
   async function check({page,dialog,click,save,heading,navigate,fit}){
@@ -241,6 +245,16 @@ export function workforceDisplayFixture(rpc){
       await count(1);
       assert.deepEqual(await names(),[name(5)]);
       await click('Clear filters');
+      const recovered=profile(2).getByText('Idle · Earlier provider issue',{exact:true});
+      await recovered.waitFor();
+      retrying=true;
+      await profile(2).getByText('Waiting to retry',{exact:true}).waitFor();
+      await page.getByText('Retry delay · 30 s',{exact:true}).waitFor();
+      assert((await options(activity)).includes('Blocked · 1'));
+      retrying=false;
+      await recovered.waitFor();
+      assert((await options(activity)).includes('Blocked · 0'));
+      await fit();
 
       await navigate('Task board');
       await fit();

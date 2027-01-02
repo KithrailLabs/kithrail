@@ -1070,11 +1070,17 @@ impl Runtime {
             "custom_network":self.peer.as_ref().is_some_and(|p|p.custom_network()),
             "loopback_only":self.peer.as_ref().is_some_and(|p|p.loopback_only()),
             "health":health,"peers":peers,"links":links,"projects":projects,"view":selected_view,"spec_hash":selected_view.as_ref().map(|v|digest(&v.spec)),"policy":selected_policy,
-            "model_usage":model_usage,"states":states,"active_attempts":active_attempts,"preferred_candidates":preferred_candidates,"gates":gates,"experience":stats,"metrics":measurements,"bids":preview.offers,"retry_ready":preview.retry_ready,"waiting":waiting,"work_retries":work_retries,"jobs":jobs,"activity":active,
+            "model_usage":model_usage,"states":states,"active_attempts":active_attempts,"preferred_candidates":preferred_candidates,"gates":gates,"experience":stats,"metrics":measurements,
             "history":history,"earlier_messages":earlier_messages,"earlier_notes":earlier_notes,
             "decision_count":decision_count,"decision_digest":decision_digest,
             "decision_limits":decision_limits
         });
+        dashboard["bids"] = json!(preview.offers);
+        dashboard["retry_ready"] = json!(preview.retry_ready);
+        dashboard["waiting"] = json!(waiting);
+        dashboard["work_retries"] = json!(work_retries);
+        dashboard["jobs"] = json!(jobs);
+        dashboard["activity"] = json!(active);
         dashboard["rewards"] = self
             .dashboard_reward_status(selected_view.as_ref())
             .unwrap_or_else(|_| json!({"state":"unavailable"}));

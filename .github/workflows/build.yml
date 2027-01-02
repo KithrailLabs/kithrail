@@ -72,7 +72,9 @@ jobs:
       - name: Test installation, licenses, peer trials and guest workspaces
         if: runner.os == 'Linux'
         working-directory: scripts
-        run: python3 -B -m unittest discover
+        run: |
+          python3 -B -m unittest discover
+          python3 -IB ../.github/test_hosted_daemon.py
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
@@ -171,6 +173,7 @@ jobs:
           mkdir -m 700 "$RUNNER_TEMP/kithrail-kvm"
           : > "$RUNNER_TEMP/kithrail-kvm/groups"
           if [[ -e /dev/kvm || -L /dev/kvm ]]; then
+            bash .github/hosted-daemon.sh save
             echo 'present=true' >> "$GITHUB_OUTPUT"
           else
             echo 'present=false' >> "$GITHUB_OUTPUT"
@@ -208,3 +211,10 @@ jobs:
           python3 -B scripts/model_build.py test --target "${{ matrix.target }}" -- --test-threads=2
           test "$("$CARGO_TARGET_DIR/${{ matrix.target }}/debug/kithrail-model" --backend)" = cpu
           (cd scripts && python3 -B -m unittest test_model_build)
+      - name: Recover the offline daemon after a mid-check interruption
+        if: >-
+          matrix.target == 'x86_64-unknown-linux-gnu' && runner.environment == 'github-hosted' &&
+          github.repository == 'KithrailLabs/kithrail' && github.event_name == 'push' &&
+          steps.kvm_probe.outputs.present == 'true' && steps.kvm_guests.outcome == 'success'
+        timeout-minutes: 15
+        run: bash .github/hosted-daemon.sh verify

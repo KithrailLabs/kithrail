@@ -31,7 +31,11 @@ The optional Cursor adapter source is included with a dependency lockfile. Insta
 
 [The collector](../scripts/rust_notices.py) checks each available archive against its locked SHA-256 before reading it in memory. It retains matching root license, copyright, copying, notice and Unlicense files, plus text in standard license directories. Exact duplicates share a single text with every package and filename listed above it. The output is `licenses/rust-dependencies.txt`. The two patched dependencies use separate upstream pins. If the postcard archive is absent, the local build preserves the mirror's two notices and still reports a missing archive.
 
+The locked `r-efi` 5.3.0 and 7.2.0 archives put their terms in `AUTHORS`. Both files are included in full. The collector also retains the reviewed comment headers from `fxhash`, both `selectors` versions and both Windows GNU `winapi` target packages. A `HEADER-` label identifies a source excerpt. For example, `HEADER-src_lib.rs` refers to the opening comment of `src/lib.rs`. The exact byte counts and digests limit each excerpt to its notice. Header-only packages stay on the review list.
+
 Some published crates declare terms and omit the corresponding files. For these crates, [the source index](../packaging/rust-upstream.json) records the declarations, matching upstream revisions and available document hashes. The package lists these in `licenses/rust-upstream.txt` and includes each available pinned text once. The file identifies any missing documents and the declarations requiring separate review.
+
+When reviewing `libappindicator-sys` 0.10.0, compare the `LICENSE-APACHE` and `LICENSE-MIT` files under `libappindicator` 0.10.0 in the inventory. The published crates identify the same revision `d9cfa26a20f9f1f91869d0253acd7d5adeda9999`. The parent manifest points to `sys/`. The child remains on the separate review list.
 
 For [a repeatable comparison](operations.md#check-rust-notices), prepare the inputs once and use the same cache when packaging and checking. Review changes to the dependency set against the actual crate archives and their recorded source revisions before updating the index. The inventory checks bytes. Review applicable terms, exceptions, attribution and source obligations separately for the artifacts and weights you intend to distribute.
 

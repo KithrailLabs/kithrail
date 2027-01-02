@@ -16,8 +16,6 @@
     "mac-0.1.1": "MIT/Apache-2.0",
     "malloc_buf-0.0.6": "MIT",
     "pharos-0.5.3": "Unlicense",
-    "r-efi-5.3.0": "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
-    "r-efi-7.2.0": "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
     "selectors-0.33.0": "MPL-2.0",
     "selectors-0.41.0": "MPL-2.0",
     "tqdm-0.8.1": "MIT OR Apache-2.0",

@@ -6,6 +6,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import rust_notices
 
@@ -72,7 +73,7 @@ class RustNotices(unittest.TestCase):
     def test_include_only_recognized_notice_paths(self):
         selected = ["lIcEnCe-MIT", "LICENSES", "COPYRIGHTS.txt", "COPYRIGHT", "COPYING.LIB",
                     "NOTICES+BSD", "unlicense", "LiCeNcEs/MIT.txt", "LICENSE/Apache-2.0.TXT"]
-        ignored = ["Licensee.txt", "NOTICEBOARD", "LICENSE.rs", "NOTICE.PY", "COPYING.toml",
+        ignored = ["Licensee.txt", "NOTICEBOARD", "LICENSE.rs", "NOTICE.PY", "COPYING.toml", "AUTHORS",
                    "src/LICENSE", "LICENSES/sub/MIT.txt", "LICENSES/MIT.md", "docs/NOTICE"]
         self.locks(self.crate("demo", [(p, b"text") for p in selected] +
                               [(p, b"ignore") for p in ignored]))
@@ -80,6 +81,36 @@ class RustNotices(unittest.TestCase):
         self.assertEqual(report["notices"], len(selected))
         self.assertEqual(text, ("\n" + "\n".join("demo-1.0.0 " + p for p in sorted(selected))
                                 + "\n\ntext\n").encode())
+
+    def test_package_specific_whole_notice_and_comment_prefix(self):
+        whole = b"Copyright and terms\r\n"
+        header = b"// Terms with a link\n"
+        spec = {"whole-1.0.0": {"AUTHORS": (None, sha256(whole).hexdigest())},
+                "prefix-1.0.0": {"src/lib.rs": (len(header), sha256(header).hexdigest())}}
+        with patch.dict(rust_notices.SPECIAL_FILES, spec):
+            self.locks(self.crate("whole", [("AUTHORS", whole)]),
+                       self.crate("prefix", [("src/lib.rs", header + b"fn ignored() {}\n")]))
+            text, report = self.collect(require_all=True)
+            self.assertEqual(text, b"\nprefix-1.0.0 HEADER-src_lib.rs\n\n" + header +
+                             b"\n\nwhole-1.0.0 AUTHORS\n\n" + whole + b"\n")
+            self.assertEqual(report["without_notice"], ["prefix-1.0.0"])
+
+    def test_reviewed_notice_is_required_even_if_archive_is_relocked(self):
+        body = b"Reviewed text\n"
+        for name, length in (("AUTHORS", None), ("lib.rs", len(body))):
+            spec = {"sample-1.0.0": {name: (length, sha256(body).hexdigest())}}
+            for files in ([], [(name, None)], [(name, b"x")], [(name, b"X" + body[1:])],
+                          [(name, body), (name, body)], [("else/" + name, body)]):
+                with self.subTest(name=name, files=files), patch.dict(rust_notices.SPECIAL_FILES, spec):
+                    self.locks(self.crate("sample", files))
+                    with self.assertRaises(ValueError):
+                        self.collect()
+        # The whole AUTHORS file is checked, including its last line.
+        with patch.dict(rust_notices.SPECIAL_FILES,
+                        {"sample-1.0.0": {"AUTHORS": (None, sha256(body).hexdigest())}}):
+            self.locks(self.crate("sample", [("AUTHORS", body + b"extra")]))
+            with self.assertRaises(ValueError):
+                self.collect()
 
     def test_stale_files_and_unpacked_registry_cannot_supply_missing_notices(self):
         unpacked = self.home/"registry/src"/INDEX/"absent-1.0.0/LICENSE"

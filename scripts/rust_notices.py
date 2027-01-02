@@ -34,6 +34,25 @@ NOTICE = re.compile(
     r"|LICEN[SC]ES?/[a-z0-9._+-]+\.txt", re.ASCII | re.IGNORECASE)
 MIB = 1024 * 1024
 
+# The r-efi READMEs direct readers to AUTHORS. Preserve those files in full.
+# For header-only packages, copy just the reviewed comment prefix. A digest
+# binds its end so a version change cannot accidentally copy executable code.
+# Each entry is (prefix length in bytes or None for the whole file, SHA-256).
+SELECTORS = {"lib.rs": (206, "766674381e88a468d55e07de3596987391cf0e8beebe51baf4fddf11078785b3")}
+WINAPI = {
+    "build.rs": (383, "72f9dd4f441e55dbd746f776e04290d076584f469e9d0c964b152bf909029ad3"),
+    "src/lib.rs": (378, "9b0a59b4c5af60f46f79d2adbe433e07189d076972b8d33e9abca077dc10ccf7"),
+}
+SPECIAL_FILES = {
+    "r-efi-5.3.0": {"AUTHORS": (None, "ff92bed461f50338dd703a9ba9aee496a425957873df1d91192776e4bdf5dda7")},
+    "r-efi-7.2.0": {"AUTHORS": (None, "cfb1806058da831762bbfd08d2f44da0f4cba49339e0782d8985ed84d42de75e")},
+    "fxhash-0.2.1": {"lib.rs": (466, "5d392ff1ac69a18c9beb41720ecbfd56f7792a1ec4321428e73757d4283f5a61")},
+    "selectors-0.33.0": SELECTORS,
+    "selectors-0.41.0": SELECTORS,
+    "winapi-i686-pc-windows-gnu-0.4.0": WINAPI,
+    "winapi-x86_64-pc-windows-gnu-0.4.0": WINAPI,
+}
+
 
 def checked_file(path, limit):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
@@ -121,6 +140,8 @@ def read_archive(path, key, pin):
     if sha256(raw).hexdigest() != pin:
         raise ValueError(f"Rust archive differs from the locked checksum for {key}")
     notices = {}
+    special = SPECIAL_FILES.get(key, {})
+    pending = set(special)
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as packed:
             bounded = LimitedReader(packed)
@@ -129,18 +150,28 @@ def read_archive(path, key, pin):
                     if member.isdir() or not member.name.startswith(key + "/"):
                         continue
                     name = member.name[len(key)+1:]
-                    if not selected(name):
+                    if name not in special and not selected(name):
                         continue
-                    if not member.isfile() or not 0 < member.size <= MIB or name in notices:
+                    prefix, digest = special.get(name, (None, None))
+                    size = member.size if prefix is None else prefix
+                    label = name if prefix is None else "HEADER-" + name.replace("/", "_")
+                    if (member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or member.issparse()
+                            or not 0 < size <= member.size <= MIB or label in notices):
                         raise ValueError(f"Expected unique regular notice files in {key}")
-                    data = archive.extractfile(member).read(member.size + 1)
-                    if len(data) != member.size:
+                    with archive.extractfile(member) as source:
+                        data = source.read(size)
+                    if len(data) != size:
                         raise ValueError(f"Incomplete notice in {key}")
-                    notices[name] = text_bytes(data)
+                    if digest is not None and sha256(data).hexdigest() != digest:
+                        raise ValueError(f"Reviewed notice changed in {key} {name}")
+                    notices[label] = text_bytes(data)
+                    pending.discard(name)
             while bounded.read(64 * 1024):
                 pass
     except (EOFError, gzip.BadGzipFile, tarfile.TarError) as error:
         raise ValueError(f"Invalid Rust archive for {key}") from error
+    if pending:
+        raise ValueError(f"Missing reviewed notice in {key} {min(pending)}")
     return notices
 
 
@@ -167,7 +198,8 @@ def collect(source, cargo_home, *, extra_cache=None, require_all=False):
                 raise ValueError("Linked postcard mirror")
             entries = {f: text_bytes(checked_file(local / f, MIB))
                        for f in ("LICENSE-APACHE", "LICENSE-MIT")}
-        if not entries:
+        # A source header still needs a separate review of the full terms.
+        if all(name.startswith("HEADER-") for name in entries):
             without.append(key)
         for name, data in entries.items():
             if data not in texts:

@@ -137,7 +137,11 @@
                 <button class="primary" onclick={()=>ws.open('create')}><Plus size={16}/>Create project</button>
               {:else if (ws.page==='Organization'||ws.page==='Task board')&&view}
                 {#if ws.owner&&ws.page==='Organization'}<button onclick={()=>ws.open('invite')}><UserRoundPlus size={16}/>Invite</button>{/if}
-                <button class="primary" onclick={()=>ws.open('objective')}><Plus size={16}/>New objective</button>
+                {#if ws.exampleResult}
+                  <button class="primary" onclick={()=>ws.open('create','example')}><Plus size={16}/>Create another example</button>
+                {:else}
+                  <button class="primary" onclick={()=>ws.open('objective')}><Plus size={16}/>New objective</button>
+                {/if}
               {:else if ws.page==='Workforce'&&view&&ws.execute}
                 <button class:primary={!ws.localAllowed} onclick={()=>ws.open('provider')}>Connect provider</button>
                 {#if ws.localAllowed}

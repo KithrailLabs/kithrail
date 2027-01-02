@@ -3879,8 +3879,36 @@ async function liveSample(){
   await click('Close');
   const done=await status();
   assert.equal(done.gates[key],'adopted');
+  assert.equal(done.example_result,key);
   assert(Object.values(done.states).every(s=>s==='completed'));
+  // An older client or a stale window may still have a request form open.
+  // Fail before recording work that could never get a second bundle.
+  await assert.rejects(rpc({op:'objective',project,title:'Try another boarding rule.'}),/exercise is finished/i);
+  const original=done.view.tasks[candidate.task].objective;
+  await assert.rejects(rpc({op:'steer',project,objective:original,
+    revision:done.view.objectives[original].revision,title:'Change the rule again.'}),/exercise is finished/i);
+  const unchanged=await status();
+  assert.deepEqual(unchanged.view.objectives,done.view.objectives);
+  assert.deepEqual(unchanged.states,done.states);
+  for(const tab of ['Organization','Task board']){
+    await navigate(tab);
+    await button('Create another example').waitFor();
+    assert.equal(await button('New objective').count(),0);
+    assert.equal(await button('Revise goal').count(),0);
+    assert.equal(await button('Revise').count(),0);
+  }
+  await click('View result');
+  await button('Save another Git bundle…').waitFor();
+  assert.equal(await button('Save bundle and finish…').count(),0);
+  await click('Close');
+  await click('Create another example');
+  await dialog().getByRole('button',{name:'Create example',exact:true}).waitFor();
+  await click('Close');
+  assert.equal((await status()).projects.length,1);
   const bundle=join(root,'Valley Express.bundle');
+  const copy=join(root,'Copy of Valley Express.bundle');
+  await rpc({op:'finish_example',project,candidate:key,output:copy});
+  assert.deepEqual(await readFile(copy),await readFile(bundle));
   assert((await readFile(bundle,'utf8')).startsWith('# v2 git bundle'));
   // Verify the saved object graph without checking out or executing any
   // provider-generated code on the host.

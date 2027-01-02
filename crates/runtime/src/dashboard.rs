@@ -1039,6 +1039,11 @@ impl Runtime {
         } else {
             false
         };
+        let example_result = selected_view
+            .as_ref()
+            .filter(|_| sealed_example)
+            .and_then(|v| v.publication_order.first())
+            .cloned();
         let passed = if compact {
             selected_view
                 .as_mut()
@@ -1158,6 +1163,7 @@ impl Runtime {
         dashboard["replicated_input"] = json!(replicated_input);
         dashboard["example"] = json!(example);
         dashboard["sealed_example"] = json!(sealed_example);
+        dashboard["example_result"] = json!(example_result);
         dashboard["suggested_objective"] = json!(suggested_objective);
         dashboard["relocation"] = json!(settings.relocation()?);
         let local = json!({

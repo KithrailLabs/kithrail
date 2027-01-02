@@ -15,6 +15,20 @@ use tokio::net::windows::named_pipe::NamedPipeServer as ControlStream;
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream as ControlStream};
 
+// Only the built-in exercise has a single, two-commit output. A normal
+// project, even one with a matching name, can accept more objectives.
+pub(super) fn finished_exercise(view: &View) -> Result<bool> {
+    Ok(!view.publication_order.is_empty() && kithrail_project::example_basis(view)?.is_some())
+}
+
+pub(super) fn require_open_exercise(view: &View) -> Result<()> {
+    ensure!(
+        !finished_exercise(view)?,
+        "The exercise is finished. Create another example or use a project for more work."
+    );
+    Ok(())
+}
+
 // Evidence can be opened from a decision after the project has moved on.
 // Do not infer success from exit status or trust fields supplied by a guest.
 pub(super) fn inspect_receipt(view: &View, object: &str, bytes: &[u8]) -> Result<Value> {
@@ -1386,6 +1400,7 @@ impl Runtime {
                     "requires a maintainer"
                 );
                 let o = v.objectives.get(&objective).context("unknown objective")?;
+                require_open_exercise(&v)?;
                 let policy = match goal {
                     Some(input) => input.resolve(&v.spec)?,
                     None => {

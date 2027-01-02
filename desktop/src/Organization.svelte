@@ -176,11 +176,12 @@
               {#if p.cancelled&&!d.goal_status?.[o.id]?.problem}<small class="amber">Incomplete · {p.cancelled} cancelled · Revise to update the plan</small>{/if}
             {:else if d.goal_status?.[o.id]?.problem}
               {#if !view?.goals?.[o.id]}<small class="amber">{d.goal_status?.[o.id]?.problem}</small>{/if}
+            {:else if ws.exampleResult}<small>Exercise finished</small>
             {:else if hold}<HeldCall {ws} {hold}/>
             {:else}<div class="row muted"><Clock3 size={14}/>{ws.planningLabel(o.id)}</div>{/if}
             <div class="row actions">
-              {#if !o.planned&&!dismissed}<button class="small-btn" onclick={()=>ws.open('plan',o.id)}><ListTree size={14}/>Define tasks</button>{/if}
-              {#if ws.manage}<button class="small-btn" onclick={()=>ws.open('steer',o.id)}><PencilLine size={13}/>Revise</button>{/if}
+              {#if !ws.exampleResult&&!o.planned&&!dismissed}<button class="small-btn" onclick={()=>ws.open('plan',o.id)}><ListTree size={14}/>Define tasks</button>{/if}
+              {#if !ws.exampleResult&&ws.manage}<button class="small-btn" onclick={()=>ws.open('steer',o.id)}><PencilLine size={13}/>Revise</button>{/if}
               {#if o.planned&&!dismissed}
                 <button class="text-btn" disabled={ws.working||ws.switching} onclick={()=>void ws.reveal({
                   project:ws.project,objective:o.id,revision:o.revision,task:null,candidate:null

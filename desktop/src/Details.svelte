@@ -249,7 +249,9 @@
     {/if}
     <div class="row"><button onclick={()=>ws.chat({task:id})}><MessageCircle size={15}/>Discussion</button><button onclick={()=>ws.chat({assistance:id})}><LifeBuoy size={15}/>Request help</button></div>
     {#if changed&&ws.manage}<div role="alert" class="hint amber">This task changed. Reopen its details before sending guidance or changing its status.</div>{/if}
-    {#if ws.cancelledDependencies.has(id)||revisionProblem||d.states[id]==='cancelled'}
+    {#if ws.exampleResult}
+      <p>This exercise is finished. Create another example to run new work.</p>
+    {:else if ws.cancelledDependencies.has(id)||revisionProblem||d.states[id]==='cancelled'}
       <div class="hint amber">{revisionProblem??(task.cancelled?'This task was cancelled. Revise the objective to replace it.':'A prerequisite was cancelled. Revise the objective to update the plan.')}</div>
       {#if ws.manage}<button onclick={()=>ws.open('steer',task!.objective)}>Revise objective</button>{/if}
     {:else if task.question&&d.states[id]==='blocked'}

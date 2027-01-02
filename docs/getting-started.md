@@ -30,6 +30,8 @@ The Mac package contains a small Python project. Local weights are optional. Kit
 3. Follow **Workforce** and **Task board** as the models choose identities, plan and propose a change. Allow several minutes on the first run. Each reviewer repeats the acceptance test in a fresh guest. **Projects → Run baseline checks** is optional. The original revision should fail.
 4. Open **Reviews**, then the approved proposal. Inspect **Preview demo patch**, the validation result and each reviewer’s evidence. **Save bundle and finish…** writes an unencrypted Git bundle and records completion for this exercise. No remote repository is involved. Use **Run baseline checks** again to test the revised snapshot.
 
+Each built-in example accepts one fix. After finishing, use **Task board → View result** to save another copy or **Projects → Required checks** to run the baseline on the reviewed revision. Choose **Create another example** to try a different team. Connect a project for an ongoing queue of requests.
+
 The bundle has two branches, `baseline` and `main`. Inspect it without checking out or running generated code.
 
 ```sh

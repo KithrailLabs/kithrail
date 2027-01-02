@@ -243,7 +243,10 @@ impl Runtime {
             project,
             &format!("baseline/{project}"),
             action,
-            |v, report: Baseline| source.verify(&state, v, &report),
+            |v, report: Baseline| {
+                require_open_exercise(v)?;
+                source.verify(&state, v, &report)
+            },
         )?;
         drop(state);
         self.bump(project);

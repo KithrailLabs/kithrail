@@ -27,9 +27,13 @@
       (!!spec.toolchains.rust&&paths.some(p=>!p.endsWith('.rs')));
   });
   let teamEnabled=$derived(d.bindings.some(b=>!b.disabled&&b.projects.includes(ws.project)));
-  let exercise=$derived(d.example&&view?Object.values(view.candidates).find(c=>
-    d.preferred_candidates[c.task]===c.id&&(d.gates[c.id]==='approved'||d.gates[c.id]==='adopted')
-    &&!c.reopened&&!c.invalidated_by&&['completed','integration'].includes(d.states[c.task])):undefined);
+  let exercise=$derived.by(()=>{
+    if(!d.example||!view)return;
+    if(ws.exampleResult)return view.candidates[ws.exampleResult];
+    return Object.values(view.candidates).find(c=>
+      d.preferred_candidates[c.task]===c.id&&d.gates[c.id]==='approved'
+      &&!c.reopened&&!c.invalidated_by&&d.states[c.task]==='integration');
+  });
   let baselineJob=$derived(d.jobs.find(j=>j.key===view?.project+'/baseline'));
   let testing=$derived(!!baselineJob);
   let write=$derived(ws.owner||d.policy?.publisher===d.device.id);
@@ -49,8 +53,8 @@
   {#if d.example}
     <section class="panel">
       <div class="panel-title"><h2>Boarding rule exercise</h2><Badge value="enabled" text="Private example"/></div>
-      {#if exercise&&d.gates[exercise.id]==='adopted'}
-        <p>The reviewed fix is recorded. Run the baseline again on the new revision or save another copy of the Git bundle from the review.</p>
+      {#if ws.exampleResult}
+        <p>This exercise is finished. Each example accepts one fix. You can run the baseline again, save a copy of the bundle from the review or start another example.</p>
       {:else if exercise}
         <p>The proposal passed validation and independent review. Inspect the patch and save both revisions as a Git bundle to complete the exercise.</p>
       {:else}
@@ -173,7 +177,7 @@
                 {#if c.problem}<p>Exit {c.status} · {c.problem}</p>{/if}
                 <pre>{c.output||'No output'}</pre>
                 {#if !testing && !stage && !d.baseline.failure && !c.passed && d.baseline_key}
-                  {#if ws.readOnlySources}
+                  {#if ws.readOnlySources||ws.exampleResult}
                     <button type="button" disabled={ws.working} onclick={()=>ws.chat('project')}>Discuss findings<ArrowUpRight size={15}/></button>
                   {:else}
                     <button type="button" disabled={ws.working} onclick={()=>ws.open('objective',c.name)}><PencilLine size={15}/>Draft objective</button>

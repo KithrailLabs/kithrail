@@ -991,6 +991,7 @@ impl Runtime {
                 || !a.covers(&v)
                 || self.db.pending(p)? > 0
                 || offer.as_ref().is_some_and(|o| !o.covers(&v))
+                || finished_exercise(&v)?
             {
                 continue;
             }

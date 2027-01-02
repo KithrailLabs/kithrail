@@ -37,6 +37,12 @@ export class Workspace {
   tasks = $derived(Object.values(this.view?.tasks ?? {}).sort((a,b)=>b.created-a.created || a.work.key.localeCompare(b.work.key)));
   objectives = $derived(Object.values(this.view?.objectives ?? {}).sort((a,b)=>b.created-a.created));
   candidates = $derived(Object.values(this.view?.candidates ?? {}).sort((a,b)=>b.created-a.created));
+  // A compact report omits the adoption receipts until a review is opened.
+  exampleResult = $derived(this.data?.example_result ?? (
+    this.data?.sealed_example||this.data?.example
+      ? this.candidates.find(c=>this.data?.gates[c.id]==='adopted')?.id
+      : undefined
+  ));
   // Keep the recorded gates for comparison. A compact snapshot also carries
   // task state and round, even when it omits the per-candidate queues.
   reviews = $derived.by(()=>{
@@ -232,6 +238,10 @@ export class Workspace {
   chat(channel:Channel) {this.channel=channel;this.navigate('Communications');}
   open(kind:Dialog,id='') {
     if(this.switching)return;
+    if(this.exampleResult&&(kind==='objective'||kind==='plan'||kind==='steer')){
+      this.issue='The exercise is finished. Create another example or choose a project to continue.';
+      return;
+    }
     if(this.connectionError&&(kind==='plan'||kind==='steer')){
       this.issue='Reconnect to this computer before editing an objective.';
       return;
@@ -285,7 +295,7 @@ export class Workspace {
   }
   handoff(candidate:Candidate) {
     const d=this.data,id=candidate.id;
-    if(!d?.view||d.gates[id]!=='approved'||this.reviews.inactive.has(id)||
+    if(!d?.view||this.exampleResult||d.gates[id]!=='approved'||this.reviews.inactive.has(id)||
        d.view.spec.publish||!candidate.changes.length)return;
     // A peer can send signed approvals before the files arrive. A compact
     // snapshot checks for missing evidence only for its focused candidate.

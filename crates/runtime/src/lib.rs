@@ -430,7 +430,16 @@ impl Runtime {
         Ok(())
     }
     pub fn event(&self, p: &str, action: Action) -> Result<Id> {
-        let record = self.db.append(p, action)?;
+        // Reject a stale request even when the publisher finished the
+        // exercise while the form was open. Historical events still replay.
+        let record = match action {
+            Action::Goal { .. }
+            | Action::Objective { .. }
+            | Action::Plan { .. }
+            | Action::Answer { .. }
+            | Action::Reopen { .. } => self.db.append_if(p, action, require_open_exercise)?,
+            _ => self.db.append(p, action)?,
+        };
         self.bump(p);
         Ok(record.hash())
     }
@@ -892,6 +901,9 @@ impl Runtime {
         ensure!(policy.epoch == v.epoch, "policy is changing");
         let grant = policy.execution_grant(&self.db.identity().id(), now())?;
         let assignment = self.assigned(v)?;
+        if !matches!(job.op, Operation::Baseline) {
+            require_open_exercise(v)?;
+        }
         if matches!(job.op, Operation::Implement { .. }) && v.spec.read_only_checkout() {
             bail!(workflow::READ_ONLY_CHECKOUT);
         }

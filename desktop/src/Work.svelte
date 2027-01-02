@@ -110,7 +110,13 @@
     {/each}
   </section>
 {:else if ws.page==='Task board'}
-  {#each ws.objectives.filter(o=>(!objective||o.id===objective)&&!o.planned&&!view?.dismissed?.includes(o.id)) as o}
+  {#if ws.exampleResult}
+    <div class="banner">
+      <p class="grow">Exercise finished. This board keeps the original work. Start a new example to try another fix.</p>
+      <button onclick={()=>ws.open('review',ws.exampleResult)}>View result<ChevronRight size={14}/></button>
+    </div>
+  {/if}
+  {#each ws.objectives.filter(o=>!ws.exampleResult&&(!objective||o.id===objective)&&!o.planned&&!view?.dismissed?.includes(o.id)) as o}
     {@const problem=d.goal_status?.[o.id]?.problem}
     {@const hold=d.subscription_holds?.planning[o.id]}
     <div class="banner"><ListTree size={18}/><div class="grow">
@@ -150,7 +156,7 @@
           <small>Revision {view.objectives[objective].revision}</small>
         {/if}
       </div>
-      {#if ws.manage}
+      {#if ws.manage&&!ws.exampleResult}
         <button class="small-btn" onclick={()=>ws.open('steer',objective)}>
           {view.goals?.[objective]?'Revise goal':'Revise objective'}
         </button>

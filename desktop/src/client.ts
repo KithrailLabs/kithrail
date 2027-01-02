@@ -375,6 +375,7 @@ export function projectRewardGrants(data?:Snapshot) {
 }
 export interface Snapshot {
   sealed_example?:boolean;
+  example_result?:string|null;
   physical_limits?:{
     expected:string;can_compute:boolean;charged_ws:number;remaining_ws:number|null;reset:number;
     payload_bytes:number;payload_remaining:number|null;prepaid_until:number|null;

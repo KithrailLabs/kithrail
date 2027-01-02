@@ -616,9 +616,19 @@ impl Store {
         Ok(())
     }
     pub fn append(&self, project: &str, action: Action) -> Result<Record> {
+        self.append_if(project, action, |_| Ok(()))
+    }
+    /// Check the local admission rule against the exact view being signed.
+    /// As with append_decision_if, the guard must not reenter the store.
+    pub fn append_if(
+        &self,
+        project: &str,
+        action: Action,
+        guard: impl FnOnce(&View) -> Result<()>,
+    ) -> Result<Record> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        let record = self.append_tx(&tx, project, action)?;
+        let record = self.append_tx_if(&tx, project, action, guard)?;
         tx.commit()?;
         Ok(record)
     }

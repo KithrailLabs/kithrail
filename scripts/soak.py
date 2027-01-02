@@ -66,14 +66,21 @@ class Control:
                 return result["result"]
 
 
+def valid_peer_port(mode, port):
+    return mode in ("owner", "peer") and type(port) is int and 1024 <= port <= 65535
+
+
 class Node(Control):
-    def __init__(self, root, binary, name, *, mode, port=0):
+    def __init__(self, root, binary, name, *, mode, port=0, peer_port=None):
         # A new local rehearsal must never join the regular peer network
         # simply because its author omitted a flag.
         if mode not in ("offline", "local", "owner", "peer") or (port and mode != "local"):
             raise ValueError("Unknown test network mode or port outside loopback")
+        if peer_port is not None and not valid_peer_port(mode, peer_port):
+            raise ValueError("A fixed peer port needs owner or peer mode and a port from 1024 to 65535")
         self.mode = mode
         self.port = port
+        self.peer_port = peer_port
         self.path = root / name
         self.key = root / (name + ".seed")
         self.command = [binary, "--home", self.path, "--key-file", self.key]
@@ -100,6 +107,8 @@ class Node(Control):
         args = ["serve", "--offline"] if self.mode == "offline" else ["serve"]
         if self.mode == "local":
             args.extend(["--loopback", "--port", str(self.port)])
+        elif self.peer_port is not None:
+            args.extend(["--port", str(self.peer_port)])
         self.proc = subprocess.Popen(self.command + args, cwd=self.path,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         until = time.monotonic() + 30
@@ -110,7 +119,8 @@ class Node(Control):
                 if self.rpc("identity") == self.device:
                     snapshot = self.rpc("status")
                     if (snapshot.get("network") is not (self.mode != "offline")
-                            or snapshot.get("loopback_only") is not (self.mode == "local")):
+                            or snapshot.get("loopback_only") is not (self.mode == "local")
+                            or (self.peer_port is not None and snapshot.get("custom_network") is not True)):
                         self.stop(crash=True)
                         raise RuntimeError("The test daemon has the wrong network mode")
                     return

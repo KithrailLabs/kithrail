@@ -12,8 +12,9 @@ import unittest
 
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from fleet_soak import (PhaseTimeout, Trial, card, collect_results, parse_card, open_package,
-                        output, require, sync_sample, writer_digests)
+from fleet_soak import (PhaseTimeout, Trial, card, collect_results, enroll, enrollment_window, options,
+                        parse_card, open_package, output, parse_trial_args, require, sync_sample,
+                        trial_node, writer_digests)
 
 
 class TestInputs(unittest.TestCase):
@@ -178,9 +179,11 @@ class TestInputs(unittest.TestCase):
             root = Path(folder)
             with self.assertRaises(TypeError):
                 Node(root, Path("test-daemon"), "invalid")
-            for options in (dict(mode=""), dict(mode=None), dict(mode="owner", port=9000)):
-                with self.assertRaisesRegex(ValueError, "network mode"):
-                    Node(root, Path("test-daemon"), "invalid", **options)
+            for invalid in (dict(mode=""), dict(mode=None), dict(mode="owner", port=9000),
+                            dict(mode="local", peer_port=9000), dict(mode="offline", peer_port=9000),
+                            dict(mode="peer", peer_port=0), dict(mode="owner", peer_port=65536)):
+                with self.assertRaisesRegex(ValueError, "network mode|fixed peer port"):
+                    Node(root, Path("test-daemon"), "invalid", **invalid)
             init.assert_not_called()
             launch.assert_not_called()
             launch.return_value.poll.return_value = None
@@ -197,6 +200,96 @@ class TestInputs(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "wrong network mode"):
                     Node(root, Path("test-daemon"), "invalid", mode="local")
                 launch.return_value.kill.assert_called()
+
+    def test_fixed_peer_port_survives_restart_and_never_falls_back(self):
+        def parse(*argv):
+            parser = argparse.ArgumentParser()
+            parser.add_argument("mode")
+            with patch("sys.argv", ["trial", *argv]):
+                return parse_trial_args(parser)
+
+        for invalid in (["local"], ["peer", "--loopback"], ["owner", "--loopback"]):
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                parse(*invalid, "--peer-port", "45220")
+        for invalid in ("0", "1023", "65536", "automatic"):
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                parse("owner", "--peer-port", invalid)
+        with (tempfile.TemporaryDirectory() as folder,
+              patch("soak.subprocess.check_output", return_value=b'"device"'),
+              patch("soak.subprocess.Popen") as launch, patch("soak.Node.rpc") as rpc):
+            root = Path(folder)
+            status = dict(network=True, loopback_only=False, custom_network=True)
+            launch.return_value.poll.return_value = None
+            for role, port in (("owner", "1024"), ("peer", "65535")):
+                args = parse(role, "--peer-port", port)
+                rpc.side_effect = ["device", status] * 2
+                node = trial_node(root, Path("test-daemon"), args)
+                node.stop(crash=True)
+                node.start()
+                expected = node.command + ["serve", "--port", port]
+                self.assertEqual([c.args[0] for c in launch.call_args_list[-2:]], [expected] * 2)
+                node.stop()
+            rpc.side_effect = ["device", dict(status, custom_network=False)]
+            with self.assertRaisesRegex(RuntimeError, "wrong network mode"):
+                trial_node(root, Path("test-daemon"), args)
+            launch.reset_mock()
+            launch.return_value.poll.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "did not start"):
+                trial_node(root, Path("test-daemon"), args)
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0], expected)
+
+    def test_invitation_handoff_uses_local_cutoffs_without_changing_the_packet(self):
+        def device(letter):
+            return dict(id=letter*64, endpoint="e"*64, encryption="f"*64)
+
+        with (tempfile.TemporaryDirectory() as folder, patch("builtins.print"),
+              patch("fleet_soak.output") as emit, patch("fleet_soak.time.monotonic", return_value=10)):
+            owner = SimpleNamespace(mode="owner", path=Path(folder)/"owner", device=device("a"))
+            packet = dict(owner=owner.device["id"], invite="sealed", ticket="contact")
+            owner.rpc = Mock(side_effect=[dict(project="trial"), {}, packet, packet])
+            args = SimpleNamespace(mode="owner", size=3, seconds=120, interval=2, disrupt_every=6)
+            with patch("builtins.input", side_effect=[card(device(key)) for key in ("b", "c")]):
+                self.assertEqual(enroll(owner, args), ("trial", 3610))
+            self.assertEqual([c.kwargs["ttl"] for c in owner.rpc.call_args_list[-2:]], [3600, 3600])
+            peer = SimpleNamespace(mode="peer", device=device("b"),
+                                   rpc=Mock(side_effect=[dict(project="trial"), {}]))
+            invite = Path(folder)/(peer.device["id"] + ".invite")
+            self.assertEqual(open_package(invite, owner.device["id"]), packet)
+            with (patch("builtins.input", return_value=str(invite)),
+                  patch("fleet_soak.time.monotonic", return_value=23)):
+                result = enroll(peer, SimpleNamespace(mode="peer", owner_id=owner.device["id"]))
+            self.assertEqual(result, ("trial", 3623))
+            self.assertEqual([c.kwargs["role"] for c in emit.call_args_list], ["owner", "peer"])
+
+    def test_initial_network_hello_has_one_deadline_and_never_extends_later_phases(self):
+        args = SimpleNamespace(size=3, seconds=120, interval=2, disrupt_every=6, deadline=1800)
+        members = ["private owner", "private device", "third"]
+        plan = dict(members=members, run="run", **options(args))
+        roster = dict(policy=dict(grants={m: dict(role="contributor", trusted=False) for m in members}))
+        hello = dict(run="run", phase="hello", ticket="private", system="test", arch="test",
+                     release="0.1.16", daemon_sha256="a"*64)
+        replies = dict(view=dict(messages=[dict(channel="project", author=m, text=json.dumps(hello))
+                                          for m in members]))
+        for delay, phase, elapsed in [(2699, "paired", 1800), (3599, "hello", 3599)]:
+            trial, clock = self.wait_trial([
+                (0, dict(view=dict(spec=dict(vision=json.dumps(plan))))), (1, roster),
+                (delay, replies), (1800, {})], 1800)
+            trial.args = args
+            trial.check_daemon = Mock()
+            trial.build = {}
+            trial.node.rpc = Mock(return_value="ticket")
+            with (patch("fleet_soak.time.monotonic", lambda: clock.now),
+                  patch("fleet_soak.time.time", return_value=0), patch("fleet_soak.output") as emit):
+                self.assertIsNone(enrollment_window(SimpleNamespace(mode="local")))
+                emit.assert_not_called()
+                trial.enrollment_end = enrollment_window(SimpleNamespace(mode="owner"))
+                emit.assert_called_once_with(phase="enrollment", role="owner",
+                                             local_hello_by_utc="1970-01-01T01:00:00Z")
+                with self.assertRaisesRegex(PhaseTimeout, "waiting for " + phase):
+                    trial.connect()
+            self.assertEqual(trial.wait_report["through_ms"], elapsed * 1000)
+            self.assertEqual(trial.enrollment_end is None, phase == "paired")
 
     def test_slow_first_open_does_not_repeat_setup_or_hide_a_timeout(self):
         from soak import Node

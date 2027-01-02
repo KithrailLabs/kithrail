@@ -104,6 +104,8 @@ On ARM64, optionally supply `--x86-linux` and `--x86-bridge` with matching x86-6
 
 Use the same timing and size options on every computer. For the default seven-day trial, omit `--seconds`, `--interval` and `--disrupt-every` everywhere. Use `--size N` everywhere for more than three computers.
 
+If the private network requires a fixed UDP port, add `--peer-port 45220` to the `owner` or `peer` command on that computer. Choose an approved free port from 1024 through 65535. Each host can use a different port. Check that the other trial computers can reach it over the approved network. The daemon uses that port again on restart and stops if it cannot bind it. Without the option the daemon chooses ports automatically. Both trial scripts reject this option with `local` or `--loopback`.
+
 On one computer, start the test owner.
 
 ```sh
@@ -117,13 +119,15 @@ python3 -B scripts/fleet_soak.py peer --binary "$BIN/kithraild" --owner-id OWNER
 ```
 
 1. Each peer sends its single public card line to the owner. Paste each line at the owner's prompt. Verify each peer fingerprint before passing on its invitation.
-2. The owner terminal prints a separate `.invite` path for each device. Transfer only that file to its intended recipient through a trusted channel within an hour. The filename identifies the recipient. A contact ticket may disclose network addresses. Never share a profile folder, device seed or backup.
+2. After collecting the cards, the owner terminal prints an `enrollment` line and a separate `.invite` path for each device. Tell everyone the owner's `local_hello_by_utc` cutoff. Transfer only the intended recipient's file through a trusted channel and leave time for all peers to connect before that cutoff. The filename identifies the recipient. A contact ticket may disclose network addresses. Never share a profile folder, device seed or backup.
 3. Each peer types the path to its own received file. Remove transferred copies once pairing finishes. The originating test files are deleted with the temporary profiles.
 4. Confirm that all terminals report `paired` with the same run ID and distinct indices. No transfer channel is needed after this point. The signed test messages, history and contact tickets travel between enrolled daemons.
 
+On separate computers both trials allow one hour for initial enrollment through the first exchange of signed `hello` messages. The owner's timer starts before project creation. Each peer starts its own timer when submitting its invitation. A later local cutoff cannot extend the owner's wait or the validity of a signed invitation. If setup times out, stop every trial driver and start again with fresh identities. The paired acknowledgements and subsequent phases use the ordinary `--deadline`. Local and `--loopback` rehearsals use that deadline throughout and omit the enrollment line.
+
 ## What a pass means
 
-The default trial lasts 604,800 seconds. Each participant writes every five minutes. It crashes its own test daemon every 12 writes, staggered across participants. Every writer records a private sequence of random test values. After synchronization, each computer checks for missing or duplicated positions in every sequence, restores its own encrypted backup offline and compares the ordered history and signed decision IDs. Each writer also signs a message with the digest of its original inputs. All participants compare those digests to the recovered values. A record lost on every device cannot be hidden by an extra write from another computer. The default local profile ceiling is 1,024 MiB including the backup and restored profile. The trial allows up to 1,800 seconds for each synchronization barrier. An interruption of the Python runner ends that participant's trial. Use Control-C in each terminal to cancel.
+The default trial lasts 604,800 seconds. Each participant writes every five minutes. It crashes its own test daemon every 12 writes, staggered across participants. Every writer records a private sequence of random test values. After synchronization, each computer checks for missing or duplicated positions in every sequence, restores its own encrypted backup offline and compares the ordered history and signed decision IDs. Each writer also signs a message with the digest of its original inputs. All participants compare those digests to the recovered values. A record lost on every device cannot be hidden by an extra write from another computer. The default local profile ceiling is 1,024 MiB including the backup and restored profile. After enrollment the trial allows up to 1,800 seconds for each synchronization barrier. An interruption of the Python runner ends that participant's trial. Use Control-C in each terminal to cancel.
 
 Keep the final JSON lines from every computer. Require `result` equal to `passed`, the same run ID and `decisions_sha256`, distinct indices, and `restored` equal to `true` on every participant. With default timings, each of three computers should report 6,048 decisions, `verified_writers` equal to 3 and `writes_per_participant` equal to 2,016. `restart_seconds` measures the longest local service restart including simulated downtime. `final_sync_seconds` measures the wait after the write window. `worst_round_lag` measures the largest gap between the expected round count and locally visible decisions. `peak_bytes` records the largest sampled logical profile size.
 
@@ -159,7 +163,7 @@ The trial creates three new test identities. Each operator's device checks the s
 
 ### Check VM access first
 
-Run the first command on the owner. Set `BIN` on each computer as above. Exchange fingerprints, cards and the two sealed invitation files as in the network test. The order matters. Paste the validator's card first. Use the other two commands on their respective peers, replacing `OWNER_FINGERPRINT` with the full owner fingerprint verified out of band.
+Run the first command on the owner. Set `BIN` on each computer as above. Use the [same fixed-port option, enrollment deadline and private exchange](#check-three-computers) as in the network test. The order matters. Paste the validator's card first. Use the other two commands on their respective peers, replacing `OWNER_FINGERPRINT` with the full owner fingerprint verified out of band.
 
 ```sh
 python3 -B scripts/team_trial.py owner --binary "$BIN/kithraild"

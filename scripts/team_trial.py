@@ -19,9 +19,9 @@ import tempfile
 import threading
 import time
 
-from fleet_soak import encode, enroll, output, rehearse, require
+from fleet_soak import (INVITATION_SECONDS, encode, enroll, output, parse_trial_args, rehearse,
+                        require, trial_node)
 from team_series import Series, arguments, schedule, valid
-from soak import Node
 from verify_install import baseline_hold
 
 ROLES = ("author", "validator", "reviewer")
@@ -35,8 +35,7 @@ WORKERS = (
 @contextlib.contextmanager
 def temporary(args):
     with tempfile.TemporaryDirectory(prefix="kr-team-") as directory:
-        node = Node(Path(directory).resolve(), args.binary, "test",
-                    mode="local" if args.loopback else args.mode)
+        node = trial_node(Path(directory).resolve(), args.binary, args)
         try:
             # Build our own reference on every device. Never trust a project
             # name or instructions received from a peer as the grant boundary.
@@ -56,7 +55,7 @@ def create(owner, devices, args, cycle=1):
     packets = []
     for device in devices:
         grant = dict(device=device, role="executor", trusted=True, expires=int(time.time())+86400)
-        packets.append(owner.rpc("invite", project=project, grant=grant, ttl=3600))
+        packets.append(owner.rpc("invite", project=project, grant=grant, ttl=INVITATION_SECONDS))
     announcement = dict(run=project, phase="roster", members=members, work=args.work, version=1,
                         schedule=schedule(args, cycle))
     owner.rpc("message", project=project, channel="project", text=encode(announcement))
@@ -306,7 +305,8 @@ class Team(Series):
     def connect(self):
         self.run_id = self.project
         members = self.until("team roster", lambda s: participants(
-            s, self.owner, self.project, self.args.work, schedule(self.args, self.cycle)))
+            s, self.owner, self.project, self.args.work, schedule(self.args, self.cycle)),
+            end=self.enrollment_end)
         require(getattr(self, "members", members) == members, "The role assignment changed")
         self.members = members
         self.index = self.members.index(self.device)
@@ -451,17 +451,15 @@ class Team(Series):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode",choices=("local","owner","peer"))
-    parser.add_argument("--loopback", action="store_true",
-                        help="Restrict separate owner and peer terminals to this computer")
     parser.add_argument("--binary",required=True,type=Path,help="Packaged kithraild with matching tools")
     parser.add_argument("--owner-id",help="Verified temporary owner fingerprint for peer mode")
     parser.add_argument("--role",choices=ROLES[1:],help="Locally authorized peer role")
     parser.add_argument("--work",action="store_true",help="Use the local models for the coding exercise")
     parser.add_argument("--weights",type=Path,help="Directory of approved GGUF files for missing local roles")
     parser.add_argument("--while-active",action="store_true",help="Permit local test inference during computer use")
-    parser.add_argument("--deadline",type=int,default=2400,help="Maximum seconds per phase")
+    parser.add_argument("--deadline",type=int,default=2400,help="Seconds per phase outside initial network enrollment")
     arguments(parser)
-    args = parser.parse_args()
+    args = parse_trial_args(parser)
     if not valid(args):
         parser.error("Check --cycles, --interval, --restart-every and --max-mib")
     if args.mode == "peer":
@@ -492,8 +490,8 @@ def main():
         if args.mode == "owner":
             print("Peer 1 validates and reviews. Peer 2 independently reviews.",flush=True)
         with temporary(args) as node:
-            project = enroll(node,args,create)
-            Team(node,project,args.owner_id or node.device["id"],args,stop).exercise()
+            project, end = enroll(node,args,create)
+            Team(node,project,args.owner_id or node.device["id"],args,stop,enrollment_end=end).exercise()
 
 
 if __name__ == "__main__":

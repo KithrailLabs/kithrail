@@ -27,9 +27,10 @@ import tempfile
 import threading
 import time
 
-from soak import Control, Node, full_history
+from soak import Control, Node, full_history, valid_peer_port
 
 NAME = "Kithrail network endurance test"
+INVITATION_SECONDS = 3600
 MIB = 1024 * 1024
 _output_lock = threading.Lock()
 
@@ -219,6 +220,22 @@ def options(args):
                 disrupt_every=args.disrupt_every)
 
 
+def parse_trial_args(parser):
+    parser.add_argument("--loopback", action="store_true",
+                        help="Restrict separate owner and peer terminals to this computer")
+    parser.add_argument("--peer-port", type=int,
+                        help="Fixed local UDP port for a separate computer (1024–65535)")
+    args = parser.parse_args()
+    if args.peer_port is not None and (args.loopback or not valid_peer_port(args.mode, args.peer_port)):
+        parser.error("--peer-port requires owner or peer mode without --loopback and a port from 1024 to 65535")
+    return args
+
+
+def trial_node(root, binary, args):
+    mode = "local" if getattr(args, "loopback", False) else args.mode
+    return Node(root, binary, "test", mode=mode, peer_port=getattr(args, "peer_port", None))
+
+
 def create(owner, devices, args):
     members = [owner.device["id"], *[d["id"] for d in devices]]
     require(len(set(members)) == len(members) == args.size, "Expected distinct test devices")
@@ -229,8 +246,18 @@ def create(owner, devices, args):
     packages = []
     for device in devices:
         grant = dict(device=device, role="contributor", trusted=False, expires=0)
-        packages.append(owner.rpc("invite", project=project, grant=grant, ttl=3600))
+        packages.append(owner.rpc("invite", project=project, grant=grant, ttl=INVITATION_SECONDS))
     return project, packages
+
+
+def enrollment_window(node):
+    """One local wait through the first hello exchange. Only the daemon accepts an invitation."""
+    if node.mode == "local":
+        return None
+    end = time.monotonic() + INVITATION_SECONDS
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + INVITATION_SECONDS))
+    output(phase="enrollment", role=node.mode, local_hello_by_utc=cutoff)
+    return end
 
 
 def enroll(node, args, create_project=create):
@@ -241,18 +268,21 @@ def enroll(node, args, create_project=create):
             key = parse_card(input(f"Paste public card for peer {i} and press Return\n").strip())
             print(f"Peer {i} fingerprint", key["id"], flush=True)
             cards.append(key)
+        end = enrollment_window(node)
         project, packages = create_project(node, cards, args)
         for device, package in zip(cards, packages):
             path = node.path.parent / (device["id"] + ".invite")
             with path.open("x") as out:
                 out.write(encode(package))
             print("Transfer only this invitation to the named peer", path, flush=True)
-        return project
+        return project, end
     print("Test device fingerprint", node.device["id"], flush=True)
     print("Send only this public card to the test owner", flush=True)
     print(card(node.device), flush=True)
     path = Path(input("Enter the local path to your sealed invitation\n").strip()).expanduser()
-    return accept(node, open_package(path, args.owner_id))
+    packet = open_package(path, args.owner_id)
+    end = enrollment_window(node)
+    return accept(node, packet), end
 
 
 def accept(node, packet):
@@ -295,12 +325,13 @@ def writer_digests(records, size, rounds):
 
 
 class Trial:
-    def __init__(self, node, project, owner, args, stop):
+    def __init__(self, node, project, owner, args, stop, *, enrollment_end=None):
         self.node, self.project, self.args = node, project, args
         self.device = node.device["id"]
         self.root = node.path.parent
         self.owner = owner
         self.stop = stop
+        self.enrollment_end = enrollment_end
         self.peak = 0
         self.restarts = 0
         self.longest_restart = 0.0
@@ -350,9 +381,10 @@ class Trial:
         self.node.rpc("message", project=self.project, channel="project",
                       text=encode(dict(run=self.run_id, phase=phase, **data)))
 
-    def until(self, label, inspect):
+    def until(self, label, inspect, *, end=None):
         start = time.monotonic()
-        end = start + self.args.deadline
+        if end is None:
+            end = start + self.args.deadline
         samples = PhaseSamples()
         phase = label if isinstance(label, str) and label in WAIT_PHASES else "unknown phase"
         cycle = getattr(self, "cycle", None)
@@ -378,11 +410,11 @@ class Trial:
                 self.wait_report = None
                 return value
             self.stop.wait(min(0.5, remaining))
-        samples.advance(round(self.args.deadline * 1000))
+        samples.advance(max(0, round((end - start) * 1000)))
         record()
         raise PhaseTimeout(f"Timed out waiting for {phase} {encode(samples.summary())}")
 
-    def barrier(self, phase):
+    def barrier(self, phase, *, end=None):
         def gather(snapshot):
             result = {}
             for msg in snapshot["view"]["messages"]:
@@ -396,7 +428,7 @@ class Trial:
                     result[msg["author"]] = event
             if set(result) == set(self.members):
                 return result
-        return self.until(phase, gather)
+        return self.until(phase, gather, end=end)
 
     def connect(self):
         manifest = json.loads(self.state()["view"]["spec"]["vision"])
@@ -417,14 +449,15 @@ class Trial:
                 require(grant["role"] == "contributor" and not grant["trusted"],
                         "Unexpected execution authority")
             return True
-        self.until("signed membership", active)
+        self.until("signed membership", active, end=self.enrollment_end)
         self.pair()
 
     def pair(self):
         self.check_daemon()
         self.send("hello", ticket=self.node.rpc("ticket", project=self.project),
                   system=platform.system(), arch=platform.machine(), **self.build)
-        participants = self.barrier("hello")
+        participants = self.barrier("hello", end=self.enrollment_end)
+        self.enrollment_end = None
         digest = builds_digest((d, participants[d]) for d in self.members)
         require(self.builds is None or self.builds == digest, "Participants changed builds between cycles")
         self.builds = digest
@@ -586,7 +619,7 @@ def temporary_node(args):
         root = Path(directory).resolve()
         binary = root / "kithraild"
         shutil.copy2(args.binary, binary)
-        node = Node(root, binary, "test", mode="local" if getattr(args, "loopback", False) else args.mode)
+        node = trial_node(root, binary, args)
         try:
             yield node
         finally:
@@ -650,19 +683,17 @@ def cpu_report(args, binary, runs, elapsed, before, after):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["local", "owner", "peer"])
-    parser.add_argument("--loopback", action="store_true",
-                        help="Restrict separate owner and peer terminals to this computer")
     parser.add_argument("--owner-id", help="Verified disposable owner fingerprint, required on each peer")
     parser.add_argument("--binary", required=True, type=Path, help="Path to the trusted kithraild executable")
     parser.add_argument("--size", type=int, default=3, help="Total computers including owner")
     parser.add_argument("--seconds", type=int, default=7*86400)
     parser.add_argument("--interval", type=int, default=300)
     parser.add_argument("--disrupt-every", type=int, default=12)
-    parser.add_argument("--deadline", type=int, default=1800, help="Maximum seconds to wait at each barrier")
+    parser.add_argument("--deadline", type=int, default=1800, help="Seconds per phase outside initial network enrollment")
     parser.add_argument("--max-mib", type=int, default=1024)
     parser.add_argument("--measure-cpu", action="store_true",
                         help="Include child CPU time through shutdown on a local POSIX rehearsal")
-    args = parser.parse_args()
+    args = parse_trial_args(parser)
     if args.measure_cpu and (args.mode != "local" or os.name != "posix"):
         parser.error("Child CPU accounting requires local mode on a POSIX host")
     if not __debug__:
@@ -696,9 +727,9 @@ def main():
             output(**cpu_report(args, binary, runs, elapsed, before, after))
     else:
         with temporary_node(args) as node:
-            project = enroll(node, args)
+            project, end = enroll(node, args)
             owner = args.owner_id or node.device["id"]
-            Trial(node, project, owner, args, stop).exercise()
+            Trial(node, project, owner, args, stop, enrollment_end=end).exercise()
 
 
 if __name__ == "__main__":

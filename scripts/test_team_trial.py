@@ -437,6 +437,44 @@ class TeamScope(unittest.TestCase):
         self.state = dict(view=self.view,policy=policy,accounts={},bindings=[])
         self.expected = deepcopy(self.view)
 
+    def test_team_roster_can_arrive_after_45_minutes_only_during_initial_enrollment(self):
+        args = SimpleNamespace(mode="peer", role="validator", work=True, deadline=2400,
+                               cycles=2, interval=0, restart_every=0)
+        node = SimpleNamespace(device={"id": "bravo"}, path=Path("test"), mode="peer",
+                               rpc=Mock(return_value="ticket"))
+        self.view.update(paused=True, tasks={})
+        self.state.update(jobs=[], contribution=dict(enabled=False), decision_limits={})
+        team = Team(node, "trial", "alpha", args, Mock(), enrollment_end=3600)
+        team.state = Mock(return_value=self.state)
+        team.check_daemon = Mock()
+        team.build = dict(release="0.1.16", daemon_sha256="b"*64)
+
+        def replies(phase, *, end=None):
+            if phase == "hello":
+                self.assertEqual(end, 3600)
+                return {m: dict(ticket="test", system="test", arch="test", **team.build) for m in self.members}
+            self.assertEqual(phase, "paired")
+            self.assertIsNone(end)
+            return {m: dict(builds_sha256=team.builds) for m in self.members}
+
+        team.barrier = replies
+        for cycle in (1, 2):
+            team.cycle = cycle
+            self.plan.update(schedule=dict(version=1, cycle=cycle, cycles=2, interval=0, restart_every=0))
+            self.view["messages"][0]["text"] = json.dumps(self.plan)
+            with (patch("team_trial.time.monotonic", side_effect=[0, 0, 2700, 2700]),
+                  patch("fleet_soak.output") as emit):
+                if cycle == 1:
+                    team.connect()
+                    self.assertEqual(emit.call_args.kwargs["phase"], "paired")
+                    self.assertEqual(team.index, 1)
+                    self.assertIsNone(team.enrollment_end)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Timed out waiting for team roster"):
+                        team.connect()
+                    emit.assert_not_called()
+                    self.assertEqual(team.wait_report["through_ms"], 2400000)
+
     def test_locally_selected_trial_requires_the_right_signed_roster(self):
         def validate(work=True):
             return participants(self.state, "alpha", "trial", work)

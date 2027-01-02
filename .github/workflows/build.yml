@@ -68,13 +68,14 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libdbus-1-dev libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libdbus-1-dev libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev xvfb xauth dbus-daemon
       - name: Test installation, licenses, peer trials and guest workspaces
         if: runner.os == 'Linux'
         working-directory: scripts
         run: |
           python3 -B -m unittest discover
           python3 -IB ../.github/test_hosted_daemon.py
+          python3 -IB ../.github/test_hosted_desktop.py
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
@@ -200,6 +201,13 @@ jobs:
           path: ${{ runner.temp }}/kithrail-kvm/receipt.json
           if-no-files-found: error
           retention-days: 30
+      - name: Reconnect the native Linux dashboard to the same offline daemon
+        if: >-
+          runner.os == 'Linux' && runner.environment == 'github-hosted' &&
+          github.repository == 'KithrailLabs/kithrail' && github.event_name == 'push' &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/native-builds')
+        timeout-minutes: 4
+        run: python3 -IB .github/hosted-desktop.py
       # The isolated local worker has its own lockfile. Release the application
       # artifacts first so both builds fit the standard hosted runner.
       - name: Build and test the separate CPU inference worker

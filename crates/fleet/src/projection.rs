@@ -491,9 +491,11 @@ impl<'a> Project<'a> {
             row.updated_at = self.recorded(&a["updated"]);
             a["task"].as_str()
         } else {
+            // "available" records the outcome of the last provider request.
+            // An old failure can outlive both the retry and a budget reset.
+            // Only current restrictions may mask a later accepted result.
             row.state = if !current["funding_hold"].is_null()
                 || !current["accelerator_hold"].is_null()
-                || current["available"] == false
                 || current["directed_budget"]
                     .as_bool()
                     .or_else(|| current["budget"].as_bool())
@@ -768,7 +770,8 @@ mod tests {
         let mut other = snapshot("other-project");
         both_orders(&orphan, &other, 1001, &unknown);
         for (field, value, phase) in [
-            ("available", json!(false), Phase::Blocked),
+            ("available", json!(false), Phase::Idle),
+            ("funding_hold", json!("pending usage"), Phase::Blocked),
             ("retry_at", json!(1020), Phase::Waiting),
         ] {
             let mut inactive = other.clone();
@@ -867,6 +870,7 @@ mod tests {
     #[test]
     fn pauses_and_validation_are_scoped_to_real_jobs() {
         let mut s = live();
+        s["bindings"][0]["available"] = json!(false);
         s["contribution"]["provider_slots"]["local"] = json!(0);
         assert_eq!(one(&s, 1000).state, Phase::Working);
         s["jobs"][0]["progress"] = json!({"step":"Testing private draft"});
@@ -913,7 +917,7 @@ mod tests {
             (Phase::Completed, Some(2), Some(2))
         );
         for (field, reason, state) in [
-            ("available", json!(false), Phase::Blocked),
+            ("available", json!(false), Phase::Completed),
             ("funding_hold", json!("unresolved charge"), Phase::Blocked),
             ("accelerator_hold", json!("heat"), Phase::Blocked),
             ("directed_budget", json!(false), Phase::Blocked),
@@ -932,6 +936,16 @@ mod tests {
         directed["bindings"][0]["budget"] = json!(false);
         directed["bindings"][0]["directed_budget"] = json!(true);
         assert_eq!(one(&directed, 1000).state, Phase::Completed);
+        // A retry that starts after acceptance may delay the next assignment.
+        // The same signed snapshot should recover at the deadline without
+        // requiring a successful model call to overwrite the earlier error.
+        directed["bindings"][0]["available"] = json!(false);
+        directed["bindings"][0]["retry_at"] = json!(1003);
+        assert_eq!(one(&directed, 1002).state, Phase::Waiting);
+        let recovered = one(&directed, 1003);
+        assert_eq!(recovered, done);
+        directed["bindings"][0]["funding_hold"] = json!("pending usage");
+        assert_eq!(one(&directed, 1003).state, Phase::Blocked);
         let mut newer = snapshot("other-project");
         claim(&mut newer, false);
         newer["view"]["attempts"]["attempt"]["failure"] = json!("stopped");
@@ -961,12 +975,18 @@ mod tests {
             assert_eq!(one(&s, 1001), untouched);
         }
         s["fleet_review_times"][AGENT] = json!(992);
+        s["bindings"][0]["available"] = json!(false);
         let reviewed = one(&s, 1000);
         assert_eq!(reviewed.state, Phase::Idle);
         assert_eq!(reviewed.updated_at, Some(992));
         assert!(reviewed.project.is_none() && reviewed.done.is_none() && reviewed.total.is_none());
         s["time"] = json!(1002);
         assert_eq!(one(&s, 1002), reviewed);
+        s["bindings"][0]["retry_at"] = json!(1004);
+        let retrying = one(&s, 1003);
+        assert_eq!(retrying.state, Phase::Waiting);
+        assert_eq!(retrying.updated_at, Some(992));
+        assert_eq!(one(&s, 1004), reviewed);
         assert_eq!(one(&s, 1017).updated_at, None);
         for (path, replacement, expected) in [
             ("/view/paused", json!(true), Phase::Paused),

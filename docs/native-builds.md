@@ -81,7 +81,9 @@ Connection interruptions, HTTP 408, 429 and selected server errors allow at most
 
 ## What a passing job means
 
-These are development builds. The jobs do not sign or distribute packages, run model generation, start a desktop session or require hardware virtualization. The tests use no provider accounts. Use the [release checks](verification.md#stable-release-gates) before distributing builds.
+On a trusted push, each hosted Linux runner starts an offline daemon under a disposable profile. It opens the real Tauri dashboard twice on separate virtual displays, checks that the same idle device answers before and after each connection, then shuts down the daemon and checks that its socket is gone. This runs before Firecracker image preparation can remove the build outputs.
+
+These development jobs use no provider accounts, run no model generation and do not sign or distribute packages. Check the separate Firecracker receipt for KVM availability and guest results. Use the [release checks](verification.md#stable-release-gates) before distributing builds.
 
 Windows keeps the default profile under `%LOCALAPPDATA%\Kithrail` and uses the user's credential store. Only the local user can open the control pipe. Windows has no isolated development backend in this build. Enroll a compatible execution peer for work that requires a private guest. Hosting a dashboard on ARM64 also does not turn a project requiring x86-64 into an ARM64 workload.
 

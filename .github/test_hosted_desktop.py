@@ -28,6 +28,17 @@ IDLE = dict(device=DEVICE, network=False, peers={}, accounts={}, bindings=[], pr
 
 
 class HostedDesktop(unittest.TestCase):
+    def test_reconnect_precedes_both_target_cleanups(self):
+        # The Firecracker job frees target/ for the tool image on the CI
+        # branch. The later inference worker always starts with a clean tree.
+        steps = (trial.ROOT / ".github/workflows/build.yml").read_text().split("      - name: ")
+        names = [block.splitlines()[0] for block in steps]
+        reconnect = [i for i, step in enumerate(steps) if "run: python3 -IB .github/hosted-desktop.py" in step]
+        self.assertEqual(len(reconnect), 1)
+        self.assertLess(names.index("Build daemon and desktop with embedded dashboard"), reconnect[0])
+        for cleanup in ("Test private Firecracker guests", "Build and test the separate CPU inference worker"):
+            self.assertLess(reconnect[0], names.index(cleanup))
+
     def test_only_trusted_native_pushes(self):
         self.assertEqual(trial.metadata(PUSH)["target"], "x86_64-unknown-linux-gnu")
         arm = dict(PUSH, RUNNER_ARCH="ARM64", GITHUB_REF="refs/heads/main",

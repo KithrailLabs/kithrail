@@ -164,6 +164,15 @@ jobs:
         run: >-
           cargo test --locked --no-fail-fast --target ${{ matrix.target }} --workspace --test accounts
           --test contribution --test headless -- --test-threads=1
+      # Guest image preparation can clean the whole target directory.
+      # Exercise both native executables while they are still available.
+      - name: Reconnect the native Linux dashboard to the same offline daemon
+        if: >-
+          runner.os == 'Linux' && runner.environment == 'github-hosted' &&
+          github.repository == 'KithrailLabs/kithrail' && github.event_name == 'push' &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/native-builds')
+        timeout-minutes: 4
+        run: python3 -IB .github/hosted-desktop.py
       - name: Check for KVM on the hosted Linux runner
         id: kvm_probe
         if: >-
@@ -201,13 +210,6 @@ jobs:
           path: ${{ runner.temp }}/kithrail-kvm/receipt.json
           if-no-files-found: error
           retention-days: 30
-      - name: Reconnect the native Linux dashboard to the same offline daemon
-        if: >-
-          runner.os == 'Linux' && runner.environment == 'github-hosted' &&
-          github.repository == 'KithrailLabs/kithrail' && github.event_name == 'push' &&
-          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/native-builds')
-        timeout-minutes: 4
-        run: python3 -IB .github/hosted-desktop.py
       # The isolated local worker has its own lockfile. Release the application
       # artifacts first so both builds fit the standard hosted runner.
       - name: Build and test the separate CPU inference worker

@@ -177,10 +177,8 @@ impl Node {
         }
         Ok(())
     }
-    fn at_time(&self, now: u64) -> Self {
-        let mut node = self.clone();
-        let expired = now < node.at || now >= node.expires_at;
-        for a in &mut node.agents {
+    fn redact(&mut self, expired: bool) {
+        for a in &mut self.agents {
             if expired || a.state == Phase::Unknown {
                 a.state = Phase::Unknown;
                 a.done = None;
@@ -189,6 +187,10 @@ impl Node {
                 a.updated_at = None;
             }
         }
+    }
+    fn at_time(&self, now: u64) -> Self {
+        let mut node = self.clone();
+        node.redact(now < self.at || now >= self.expires_at);
         node
     }
 }
@@ -266,6 +268,43 @@ pub struct Fleet {
 }
 
 impl Fleet {
+    /// Persist a crossed deadline before returning the next saved view.
+    /// This modifies only the local cache. Keep device and agent labels
+    /// and the peer's replay boundary until a newer signed report arrives.
+    /// Repeated polls without a transition need no storage writes.
+    pub fn retire_expired(&mut self, now: u64) -> bool {
+        let mut changed = self.pending.as_ref().is_some_and(|p| now >= p.expires_at);
+        if changed {
+            self.pending = None;
+        }
+        let Some(session) = &mut self.session else {
+            return changed;
+        };
+        if now >= session.permit.expires_at {
+            self.session = None;
+            return true;
+        }
+        session.peers.retain(|_, peer| {
+            if now >= peer.permit.expires_at {
+                changed = true;
+                return false;
+            }
+            if let Some(node) = &mut peer.node
+                && node.expires_at > node.at
+                && now >= node.expires_at
+            {
+                // A zero lifetime is local-only and can never pass wire
+                // validation. Every client will count the row as unconfirmed
+                // even if its wall clock moves back into the original window.
+                node.expires_at = node.at;
+                node.redact(true);
+                changed = true;
+            }
+            true
+        });
+        changed
+    }
+
     pub fn matches_account(&self, chain: u64, address: &str) -> bool {
         self.session.as_ref().is_some_and(|s| {
             s.permit.scope.chain_id == chain && s.permit.scope.address.eq_ignore_ascii_case(address)

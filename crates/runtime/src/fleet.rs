@@ -132,12 +132,23 @@ impl Runtime {
         projection::project(&snapshots, now()).map_err(anyhow::Error::msg)
     }
 
+    // Hold reward_gate. Never return an expired report as current after
+    // a clock correction, including when the daemon has been restarted.
+    fn read_fleet(&self, at: u64) -> Result<Fleet> {
+        let mut book = self.db.local::<Fleet>(KEY)?.unwrap_or_default();
+        if book.retire_expired(at) {
+            self.db.set_local(KEY, &book)?;
+        }
+        Ok(book)
+    }
+
     fn fleet_view(&self) -> Result<Value> {
         let device = self.fleet_identity()?;
         let (enabled, revision) = {
             let _lock = self.reward_gate.lock();
-            let book = self.db.local::<Fleet>(KEY)?.unwrap_or_default();
-            let enabled = book.enabled(&device, Computer, now());
+            let at = now();
+            let book = self.read_fleet(at)?;
+            let enabled = book.enabled(&device, Computer, at);
             if enabled {
                 self.compatible_fleet(&book)?;
             }
@@ -153,9 +164,10 @@ impl Runtime {
             revision == *self.fleet_revision.borrow(),
             "Workforce changed. Refresh to view."
         );
-        let book = self.db.local::<Fleet>(KEY)?.unwrap_or_default();
+        let at = now();
+        let book = self.read_fleet(at)?;
         let mut v = serde_json::to_value(
-            book.view(&device, Computer, now(), agents)
+            book.view(&device, Computer, at, agents)
                 .map_err(anyhow::Error::msg)?,
         )?;
         v["direct"] = json!(self.fleet_direct());
@@ -174,7 +186,7 @@ impl Runtime {
             return self.fleet_view();
         }
         let device = self.fleet_identity()?;
-        let mut book = self.db.local::<Fleet>(KEY)?.unwrap_or_default();
+        let mut book = self.read_fleet(now())?;
         match request {
             Prepare {} => {
                 self.workforce_account()?;
@@ -209,14 +221,9 @@ impl Runtime {
 
     fn active_fleet(&self, device: &Station) -> Result<Fleet> {
         ensure!(self.fleet_direct(), "Direct networking is off.");
-        let book = self
-            .db
-            .local::<Fleet>(KEY)?
-            .context("The workforce is off.")?;
-        ensure!(
-            book.enabled(device, Computer, now()),
-            "No active workforce."
-        );
+        let at = now();
+        let book = self.read_fleet(at)?;
+        ensure!(book.enabled(device, Computer, at), "No active workforce.");
         self.compatible_fleet(&book)?;
         Ok(book)
     }

@@ -55,6 +55,117 @@ fn rows(count: u32) -> Vec<Agent> {
 }
 
 #[test]
+fn expired_status_needs_a_new_addressed_report_after_reopen_and_clock_rollback() {
+    let (viewer, mut roster) = enroll(1, Kind::Phone, 55, CHAIN);
+    let (pc, mut source) = enroll(2, Kind::Computer, 55, CHAIN);
+    let hello = roster.publish(&viewer, Kind::Phone, START, vec![]).unwrap();
+    source.receive(&pc, Kind::Computer, START, &hello).unwrap();
+    let report = source
+        .publish(&pc, Kind::Computer, START + 1, rows(3))
+        .unwrap();
+    roster
+        .receive(&viewer, Kind::Phone, START + 1, &report)
+        .unwrap();
+    assert!(!roster.retire_expired(START + 120));
+    assert_eq!(
+        roster
+            .view(&viewer, Kind::Phone, START + 120, vec![])
+            .unwrap()
+            .nodes[1]
+            .agents,
+        rows(3)
+    );
+    assert!(roster.retire_expired(START + 121));
+    assert!(!roster.retire_expired(START + 122));
+    let saved = serde_json::to_vec(&roster).unwrap();
+    assert!(
+        !std::str::from_utf8(&saved)
+            .unwrap()
+            .contains("Project aaaaaaaa")
+    );
+    let mut restored: Fleet = serde_json::from_slice(&saved).unwrap();
+    assert!(
+        restored
+            .receive(&viewer, Kind::Phone, START + 110, &report)
+            .is_err()
+    );
+    let stale = restored
+        .view(&viewer, Kind::Phone, START + 110, vec![])
+        .unwrap();
+    assert!(stale.enabled);
+    let expired = &stale.nodes[1];
+    assert_eq!(expired.expires_at, expired.at);
+    assert_eq!(expired.agents[1].id, rows(3)[1].id);
+    assert!(expired.agents.iter().all(|a| a.state == Phase::Unknown
+        && a.project.is_none()
+        && a.updated_at.is_none()
+        && a.done.is_none()
+        && a.total.is_none()));
+    // A new discovery from a machine that lost its recipients has no
+    // activity payload. Only a subsequent targeted report can show work.
+    let next = source
+        .publish(&pc, Kind::Computer, START + 122, rows(3))
+        .unwrap();
+    restored
+        .receive(&viewer, Kind::Phone, START + 122, &next)
+        .unwrap();
+    let after = restored
+        .view(&viewer, Kind::Phone, START + 122, vec![])
+        .unwrap();
+    assert_eq!(&after.nodes[1], expired);
+    let hello = restored
+        .publish(&viewer, Kind::Phone, START + 123, vec![])
+        .unwrap();
+    source
+        .receive(&pc, Kind::Computer, START + 123, &hello)
+        .unwrap();
+    let new_report = source
+        .publish(&pc, Kind::Computer, START + 124, rows(2))
+        .unwrap();
+    restored
+        .receive(&viewer, Kind::Phone, START + 124, &new_report)
+        .unwrap();
+    assert_eq!(
+        restored
+            .view(&viewer, Kind::Phone, START + 124, vec![])
+            .unwrap()
+            .nodes[1]
+            .agents,
+        rows(2)
+    );
+}
+
+#[test]
+fn crossed_request_and_approval_deadlines_do_not_reopen_after_clock_rollback() {
+    let (device, mut roster) = enroll(1, Kind::Phone, 55, CHAIN);
+    let end = START + 30 * 86_400;
+    assert!(!roster.retire_expired(end - 1));
+    assert!(roster.retire_expired(end));
+    assert!(!roster.enabled(&device, Kind::Phone, end - 1));
+    assert!(
+        roster
+            .publish(&device, Kind::Phone, end - 1, vec![])
+            .is_err()
+    );
+    let request = roster.prepare(&device, Kind::Phone, START).unwrap();
+    let receipt = approval(&request, 55, CHAIN);
+    assert!(!roster.retire_expired(START + 299));
+    assert!(roster.retire_expired(START + 300));
+    assert!(
+        roster
+            .enable(&device, Kind::Phone, &receipt, START + 299, None)
+            .is_err()
+    );
+    assert!(
+        roster
+            .view(&device, Kind::Phone, START + 299, vec![])
+            .unwrap()
+            .pending
+            .is_none()
+    );
+}
+
+#[test]
 fn three_computers_thirty_agents_then_a_restart_and_a_lost_connection() {
     let (d, mut f) = enroll(1, Kind::Phone, 55, CHAIN);
     let hello = f.publish(&d, Kind::Phone, START, vec![]).unwrap();
@@ -91,6 +202,7 @@ fn three_computers_thirty_agents_then_a_restart_and_a_lost_connection() {
         saved.receive(&d, Kind::Phone, START + 95, &packet).unwrap();
         assert!(saved.receive(&d, Kind::Phone, START + 96, old).is_err());
     }
+    assert!(saved.retire_expired(START + 121));
     let late = saved.view(&d, Kind::Phone, START + 121, vec![]).unwrap();
     let agents = late.nodes.iter().flat_map(|n| n.agents.iter());
     assert_eq!(

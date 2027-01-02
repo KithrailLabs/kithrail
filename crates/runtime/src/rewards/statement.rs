@@ -215,8 +215,13 @@ pub(super) fn import(
     }
     if let Some(prior) = &active.statement {
         v.follows(&prior.value)?;
+        ensure!(
+            !active.account_historical || v.observed_at > prior.value.observed_at,
+            "import a newer account observation"
+        );
     }
     active.statement = Some(signed);
+    active.account_historical = false;
     Ok(())
 }
 
@@ -237,7 +242,7 @@ pub(super) fn view(active: &Activation, device: &str, at: u64) -> Result<Value> 
     Ok(json!({
         "source":v.source(), "network":v.network, "height":v.height, "block":v.block,
         "state_root":v.state_root, "observed_at":v.observed_at, "chain_time":v.chain_time,
-        "stale": !(at.saturating_sub(FRESH)..=at).contains(&v.observed_at),
+        "stale": active.account_historical || !(at.saturating_sub(FRESH)..=at).contains(&v.observed_at),
         "nonce":v.nonce, "balance_wei":v.balance_wei, "claimed_wei":v.claimed_wei,
         "available_wei":available, "credits":v.credits
     }))

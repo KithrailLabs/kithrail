@@ -193,8 +193,13 @@ pub(super) fn import(
     if let Some(old) = &active.pool_statement {
         verify(active, old, device)?;
         v.follows(&old.value)?;
+        ensure!(
+            !active.pool_historical || v.observed_at > old.value.observed_at,
+            "import a newer pool observation"
+        );
     }
     active.pool_statement = Some(signed);
+    active.pool_historical = false;
     Ok(())
 }
 
@@ -208,7 +213,8 @@ pub(super) fn view(active: &Activation, device: &str, at: u64) -> Result<Option<
     // inventory stays in local encrypted storage and the owner's private file.
     Ok(Some(json!({
         "height": v.height, "block": v.block, "observed_at": v.observed_at,
-        "expires_at": v.expires_at, "stale": !current || !(v.observed_at..v.expires_at).contains(&at),
+        "expires_at": v.expires_at,
+        "stale": active.pool_historical || !current || !(v.observed_at..v.expires_at).contains(&at),
         "tickets": v.tickets.len(), "excluded": sums.excluded,
         "claimed_wei": sums.claimed.to_string(), "outstanding_wei": sums.outstanding.to_string()
     })))

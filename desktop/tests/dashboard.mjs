@@ -755,6 +755,38 @@ try{
     await page.setViewportSize({width:900,height:650});
     await layout();
     await page.setViewportSize({width:1440,height:940});
+    // Loss of the status channel affects both labels immediately. A new
+    // connection can restore still-current observations.
+    rewardDisconnected=true;
+    await button('Reconnect').waitFor({timeout:12000});
+    await account.getByText('Historical',{exact:true}).waitFor();
+    await shares.getByText('Historical selection',{exact:true}).waitFor();
+    await account.getByText(/node has stopped reporting/).waitFor();
+    rewardDisconnected=false;
+    await click('Reconnect');
+    await account.getByText('Read only',{exact:true}).waitFor();
+    await shares.getByText('Signed snapshot',{exact:true}).waitFor();
+
+    // Advance only the emulated webview clock. The next poll continues
+    // sending both original, signed observations with stale=false.
+    await page.evaluate(()=>{
+      window.wallBeforeExpiry=Date.now;
+      Date.now=()=>window.wallBeforeExpiry()+610000;
+    });
+    await account.getByText(/snapshot is over ten minutes old/).waitFor({timeout:12000});
+    await shares.getByText('Historical selection',{exact:true}).waitFor();
+    await page.evaluate(()=>{
+      Date.now=window.wallBeforeExpiry;
+      delete window.wallBeforeExpiry;
+    });
+    await navigate('Organization');
+    await navigate('Control center');
+    await account.getByText(/snapshot is over ten minutes old/).waitFor({timeout:12000});
+    await shares.getByText('Historical selection',{exact:true}).waitFor();
+    // Only a genuinely new observation restores its own badge.
+    await click('Update statement…');
+    await account.getByText('Read only',{exact:true}).waitFor();
+    assert(await shares.getByText('Historical selection',{exact:true}).isVisible());
     await click('Update pool shares…');
     await shares.getByText('Historical selection',{exact:true}).waitFor();
     assert(await shares.getByText(/Refresh the proofs/).isVisible());
@@ -783,7 +815,7 @@ try{
     await click('Confirm clear');
     await page.getByText('Show wallet balance and earnings',{exact:true}).waitFor();
     assert.equal(await page.getByText('Signed account statement',{exact:true}).count(),0);
-    assert.equal(readCount,2);
+    assert.equal(readCount,3);
     accountProbe=null;
     await button('Save pairing request…').waitFor();
     await click('Disable rewards');

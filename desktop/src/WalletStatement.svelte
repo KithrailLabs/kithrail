@@ -6,16 +6,8 @@
   let {ws}:Desk=$props();
   let statement=$derived(ws.data?.rewards?.statement);
   let shares=$derived(ws.data?.rewards?.pool_statement);
-  let wall=$state(Date.now());
-  let historical=$derived(!!shares&&(shares.stale||!!ws.connectionError||
-    wall<shares.observed_at*1000||wall>=shares.expires_at*1000));
-  // Keep the signed preview deadline even between daemon refreshes.
-  $effect(()=>{
-    if(!shares||shares.stale)return;
-    wall=Date.now();
-    const tick=window.setInterval(()=>{wall=Date.now();},1000);
-    return ()=>window.clearInterval(tick);
-  });
+  let accountHistorical=$derived(!!ws.signal||ws.statements.account.expired);
+  let historical=$derived(!!ws.signal||ws.statements.pool.expired);
   let busy=$derived(ws.working||ws.saving||!!ws.connectionError);
   let source=$state('');
   let confirm=$state(false);
@@ -66,7 +58,7 @@
   {#if statement}
     <div class="statement-heading">
       <div class="verified"><ShieldCheck size={16}/>Signed account statement</div>
-      <span class:stale={statement.stale}>{statement.stale?'Historical':'Read only'}</span>
+      <span class:stale={accountHistorical}>{accountHistorical?'Historical':'Read only'}</span>
     </div>
     <dl class="totals">
       <div class="primary-total"><dt>Wallet balance</dt><dd>{kith(statement.balance_wei)} <span>KITH</span></dd></div>
@@ -81,7 +73,9 @@
     </dl>
     <p>Reward totals exclude project-funded pool shares. Verify each ticket and claim your share separately.</p>
     <p>Account block {statement.height.toLocaleString()} · Observed {new Date(statement.observed_at*1000).toLocaleString()}</p>
-    {#if statement.stale}
+    {#if ws.signal}
+      <p class="stale">The node has stopped reporting. These amounts are from its last update.</p>
+    {:else if accountHistorical}
       <p class="stale">This snapshot is over ten minutes old or your clock changed. Import a fresh statement for current values.</p>
     {/if}
     <section class="shares" aria-label="Project-funded pool shares">

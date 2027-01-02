@@ -98,6 +98,12 @@ struct Activation {
     statement: Option<SignedStatement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pool_statement: Option<pool_statement::SignedPoolStatement>,
+    // These local flags belong to the current signed observations only.
+    // Changing the clock cannot make an expired observation current again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    account_historical: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pool_historical: bool,
 }
 
 // Stable wire order. Scope identifiers match the corresponding signed
@@ -358,27 +364,47 @@ impl Runtime {
     }
 
     pub(super) fn dashboard_reward_status(&self, selected: Option<&View>) -> Result<Value> {
-        let Some(session) = self.reward_session()? else {
+        self.reward_status_at(selected, now)
+    }
+
+    fn reward_status_at(
+        &self,
+        selected: Option<&View>,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Value> {
+        // Serialize the one-time transition with import, withdrawal and
+        // revocation. Never write back a session fetched before the lock.
+        let guard = self.reward_gate.lock();
+        let Some(mut session) = self.reward_session()? else {
             return Ok(json!({"state":"unanswered"}));
         };
         if !session.enabled {
             return Ok(json!({"state":"disabled"}));
         }
-        if let Some(a) = session.active {
+        let at = clock();
+        if let Some(a) = session.active.as_mut() {
             let c = &a.pairing.challenge.value;
             let device = self.db.identity().id();
-            let at = now();
             let mut status = json!({
                 "state":"paired", "chain_id": c.chain_id, "address": c.address,
                 "contract_wallet":c.contract.is_some(),
                 "since": a.at, "assignments": a.grants.len(),
-                "statement": statement::view(&a,&device,at)?
+                "statement": statement::view(a,&device,at)?
             });
-            if let Some(shares) = pool_statement::view(&a, &device, at)? {
+            if let Some(shares) = pool_statement::view(a, &device, at)? {
                 status["pool_statement"] = shares;
             }
+            let expired_account = !a.account_historical && status["statement"]["stale"] == true;
+            let expired_pool = !a.pool_historical && status["pool_statement"]["stale"] == true;
+            if expired_account || expired_pool {
+                a.account_historical |= expired_account;
+                a.pool_historical |= expired_pool;
+                self.db.set_local(SESSION, &session)?;
+            }
+            drop(guard);
             if let Some(view) = selected
-                && let Some(grants) = self.project_grants(view, &a)?
+                && let Some(active) = session.active.as_ref()
+                && let Some(grants) = self.project_grants(view, active)?
             {
                 status["local_grants"] = json!({
                     "project":view.project, "device":grants.device,
@@ -388,7 +414,7 @@ impl Runtime {
             }
             return Ok(status);
         }
-        if let Some(p) = session.pending.filter(|p| now() < p.value.expires_at) {
+        if let Some(p) = session.pending.filter(|p| at < p.value.expires_at) {
             return Ok(
                 json!({"state":"pending","chain_id":p.value.chain_id,"address":p.value.address,
                 "expires_at":p.value.expires_at, "contract_wallet":p.value.contract.is_some()}),
@@ -399,6 +425,9 @@ impl Runtime {
 
     pub(super) fn rewards(&self, request: RewardRequest) -> Result<Value> {
         use RewardRequest::*;
+        if matches!(request, Status) {
+            return self.reward_status();
+        }
         // Historical evidence remains inspectable after revocation, retirement
         // or an account change. Never substitute a new wallet when exporting.
         if let Parts { project, candidate } = &request {
@@ -452,8 +481,7 @@ impl Runtime {
         let at = now();
         let mut output = None;
         match request {
-            Parts { .. } | Receipt { .. } | Handoff { .. } => unreachable!(),
-            Status => return self.reward_status(),
+            Status | Parts { .. } | Receipt { .. } | Handoff { .. } => unreachable!(),
             Enable => session.enabled = true,
             Disable => {
                 self.clear_fleet()?;
@@ -506,6 +534,8 @@ impl Runtime {
                     dispatch: Map::new(),
                     statement: None,
                     pool_statement: None,
+                    account_historical: false,
+                    pool_historical: false,
                 });
             }
             ImportStatement { statement, source } => {
@@ -527,8 +557,10 @@ impl Runtime {
             ForgetPoolStatement | ForgetStatement => {
                 let active = session.active.as_mut().context("no active pairing")?;
                 active.pool_statement = None;
+                active.pool_historical = false;
                 if matches!(request, ForgetStatement) {
                     active.statement = None;
+                    active.account_historical = false;
                 }
             }
             Registration { project, agent } => {

@@ -141,6 +141,64 @@ fn paid_ticket_selection_survives_restart_separately_from_network_rewards() -> R
 }
 
 #[test]
+fn expired_observations_stay_historical_across_clock_rollback_and_restart() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let id = Identity::generate();
+    let observer = Identity::generate();
+    let rt = runtime(&home, &id)?;
+    pair_disposable(&rt)?;
+    let active = rt.reward_session()?.unwrap().active.unwrap();
+    let mut account = fixture(&active, &observer);
+    let mut tickets = report(&account);
+    let observed = account.observed_at;
+    let signed = observer.sign(statement::DOMAIN, account.clone());
+    import(&rt, signed.clone(), Some(pin(&account)))?;
+    submit(&rt, &observer, &tickets)?;
+    let at = |time| rt.reward_status_at(None, || time);
+    assert_eq!(at(observed + 17)?["pool_statement"]["stale"], false);
+    assert_eq!(at(observed + 18)?["pool_statement"]["stale"], true);
+    assert_eq!(at(observed)?["pool_statement"]["stale"], true);
+    assert_eq!(at(observed + 600)?["statement"]["stale"], false);
+    assert_eq!(at(observed + 601)?["statement"]["stale"], true);
+    drop(rt);
+
+    let rt = runtime(&home, &id)?;
+    let status = rt.rewards(RewardRequest::Status)?;
+    assert_eq!(status["statement"]["stale"], true);
+    assert_eq!(status["pool_statement"]["stale"], true);
+    assert!(import(&rt, signed, None).is_err());
+    let mut session = rt.reward_session()?.unwrap();
+    let active = session.active.as_mut().unwrap();
+    // A new account observation cannot refresh the independent selection.
+    let later = observed + 602;
+    account.observed_at = later;
+    statement::import(
+        active,
+        observer.sign(statement::DOMAIN, account),
+        None,
+        &id.id(),
+        later,
+    )?;
+    assert_eq!(statement::view(active, &id.id(), later)?["stale"], false);
+    assert!(active.pool_historical);
+    advance(&mut tickets, "57");
+    tickets.observed_at = later;
+    tickets.expires_at = later + 18;
+    pool_statement::import(
+        active,
+        observer.sign(pool_statement::DOMAIN, tickets),
+        &id.id(),
+        later,
+    )?;
+    assert_eq!(
+        pool_statement::view(active, &id.id(), later)?.unwrap()["stale"],
+        false
+    );
+    assert!(!active.pool_historical);
+    Ok(())
+}
+
+#[test]
 fn pool_reports_require_current_exact_scope_and_distinct_well_formed_credits() -> Result<()> {
     let home = tempfile::tempdir()?;
     let id = Identity::generate();

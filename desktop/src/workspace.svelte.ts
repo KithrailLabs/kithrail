@@ -1,6 +1,7 @@
 import { saveRecord, type NativeExport, connect, ready, request, subscribe, short, fullName, type Snapshot, type Dialog, type Page, type Channel, type Candidate } from './client';
 import {hosted} from './ProviderOptions.svelte';
 import {connectedPeers,projectWorkforce,sampleStale,type Signal} from './workforce';
+import {StatementClock} from './statementClock.svelte';
 
 export class Workspace {
   data = $state.raw<Snapshot>();
@@ -82,6 +83,7 @@ export class Workspace {
   // A stalled status request can leave a whole snapshot frozen, including
   // its daemon clock. Expire live labels after three missed polling periods.
   private sampledAt = 0;
+  readonly statements = new StatementClock();
   private stale = $state(false);
   signal:Signal = $derived(this.connectionError?'disconnected':this.stale?'stale':undefined);
   workforce = $derived(projectWorkforce(this.data,this.agents,this.signal));
@@ -102,6 +104,7 @@ export class Workspace {
   });
   private accept(data:Snapshot,started:number) {
     this.data=data;
+    this.statements.sample(data);
     this.sampledAt=started;
     this.checkAge();
     this.connectionError='';
@@ -124,9 +127,13 @@ export class Workspace {
     void this.start();
     const stop = subscribe(()=>void this.refresh()).catch(()=>undefined);
     const interval=window.setInterval(()=>{this.checkAge();void this.refresh();},5000);
+    const clock=window.setInterval(()=>{
+      if(this.data?.rewards?.statement)this.statements.sample(this.data);
+    },1000);
     return ()=>{
       this.closed=true;
       window.clearInterval(interval);
+      window.clearInterval(clock);
       void stop.then(off=>off?.());
     };
   }

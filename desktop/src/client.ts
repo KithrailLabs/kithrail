@@ -125,12 +125,6 @@ export type GoalStatus={
   phase:string;problem:string|null;completed:number;tasks:number;continuations:number;
   candidate:string|null;observations:{check:string;passed:boolean;proof:string;reviewer:string|null;available:boolean}[]
 };
-export function resumeLabel(d:Snapshot,id:string) {
-  const saved=d.resumptions?.[id];
-  if(!saved || !['suspended','rejected','ready'].includes(d.states[id]) ||
-    !d.bids.some(b=>b.task===id)) return undefined;
-  return saved.correction?'Ready to correct':'Ready to resume';
-}
 export type IssueSelection = 'labelled'|'collaborators'|'open';
 export type SkippedIssue =
   {reason:'unavailable'|'unverified'|'filtered'|'duplicate'} |
@@ -435,6 +429,7 @@ export interface Snapshot {
   cancelled_dependencies?:string[];
   subscription_holds?:{planning:MapOf<SubscriptionHold>;introductions:MapOf<SubscriptionHold>};
   resumptions?:MapOf<{attempt:string;used:number;limit:number;correction:boolean;next_step:string|null}>;
+  retry_ready?:string[];
   active_attempts:MapOf<string>;preferred_candidates:MapOf<string>;
   states:MapOf<string>;gates:MapOf<string>;experience:MapOf<{personal:MapOf<number>;version:MapOf<number>;family:MapOf<number>}>;
   pending_evidence?:MapOf<string[]>;

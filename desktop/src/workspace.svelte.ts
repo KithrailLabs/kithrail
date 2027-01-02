@@ -85,6 +85,21 @@ export class Workspace {
   private stale = $state(false);
   signal:Signal = $derived(this.connectionError?'disconnected':this.stale?'stale':undefined);
   workforce = $derived(projectWorkforce(this.data,this.agents,this.signal));
+  // Derive once per snapshot for the board, list and detail views. Older
+  // daemons expose only a bounded preview of the eligible local bids.
+  retryLabels = $derived.by(()=>{
+    const labels=new Map<string,string>();
+    const d=this.data,v=d?.view;
+    if(!d||!v||this.switching||this.signal||v.paused||this.current?.pending||this.current?.spec_ready===false)return labels;
+    for(const id of d.retry_ready??d.bids.map(b=>b.task)){
+      const t=v.tasks[id],state=d.states[id],saved=d.resumptions?.[id];
+      if(!t||t.cancelled||t.accepted||t.revision!==v.objectives[t.objective]?.revision||
+        d.waiting[id]?.length||!['suspended','rejected','ready'].includes(state))continue;
+      if(saved)labels.set(id,saved.correction?'Ready to correct':'Ready to resume');
+      else if(state==='suspended')labels.set(id,'Ready to retry');
+    }
+    return labels;
+  });
   private accept(data:Snapshot,started:number) {
     this.data=data;
     this.sampledAt=started;
@@ -187,7 +202,7 @@ export class Workspace {
           (update.objective&&view?.objectives[update.objective]?.revision!==update.revision)||
           (detail&&(!focus||!task||task.revision!==update.revision||task.objective!==update.objective))||
           (detail==='review'&&(!candidate||candidate.task!==task?.id||candidate.round!==task?.round))){
-        this.issue='This work or your access changed. Refresh the recap.';
+        this.issue='This work or your access changed. Refresh the project.';
         return;
       }
       ++this.generation;

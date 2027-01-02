@@ -181,7 +181,11 @@
             <div class="row actions">
               {#if !o.planned&&!dismissed}<button class="small-btn" onclick={()=>ws.open('plan',o.id)}><ListTree size={14}/>Define tasks</button>{/if}
               {#if ws.manage}<button class="small-btn" onclick={()=>ws.open('steer',o.id)}><PencilLine size={13}/>Revise</button>{/if}
-              {#if o.planned&&!dismissed}<button class="text-btn" onclick={()=>ws.navigate('Task board')}>View tasks<ChevronRight size={14}/></button>{/if}
+              {#if o.planned&&!dismissed}
+                <button class="text-btn" disabled={ws.working||ws.switching} onclick={()=>void ws.reveal({
+                  project:ws.project,objective:o.id,revision:o.revision,task:null,candidate:null
+                })}>View tasks<ChevronRight size={14}/></button>
+              {/if}
             </div>
           </article>
         {:else}

@@ -11,7 +11,7 @@ mod subscriptions;
 mod tests;
 use crate::workflow::{capacity, identity};
 use kithrail_inference::Contribution;
-use kithrail_scheduler::ProjectHistory;
+use kithrail_scheduler::{Bid, ProjectHistory};
 use std::collections::BTreeSet;
 
 #[derive(Serialize)]
@@ -99,6 +99,29 @@ impl Outcomes {
             }
         }
         out
+    }
+}
+
+#[derive(Default)]
+struct BidPreview {
+    offers: Vec<Bid>,
+    retry_ready: BTreeSet<Id>,
+}
+
+impl BidPreview {
+    // Each priority group has its own display limit. Keep a task-level signal
+    // for retries after all eligibility checks, even beyond the displayed bids.
+    fn add(&mut self, bids: Vec<Bid>, view: &View, states: &Map<State>) {
+        for (index, bid) in bids.into_iter().enumerate() {
+            if states.get(&bid.task) == Some(&State::Suspended)
+                || view.recovery_points.contains_key(&bid.task)
+            {
+                self.retry_ready.insert(bid.task.clone());
+            }
+            if index < 128 {
+                self.offers.push(bid);
+            }
+        }
     }
 }
 
@@ -364,7 +387,7 @@ impl Runtime {
         let mut validation_queue = Map::new();
         let mut pending_evidence = Map::new();
         let mut goal_status = Map::new();
-        let mut offers = vec![];
+        let mut preview = BidPreview::default();
         let mut exploration_status = Value::Null;
         let mut waiting = Map::<Vec<String>>::new();
         let mut work_retries = Map::<u64>::new();
@@ -788,7 +811,7 @@ impl Runtime {
                         && inputs.task(v, &v.tasks[&b.task])
                 });
                 exploration.preview(&mut bids);
-                offers.extend(bids.into_iter().take(128));
+                preview.add(bids, v, &states);
             }
         }
         let mut accounts = self.db.allowances()?;
@@ -1047,7 +1070,7 @@ impl Runtime {
             "custom_network":self.peer.as_ref().is_some_and(|p|p.custom_network()),
             "loopback_only":self.peer.as_ref().is_some_and(|p|p.loopback_only()),
             "health":health,"peers":peers,"links":links,"projects":projects,"view":selected_view,"spec_hash":selected_view.as_ref().map(|v|digest(&v.spec)),"policy":selected_policy,
-            "model_usage":model_usage,"states":states,"active_attempts":active_attempts,"preferred_candidates":preferred_candidates,"gates":gates,"experience":stats,"metrics":measurements,"bids":offers,"waiting":waiting,"work_retries":work_retries,"jobs":jobs,"activity":active,
+            "model_usage":model_usage,"states":states,"active_attempts":active_attempts,"preferred_candidates":preferred_candidates,"gates":gates,"experience":stats,"metrics":measurements,"bids":preview.offers,"retry_ready":preview.retry_ready,"waiting":waiting,"work_retries":work_retries,"jobs":jobs,"activity":active,
             "history":history,"earlier_messages":earlier_messages,"earlier_notes":earlier_notes,
             "decision_count":decision_count,"decision_digest":decision_digest,
             "decision_limits":decision_limits

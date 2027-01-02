@@ -2,7 +2,7 @@
   import WorkSource from './WorkSource.svelte';
   import HeldCall from './HeldCall.svelte';
   import type { Desk } from './workspace.svelte';
-  import { samples, elapsed, label, rate, short, number, resumeLabel, modelAccessHold, phaseDetails } from './client';
+  import { samples, elapsed, label, rate, short, number, modelAccessHold, phaseDetails } from './client';
   import Workforce from './Workforce.svelte';
   import {modelRetryLabel,taskSignal} from './workforce';
   import Portrait from './Portrait.svelte';
@@ -110,7 +110,7 @@
     {/each}
   </section>
 {:else if ws.page==='Task board'}
-  {#each ws.objectives.filter(o=>!o.planned&&!view?.dismissed?.includes(o.id)) as o}
+  {#each ws.objectives.filter(o=>(!objective||o.id===objective)&&!o.planned&&!view?.dismissed?.includes(o.id)) as o}
     {@const planning=ws.workforce.jobs.find(j=>j.operation?.objective===o.id)??ws.workforce.reports.find(j=>j.objective===o.id)}
     {@const problem=d.goal_status?.[o.id]?.problem}
     {@const hold=d.subscription_holds?.planning[o.id]}
@@ -161,7 +161,7 @@
   {#if list}
     <section class="panel">
       {#each tasks as t}
-        {@const resume=resumeLabel(d,t.id)}
+        {@const resume=ws.retryLabels.get(t.id)}
         {@const signal=taskSignal(d,t.id,ws.workforce.byAgent)}
         <button class="list-item bare" onclick={()=>ws.open('task',t.id)}>
           <Badge value={signal?.value??(resume?'ready':d.states[t.id])} text={signal?.text??resume}/><div class="grow"><strong>{t.work.title}</strong><small>{t.work.domain} · {label(t.priority)} · Revision {t.revision}</small></div>
@@ -172,7 +172,7 @@
   {:else}
     <div class="board">
       {#each columns as col}
-        {@const subset=tasks.filter(t=>col.states.includes(resumeLabel(d,t.id)?'ready':d.states[t.id]))}
+        {@const subset=tasks.filter(t=>col.states.includes(ws.retryLabels.has(t.id)?'ready':d.states[t.id]))}
         <section class="column">
           <div class="column-label"><i class={col.color}></i>{col.label}<small>{subset.length}</small></div>
           {#each subset as t}

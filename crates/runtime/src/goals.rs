@@ -282,7 +282,17 @@ pub(super) fn summaries(
             } else if tasks.iter().any(|t| t.question.is_some()) {
                 "Needs guidance"
             } else if has(State::Suspended) {
-                "Checkpoint saved"
+                // A worker can be interrupted before the first edit. A
+                // signed suspension alone doesn't promise a resumable draft.
+                if tasks
+                    .iter()
+                    .filter(|t| states.get(&t.id) == Some(&State::Suspended))
+                    .all(|t| view.recovery(t).is_some())
+                {
+                    "Checkpoint saved"
+                } else {
+                    "Interrupted"
+                }
             } else if has(State::Rejected) {
                 "Correction needed"
             } else {

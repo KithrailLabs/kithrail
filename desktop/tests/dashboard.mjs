@@ -413,8 +413,22 @@ try{
         reply.waiting[task.id]=['Waiting for memory or disk space','Another worker is busy'];
         reply.bids=[];
         if(validationProbe.resumed){
-          reply.bids=[{task:task.id}];
           delete reply.waiting[task.id];
+          if(validationProbe.resumed==='legacy'){
+            // An older daemon supplied only the bid preview.
+            delete reply.retry_ready;
+            reply.bids=[{task:task.id}];
+          }else{
+            // A separate local bid qualifies after all 128 preview slots.
+            reply.retry_ready=[task.id];
+            reply.bids=Array.from({length:128},(_,i)=>({task:'other-'+i}));
+            reply.states[task.id]='suspended';
+            delete reply.preferred_candidates[task.id];
+            delete reply.view.candidates[id];
+            delete reply.gates[id];
+            reply.resumptions[task.id].correction=false;
+            if(validationProbe.resumed==='empty')delete reply.resumptions[task.id];
+          }
         }
       }
     }
@@ -1179,6 +1193,16 @@ try{
     await report.getByRole('button',{name:'Next tasks'}).click();
     await report.getByRole('alert').filter({hasText:'The project changed between pages'}).waitFor();
     assert.equal(await report.getByText(/Task 9 of 9/).count(),0);
+    // Viewing an older objective must select that revision's outcome and
+    // exclude both other tasks and newer requests that still need a plan.
+    await navigate('Organization');
+    await page.locator('article.objective').filter({hasText:'Check the arrival headings.'}).waitFor();
+    await line.getByRole('button',{name:'View tasks',exact:true}).click();
+    await heading('Task board');
+    assert.equal(await page.getByLabel('Filter by objective').inputValue(),key);
+    await report.getByText(title,{exact:true}).waitFor();
+    assert.equal(await page.locator('button.task-card').count(),9);
+    assert.equal(await page.locator('.banner').filter({hasText:'Check the arrival headings.'}).count(),0);
     await report.getByRole('button',{name:'Check outcome'}).click();
     await report.getByText(/Tasks 1–8 of 9/).waitFor();
     assert.equal(await report.getByRole('alert').count(),0);
@@ -1202,6 +1226,7 @@ try{
     await dialog().getByLabel('Desired outcome').waitFor();
     await page.keyboard.press('Escape');
     await dialog().waitFor({state:'hidden'});
+    await page.getByLabel('Filter by objective').selectOption('');
     const oversized=Array.from({length:129},(_,i)=>'Add a route to stop '+i).join('\n');
     const {objective}=await rpc({op:'objective',project,title:oversized});
     const held=page.locator('.banner').filter({hasText:'at most 128 tasks'});
@@ -2396,11 +2421,26 @@ try{
     const wait=card.getByText('Local · Waiting for memory or disk space',{exact:true});
     await wait.waitFor();
     assert.match(await wait.getAttribute('title'),/Another worker is busy/);
-    validationProbe.resumed=true;
+    validationProbe.resumed='legacy';
     await card.getByText('Ready to correct',{exact:true}).waitFor();
     await wait.waitFor({state:'hidden'});
+    validationProbe.resumed='handoff';
+    const queue=page.locator('.column').filter({has:page.locator('.column-label').filter({hasText:'Queue'})});
+    await queue.getByText('Ready to resume',{exact:true}).waitFor({timeout:12000});
+    await card.click();
+    await dialog().getByText('Ready to resume',{exact:true}).waitFor();
+    await dialog().getByText('Draft saved',{exact:true}).waitFor();
+    validationProbe.resumed='empty';
+    await dialog().getByText('Ready to retry',{exact:true}).waitFor({timeout:12000});
+    assert.equal(await dialog().getByText('Draft saved',{exact:true}).count(),0);
+    await click('Close');
+    await page.getByRole('button',{name:'List',exact:true}).click();
+    await page.locator('button.list-item').filter({hasText:'Plan express services'})
+      .getByText('Ready to retry',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Board',exact:true}).click();
+    await queue.getByText('Ready to retry',{exact:true}).waitFor();
     validationProbe=null;
-    await card.getByText('Check failed',{exact:true}).waitFor({state:'hidden'});
+    await card.getByText('Ready to retry',{exact:true}).waitFor({state:'hidden',timeout:12000});
     await page.getByText('Another trusted device required').waitFor({state:'hidden',timeout:12000});
     assert.deepEqual((await rpc({op:'status'})).view.candidates,{});
   }

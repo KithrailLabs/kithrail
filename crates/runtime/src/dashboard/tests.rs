@@ -2,6 +2,47 @@ use super::*;
 use kithrail_identity::Identity;
 
 #[test]
+fn retry_eligibility_survives_the_bid_preview_limit() {
+    let bid = |task: &str| Bid {
+        agent: "worker".into(),
+        task: task.into(),
+        score: 1,
+        probability: 1,
+        exploring: false,
+        continuing: false,
+        edit_evidence: None,
+        review_path: None,
+        estimated_tokens: 1,
+        estimated_seconds: 1,
+        urgency: 1,
+        funding: kithrail_scheduler::Funding::LOCAL,
+        first_pass: 1,
+        review_effort: 1,
+    };
+    let mut view = View::default();
+    view.recovery_points.insert("fix".into(), "previous".into());
+    let states = Map::from([
+        ("fix".into(), State::Rejected),
+        ("interrupted".into(), State::Suspended),
+        ("held".into(), State::Suspended),
+    ]);
+    let mut group: Vec<_> = (0..128).map(|n| bid(&format!("item-{n}"))).collect();
+    group.extend([bid("fix"), bid("interrupted")]);
+    let mut preview = BidPreview::default();
+    preview.add(group, &view, &states);
+    assert_eq!(preview.offers.len(), 128);
+    assert_eq!(preview.offers.last().unwrap().task, "item-127");
+    assert_eq!(
+        preview.retry_ready,
+        BTreeSet::from(["fix".into(), "interrupted".into()])
+    );
+    // The next priority group retains its own preview allowance.
+    preview.add(vec![bid("routine")], &view, &states);
+    assert_eq!(preview.offers.len(), 129);
+    assert_eq!(preview.offers.last().unwrap().task, "routine");
+}
+
+#[test]
 fn signed_history_marks_failed_work_from_the_action_alone() {
     assert!(HistoryRow::failed(&Action::Failed {
         attempt: "first".into(),

@@ -276,6 +276,52 @@ fn advance(attempt: &str, artifact: &str) -> Action {
     }
 }
 
+#[tokio::test]
+async fn restart_distinguishes_a_retry_from_a_saved_handoff() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, p, task, agent) = fixture(dir.path(), false)?;
+    start_attempt(&db, &p, &task, &agent, "empty")?;
+    let rt = Runtime::new(db.clone(), dir.path().into(), None)?;
+    let status = rt.dashboard(Some(&p))?;
+    assert_eq!(status["states"][&task], "suspended");
+    assert_eq!(status["goal_status"]["goal"]["phase"], "Interrupted");
+    assert!(status["resumptions"][&task].is_null());
+    let outcome = rt.outcome(&p, Some("goal"), None)?;
+    assert!(outcome["tasks"][0]["resumable"].is_null());
+    assert!(
+        outcome["tasks"][0]["next"]
+            .as_str()
+            .unwrap()
+            .contains("retry")
+    );
+    drop(rt);
+
+    let tree = example_tree()?;
+    let mut draft = DraftEdits::pinned(&tree, &task, 0);
+    draft.stage(&tree, vec![boarding()]).await?;
+    let artifact = db.put(&p, &serde_json::to_vec(&draft)?)?;
+    start_attempt(&db, &p, &task, &agent, "edited")?;
+    db.append(&p, save("edited", &artifact, None, false))?;
+    db.append(&p, advance("edited", &artifact))?;
+    // An interruption before the replacement's first edit keeps the exact
+    // earlier handoff. The newest suspended attempt has no draft of its own.
+    start_attempt(&db, &p, &task, &agent, "replacement")?;
+    let rt = Runtime::new(db, dir.path().into(), None)?;
+    let status = rt.dashboard(Some(&p))?;
+    assert_eq!(status["goal_status"]["goal"]["phase"], "Checkpoint saved");
+    assert_eq!(status["resumptions"][&task]["attempt"], "edited");
+    assert_eq!(status["resumptions"][&task]["next_step"], NEXT);
+    let outcome = rt.outcome(&p, Some("goal"), None)?;
+    assert_eq!(outcome["tasks"][0]["resumable"], "edited");
+    assert!(
+        outcome["tasks"][0]["next"]
+            .as_str()
+            .unwrap()
+            .contains("saved draft")
+    );
+    Ok(())
+}
+
 #[test]
 fn signed_progress_is_bounded_rebuildable_and_waits_for_missing_bytes() -> Result<()> {
     let dir = tempfile::tempdir()?;

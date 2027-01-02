@@ -1,7 +1,7 @@
 <script lang="ts">
   import WorkSource from './WorkSource.svelte';
   import { untrack, onMount } from 'svelte';
-  import { request, short, number, elapsed, resumeLabel, reviewWeight, type Note } from './client';
+  import { request, short, number, elapsed, reviewWeight, type Note } from './client';
   import {attemptStatus,taskSignal} from './workforce';
   import ReviewTally from './ReviewTally.svelte';
   import { Download, FileText, ChevronRight, Copy, MessageCircle, LifeBuoy, ShieldCheck, CheckCircle2, CircleAlert, LoaderCircle } from '@lucide/svelte';
@@ -21,6 +21,7 @@
   let signal=$derived(taskSignal(d,id,ws.workforce.byAgent));
   let revisionProblem=$derived(task&&d.states[id]!=='superseded'?d.goal_status?.[task.objective]?.problem:undefined);
   let resume=$derived(d.resumptions?.[id]);
+  let retry=$derived(ws.retryLabels.get(id));
   let affected=$derived.by(()=>{
     if(!task)return [];
     const found=new Set([id]);
@@ -180,7 +181,7 @@
   <p class="muted" role="status">Loading full work details…</p>
 {:else if kind==='task'&&task}
   <div class="stack">
-    <div class="row"><Badge value={signal?.value??(resumeLabel(d,id)?'ready':d.states[id])} text={signal?.text??resumeLabel(d,id)}/><Badge value={task.work.risk}/><span class="space"></span><button class="text-btn" onclick={()=>ws.copy(id)}>Copy task ID<Copy size={13}/></button></div>
+    <div class="row"><Badge value={signal?.value??(retry?'ready':d.states[id])} text={signal?.text??retry}/><Badge value={task.work.risk}/><span class="space"></span><button class="text-btn" onclick={()=>ws.copy(id)}>Copy task ID<Copy size={13}/></button></div>
     <h3>{task.work.title}</h3>
     {#if d.focus===task.id&&d.task_guidance?.task===task.id&&d.task_guidance.round===task.round}
       <div class="item">

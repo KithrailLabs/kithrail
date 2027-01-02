@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Desk } from './workspace.svelte';
   import type { Task } from './client';
-  import { elapsed, label, phaseDetails, resumeLabel } from './client';
+  import { elapsed, label, phaseDetails } from './client';
   import {taskSignal} from './workforce';
   import Portrait from './Portrait.svelte';
   import Badge from './Badge.svelte';
@@ -12,7 +12,7 @@
   const v=$derived(ws.view!);
   const state=$derived(d.states[t.id]);
   const needsRevision=$derived(ws.cancelledDependencies.has(t.id) || !!d.goal_status?.[t.objective]?.problem);
-  const resume=$derived(resumeLabel(d,t.id));
+  const resume=$derived(ws.retryLabels.get(t.id));
   const saved=$derived(d.resumptions?.[t.id]);
   // Use the exact claim and integration choice the daemon made. A concurrent
   // attempt and an older result may both be visible in the attempt history.

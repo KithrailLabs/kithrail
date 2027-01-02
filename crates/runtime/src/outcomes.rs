@@ -54,7 +54,7 @@ fn review_basis(charter: &kithrail_identity::Charter, epoch: u64) -> Result<&'st
     })
 }
 
-fn instruction(state: State) -> &'static str {
+fn instruction(state: State, saved: bool) -> &'static str {
     match state {
         State::Proposed | State::Ready => "Waiting for an eligible worker with capacity.",
         State::Claimed | State::Running => "A worker has claimed this task.",
@@ -63,7 +63,10 @@ fn instruction(state: State) -> &'static str {
         State::Integration => "Check the publisher route and current repository base.",
         State::Completed => "The project recorded acceptance.",
         State::Blocked => "Check dependencies, unresolved questions and the current objective.",
-        State::Suspended => "Resume from the saved draft when capacity and access allow.",
+        State::Suspended if saved => "Resume from the saved draft when capacity and access allow.",
+        State::Suspended => {
+            "Work was interrupted. An eligible worker can retry when capacity and access allow."
+        }
         State::Rejected => "Use the recorded findings to correct the proposal.",
         State::Reopened => "A later defect needs correction and a fresh review.",
         State::Superseded => "A newer instruction replaced this revision.",
@@ -359,7 +362,7 @@ impl Runtime {
             } else if lost_dependency {
                 "A prerequisite was cancelled. Revise the objective to replace it or change the plan."
             } else {
-                instruction(state)
+                instruction(state, resume.is_some())
             };
             rows.push(
                 json!({"task":t.id,"title":brief(&t.work.title,350),"state":state,

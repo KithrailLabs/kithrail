@@ -1,8 +1,9 @@
 //! Apple Silicon IOHID. The process-local reader already serves all monitors,
 //! but separate daemons can otherwise rescan the same system services together.
 //! Stagger discovery without sharing any hardware data or dispatch decisions.
-use super::{Components, DISCOVER_EVERY, Duration, INTERVAL, Instant, Refresh};
+use super::{Components, DISCOVER_EVERY, Duration, INTERVAL, Instant, Observation, Refresh};
 use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 pub(super) struct Schedule {
     pid: u32,
@@ -132,14 +133,79 @@ impl<H: Handles> Inventory<H> {
     }
 }
 
-pub(super) fn sampler() -> impl FnMut(Refresh) -> Option<i16> {
-    let mut sensors = Inventory::new();
-    move |kind| sensors.read(kind, || Components::new_with_refreshed_list().ok())
+// IOHID service discovery can take much longer than reading known handles.
+// Keep one outstanding lookup and do not join a blocked system call on exit.
+// A pending lookup never refreshes either of the two freshness clocks.
+struct Discovery<H> {
+    sensors: Inventory<H>,
+    pending: Option<(Instant, Receiver<Option<H>>)>,
+}
+
+impl<H: Handles> Discovery<H> {
+    fn new() -> Self {
+        Self {
+            sensors: Inventory::new(),
+            pending: None,
+        }
+    }
+
+    fn sample(
+        &mut self,
+        kind: Refresh,
+        launch: impl FnOnce() -> Option<Receiver<Option<H>>>,
+    ) -> Observation {
+        if kind == Refresh::Known {
+            return self.sensors.read(kind, || unreachable!()).into();
+        }
+        let Some((inventory_at, receiver)) = &self.pending else {
+            let start = Instant::now();
+            let Some(receiver) = launch() else {
+                return Observation::Reading(None);
+            };
+            self.pending = Some((start, receiver));
+            return Observation::Enumerating;
+        };
+        let result = match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return Observation::Enumerating,
+            Err(TryRecvError::Disconnected) => None,
+            Ok(result) => result,
+        };
+        let inventory_at = *inventory_at;
+        self.pending = None;
+        // Preserve every readable label and any hotter observation from
+        // discovery. A cached value alone can never open the gate.
+        let staged = self.sensors.read(Refresh::Discover, || result);
+        let value = staged.and_then(|old| {
+            self.sensors
+                .read(Refresh::Known, || unreachable!())
+                .map(|now| now.max(old))
+        });
+        Observation::Refreshed {
+            inventory_at,
+            value,
+        }
+    }
+}
+
+pub(super) fn sampler() -> impl FnMut(Refresh) -> Observation {
+    let mut discovery = Discovery::new();
+    move |kind| {
+        discovery.sample(kind, || {
+            let (tx, rx) = mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("kithrail-sensor-inventory".into())
+                .spawn(move || {
+                    let _ = tx.send(Components::new_with_refreshed_list().ok());
+                })
+                .ok()?;
+            Some(rx)
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{DEADLINE, FRESH_FOR, Health, Latest, Mutex, mpsc, poll};
+    use super::super::{DEADLINE, FRESH_FOR, Health, Latest, Mutex, poll};
     use super::*;
     use Refresh::{Discover, Known};
     use std::collections::BTreeSet;
@@ -172,6 +238,173 @@ mod tests {
 
         fn readings(&self) -> impl Iterator<Item = (&str, Option<f32>)> {
             self.0.iter().copied()
+        }
+    }
+
+    #[test]
+    fn an_outstanding_lookup_never_renews_a_reading_or_the_inventory() {
+        let mut discovery = Discovery::new();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let waiting = discovery.sample(Discover, || Some(rx));
+        let at = discovery.pending.as_ref().unwrap().0;
+        let mut latest = Latest {
+            apple: Some(Schedule::new(0)),
+            ..Latest::default()
+        };
+        latest.update(Discover, at, Duration::ZERO, waiting);
+        assert!(!latest.fresh(at));
+        let cold: Rows = &[("cpu", Some(36.))];
+        let hot: Rows = &[("cpu", Some(93.))];
+        tx.send(Some(Fake(cold, hot))).unwrap();
+        let read_at = at + Duration::from_secs(2);
+        latest.update(
+            Discover,
+            read_at,
+            INTERVAL,
+            discovery.sample(Discover, || panic!()),
+        );
+        assert!(latest.fresh(read_at + INTERVAL));
+        assert_eq!(latest.celsius, Some(93));
+        assert_eq!(latest.apple.as_ref().unwrap().last_good, Some(at));
+
+        let (_held, receiver) = mpsc::sync_channel(1);
+        latest.update(
+            Discover,
+            read_at + INTERVAL,
+            Duration::ZERO,
+            discovery.sample(Discover, || Some(receiver)),
+        );
+        // Polling the outstanding worker cannot queue a second lookup.
+        latest.update(
+            Discover,
+            read_at + FRESH_FOR,
+            Duration::ZERO,
+            discovery.sample(Discover, || panic!()),
+        );
+        assert!(!latest.fresh(read_at + FRESH_FOR));
+        let expiry = at + DISCOVER_EVERY;
+        latest.update(
+            Known,
+            expiry - INTERVAL,
+            Duration::ZERO,
+            discovery.sample(Known, || panic!()),
+        );
+        assert!(latest.fresh(expiry - INTERVAL));
+        assert!(!latest.fresh(expiry));
+    }
+
+    #[test]
+    fn polling_keeps_reading_the_active_sensors_during_a_slow_lookup() {
+        for expires in [false, true] {
+            let mut discovery = Discovery::new();
+            let mut state = Latest {
+                apple: Some(Schedule::new(0)),
+                ..Latest::default()
+            };
+            let cold: Rows = &[("cpu", Some(41.))];
+            let hot: Rows = &[("cpu", Some(96.))];
+            let last = Instant::now() - Duration::from_secs(28);
+            state.update(Discover, last, Duration::ZERO, Some(41));
+            discovery.sensors.read(Discover, || Some(Fake(cold, hot)));
+            let latest = Mutex::new(state);
+            let (send, receiver) = mpsc::sync_channel(1);
+            let mut receiver = Some(receiver);
+            let (_hold, stop) = mpsc::channel();
+            let mut discovered = None;
+            let mut sample = |at| {
+                poll(
+                    &mut discovered,
+                    &latest,
+                    &stop,
+                    &mut |kind| discovery.sample(kind, || Some(receiver.take().unwrap())),
+                    || at,
+                )
+                .unwrap();
+                let mut health = Health::pending();
+                latest.lock().unwrap().apply(&mut health, at);
+                health.temperature
+            };
+            let start = Instant::now();
+            assert_eq!(sample(start), Some(96));
+            assert_eq!(sample(start + INTERVAL), Some(96));
+            if expires {
+                // An unresolved scan blocks new readings once the inventory expires.
+                assert_eq!(sample(start + Duration::from_secs(2)), None);
+                send.send(Some(Fake(cold, cold))).unwrap();
+                assert_eq!(sample(start + Duration::from_secs(3)), Some(41));
+            } else {
+                send.send(Some(Fake(cold, cold))).unwrap();
+                // Never erase a simultaneous hot reading from the active sensor.
+                assert_eq!(sample(start + INTERVAL * 2), Some(96));
+                assert_eq!(sample(start + INTERVAL * 3), Some(41));
+            }
+        }
+    }
+
+    #[test]
+    fn discarded_or_late_measurements_cannot_confirm_new_handles() {
+        let cold: Rows = &[("cpu", Some(41.)), ("gpu", Some(43.))];
+        let hot: Rows = &[("cpu", Some(94.)), ("gpu", Some(45.))];
+        let missing: Rows = &[("cpu", Some(41.))];
+        for (staged, current, age, latency, expected) in [
+            (hot, cold, INTERVAL, Duration::ZERO, Some(94)),
+            (cold, hot, INTERVAL, Duration::ZERO, Some(94)),
+            (hot, missing, INTERVAL, Duration::ZERO, None),
+            (cold, cold, INTERVAL, DEADLINE, None),
+            (cold, cold, DISCOVER_EVERY, Duration::ZERO, None),
+            (cold, cold, DISCOVER_EVERY - INTERVAL, INTERVAL, None),
+        ] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let mut discovery = Discovery::new();
+            discovery.sample(Discover, || Some(rx));
+            let at = discovery.pending.as_ref().unwrap().0;
+            tx.send(Some(Fake(staged, current))).unwrap();
+            let mut state = Latest {
+                apple: Some(Schedule::new(0)),
+                ..Latest::default()
+            };
+            state.update(
+                Discover,
+                at + age,
+                latency,
+                discovery.sample(Discover, || panic!()),
+            );
+            assert_eq!(state.fresh(at + age + latency), expected.is_some());
+            assert_eq!(state.celsius, expected);
+            assert!(discovery.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn unavailable_lookup_blocks_without_losing_previous_sensor_requirements() {
+        let mut discovery = Discovery::<Fake>::new();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut state = Latest {
+            apple: Some(Schedule::new(0)),
+            ..Latest::default()
+        };
+        let full: Rows = &[("cpu", Some(42.)), ("gpu", Some(84.))];
+        let partial: Rows = &[("cpu", Some(42.))];
+        discovery.sample(Discover, || Some(rx));
+        tx.send(Some(Fake(full, full))).unwrap();
+        let read = |state: &mut Latest, observation| {
+            state.update(Discover, Instant::now(), Duration::ZERO, observation);
+        };
+        read(&mut state, discovery.sample(Discover, || panic!()));
+        assert_eq!(state.celsius, Some(84));
+        read(&mut state, discovery.sample(Discover, || None));
+        assert!(!state.fresh(Instant::now()));
+        for response in [None, Some(None), Some(Some(Fake(partial, partial)))] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            discovery.sample(Discover, || Some(rx));
+            if let Some(result) = response {
+                tx.send(result).unwrap();
+            }
+            drop(tx);
+            read(&mut state, discovery.sample(Discover, || panic!()));
+            assert!(discovery.pending.is_none());
+            assert!(!state.fresh(Instant::now()));
+            assert_eq!(state.celsius, None);
         }
     }
 

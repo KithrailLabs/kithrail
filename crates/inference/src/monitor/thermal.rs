@@ -13,6 +13,22 @@ const DEADLINE: Duration = Duration::from_millis(700);
 // coordinator tick within the two-second dispatch stop target.
 const FRESH_FOR: Duration = Duration::from_millis(1100);
 
+enum Observation {
+    Reading(Option<i16>),
+    // Enumeration cannot report a temperature or prolong a previous reading.
+    Enumerating,
+    Refreshed {
+        inventory_at: Instant,
+        value: Option<i16>,
+    },
+}
+
+impl From<Option<i16>> for Observation {
+    fn from(value: Option<i16>) -> Self {
+        Self::Reading(value)
+    }
+}
+
 #[derive(Default)]
 struct Latest {
     start: Option<Instant>,
@@ -29,13 +45,32 @@ impl Latest {
             && self.apple.as_ref().is_none_or(|s| s.confirmed(now))
     }
 
-    fn update(&mut self, kind: Refresh, start: Instant, elapsed: Duration, celsius: Option<i16>) {
+    fn update(
+        &mut self,
+        kind: Refresh,
+        start: Instant,
+        elapsed: Duration,
+        sample: impl Into<Observation>,
+    ) {
+        let (celsius, inventory_at) = match sample.into() {
+            Observation::Enumerating => return,
+            Observation::Reading(value) => (value, start),
+            Observation::Refreshed {
+                inventory_at,
+                value,
+            } => (value, inventory_at),
+        };
         self.detected |= celsius.is_some();
         if let Some(schedule) = &mut self.apple {
             // IOHID cannot distinguish a failed service lookup from an
             // empty machine. Require an actual timely temperature here.
-            let usable = elapsed < DEADLINE && celsius.is_some();
-            schedule.observe(kind, start, elapsed, usable);
+            // Age the inventory from the request, even when the worker was
+            // delayed. The value comes from a separate, timed hardware read.
+            let age = start.checked_duration_since(inventory_at);
+            let total = age.unwrap_or_default().saturating_add(elapsed);
+            let usable =
+                age.is_some() && total < DISCOVER_EVERY && elapsed < DEADLINE && celsius.is_some();
+            schedule.observe(kind, inventory_at.min(start), total, usable);
             self.start = usable.then_some(start);
             self.celsius = celsius.filter(|_| usable);
             return;
@@ -66,11 +101,11 @@ enum Refresh {
 /// A timely inventory scan can still outlast the previous reading's remaining
 /// freshness (500 ms + 699 ms). Refresh known handles just before that scan.
 /// Publish each observation independently, with no lock held during I/O.
-fn poll(
+fn poll<R: Into<Observation>>(
     discovered: &mut Option<Instant>,
     latest: &Mutex<Latest>,
     stop: &mpsc::Receiver<()>,
-    sample: &mut impl FnMut(Refresh) -> Option<i16>,
+    sample: &mut impl FnMut(Refresh) -> R,
     now: impl Fn() -> Instant,
 ) -> Option<Duration> {
     let tick = now();
@@ -91,12 +126,22 @@ fn poll(
     };
     let mut read = |kind| {
         let start = now();
-        let reading = sample(kind);
+        let mut reading = sample(kind).into();
         let end = now();
-        latest
-            .lock()
-            .ok()?
-            .update(kind, start, end.checked_duration_since(start)?, reading);
+        let mut state = latest.lock().ok()?;
+        // The coordinator may not run between the two reads. Preserve a
+        // hotter active sensor on the handover tick. Missing or late new
+        // measurements must still close the gate.
+        if refresh_known
+            && kind == Refresh::Discover
+            && let Some(active) = state.celsius
+            && let Observation::Refreshed {
+                value: Some(value), ..
+            } = &mut reading
+        {
+            *value = (*value).max(active);
+        }
+        state.update(kind, start, end.checked_duration_since(start)?, reading);
         Some(end)
     };
     if refresh_known {
@@ -186,10 +231,11 @@ impl Probe {
         Self::start_with(None, open)
     }
 
-    fn start_with<F, S>(apple: Option<apple::Schedule>, open: F) -> Self
+    fn start_with<F, S, R>(apple: Option<apple::Schedule>, open: F) -> Self
     where
         F: FnOnce() -> Option<S> + Send + 'static,
-        S: FnMut(Refresh) -> Option<i16> + 'static,
+        S: FnMut(Refresh) -> R + 'static,
+        R: Into<Observation>,
     {
         let stagger = apple.as_ref().map(|s| s.initial_delay());
         let latest = Arc::new(Mutex::new(Latest {

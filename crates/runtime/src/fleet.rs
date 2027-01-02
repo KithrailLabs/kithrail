@@ -5,6 +5,44 @@ use kithrail_fleet::{Agent, Device as Station, Fleet, Kind::Computer, projection
 
 const KEY: &str = "private-workforce/v1";
 
+// Only attribute a vote actually reflected in this project's projection.
+// The event, not its free-form summary or the candidate creation time, owns
+// the timestamp. A rejection is activity too. No decision leaves this node.
+pub(super) fn local_review<'a>(
+    view: &View,
+    node: &str,
+    record: &'a kithrail_identity::Record,
+    hash: &str,
+    now: u64,
+) -> Option<&'a str> {
+    let event = &record.value;
+    let Action::Review {
+        candidate,
+        reviewer,
+        approve,
+        blocking,
+        ..
+    } = &event.action
+    else {
+        return None;
+    };
+    let change = view.candidates.get(candidate)?;
+    let vote = change.reviews.get(reviewer)?;
+    (event.author == node
+        && event.project == view.project
+        && event.epoch == view.epoch
+        && (1..=now).contains(&event.time)
+        && !view.conflicts.contains_key(hash)
+        && view.agents.get(reviewer)?.node == node
+        && change.epoch == view.epoch
+        && !change.authors.contains(reviewer)
+        && vote.reviewer == *reviewer
+        && vote.approve == *approve
+        && vote.blocking == *blocking
+        && record.verify("event", node).is_ok())
+    .then_some(reviewer.as_str())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "action", rename_all = "snake_case")]
 pub enum FleetRequest {
@@ -72,7 +110,7 @@ impl Runtime {
     // Dashboard collection may access other stores. Do not hold reward_gate
     // while reading it. Re-read consent after this potentially slow work.
     fn fleet_agents(&self) -> Result<Vec<Agent>> {
-        let first = self.dashboard(None)?;
+        let first = self.fleet_dashboard(None)?;
         let projects = first["projects"]
             .as_array()
             .context("Project list unavailable.")?
@@ -84,7 +122,7 @@ impl Runtime {
         let mut snapshots = vec![first];
         for p in projects {
             ensure!(!self.stop.is_cancelled(), "Node stopping.");
-            let selected = self.dashboard(Some(&p))?;
+            let selected = self.fleet_dashboard(Some(&p))?;
             ensure!(
                 selected["view"]["project"] == p,
                 "Project access changed. Refresh the workforce."

@@ -9,6 +9,87 @@ enum Change {
     Voted,
 }
 
+#[test]
+fn fleet_review_time_comes_only_from_a_signed_local_vote() -> Result<()> {
+    for approve in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let (db, p, task, author) = fixture(dir.path(), false)?;
+        let candidate = submit_boarding(&db, &p, &task, &author)?;
+        let mut binding = local(&p, &["review"]);
+        binding.model = "qwen3-1.7b-q8".into();
+        if let Endpoint::Local { worker } = &mut binding.endpoint {
+            worker.model.clone_from(&binding.model);
+        }
+        let reviewer = profile(&db, &p, &binding)?;
+        let view = db.view(&p)?;
+        let artifact = &view.candidates[&candidate].artifact;
+        let check = test_report(&db, &view, artifact, "110", None)?;
+        let rerun = test_report(&db, &view, artifact, "110", Some(&reviewer))?;
+        db.append(
+            &p,
+            Action::Validate {
+                candidate: candidate.clone(),
+                checks: vec![check],
+            },
+        )?;
+        let vote = db.append(
+            &p,
+            Action::Review {
+                candidate,
+                reviewer: reviewer.clone(),
+                approve,
+                blocking: !approve,
+                evidence: "The independent run measured 110, below the required ceiling of 120."
+                    .into(),
+                suggestion: None,
+                reruns: vec![rerun],
+            },
+        )?;
+        let at = vote.value.time;
+        let node = db.identity().id();
+        let hash = vote.hash();
+        let mut after = db.view(&p)?;
+        let review = crate::fleet::local_review;
+        assert_eq!(
+            review(&after, &node, &vote, &hash, at),
+            Some(reviewer.as_str())
+        );
+        assert!(review(&view, &node, &vote, &hash, at).is_none());
+        assert!(review(&after, &author, &vote, &hash, at).is_none());
+        assert!(review(&after, &node, &vote, &hash, at - 1).is_none());
+        let mut changed = vote.clone();
+        changed.value.time -= 1;
+        assert!(review(&after, &node, &changed, &changed.hash(), at).is_none());
+        after.conflicts.insert(hash.clone(), "Rejected".into());
+        assert!(review(&after, &node, &vote, &hash, at).is_none());
+
+        // No wallet, network or provider is involved. Only the internal
+        // projection sees the index, even after reloading the signed vote.
+        db.rebuild(&p)?;
+        let rt = Runtime::new(db, dir.path().into(), None)?;
+        rt.state.lock().settings = Settings {
+            projects: Map::from([(p.clone(), Assignment::new(view.spec))]),
+            bindings: Map::from([(binding.id.clone(), binding)]),
+            contribution: enabled(),
+            ..Default::default()
+        };
+        assert!(rt.dashboard(Some(&p))?.get("fleet_review_times").is_none());
+        let private = rt.fleet_dashboard(Some(&p))?;
+        assert_eq!(private["fleet_review_times"], json!({(reviewer):at}));
+        let rows =
+            kithrail_fleet::projection::project(&[private], now()).map_err(anyhow::Error::msg)?;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.updated_at, Some(at));
+        assert!(matches!(
+            row.state,
+            kithrail_fleet::Phase::Idle | kithrail_fleet::Phase::Blocked
+        ));
+        assert!(row.project.is_none() && row.done.is_none() && row.total.is_none());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn superseded_review_keeps_history_but_cannot_be_retried() -> Result<()> {
     check_retry(Change::Steered).await?;

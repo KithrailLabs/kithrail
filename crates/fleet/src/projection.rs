@@ -505,7 +505,18 @@ impl<'a> Project<'a> {
             } else {
                 Phase::Idle
             };
-            let Some(&(at, a)) = self.history.get(id) else {
+            // A short review may have finished between reports. The runtime
+            // supplies only the local reviewer's authenticated event time.
+            // Do not reuse a previous author's task, count a vote as a task
+            // completion, or report a live reviewer without a current job.
+            let authored = self.history.get(id).copied();
+            if let Some(reviewed) = self.recorded(&self.status["fleet_review_times"][id])
+                && authored.is_none_or(|(at, _)| reviewed > at)
+            {
+                row.updated_at = Some(reviewed);
+                return observed;
+            }
+            let Some((at, a)) = authored else {
                 return observed;
             };
             row.updated_at = Some(at);
@@ -934,6 +945,72 @@ mod tests {
         );
         s["view"]["tasks"]["task"]["accepted"] = json!("alternative");
         assert_eq!(one(&s, 1000).state, Phase::Idle);
+    }
+
+    #[test]
+    fn fleet_review_time_survives_between_polls_without_attributing_work() {
+        let mut s = snapshot(PROJECT);
+        // Neither a summary nor another reviewer's timestamp names this
+        // worker. Future and malformed times do not count either.
+        s["history"] = json!([{"summary":"Review recorded · Private title","time":999}]);
+        s["fleet_review_times"] = json!({(OTHER):999});
+        let untouched = one(&s, 1000);
+        assert_eq!(untouched.updated_at, None);
+        for at in [json!(0), json!(1001), json!("992")] {
+            s["fleet_review_times"][AGENT] = at;
+            assert_eq!(one(&s, 1001), untouched);
+        }
+        s["fleet_review_times"][AGENT] = json!(992);
+        let reviewed = one(&s, 1000);
+        assert_eq!(reviewed.state, Phase::Idle);
+        assert_eq!(reviewed.updated_at, Some(992));
+        assert!(reviewed.project.is_none() && reviewed.done.is_none() && reviewed.total.is_none());
+        s["time"] = json!(1002);
+        assert_eq!(one(&s, 1002), reviewed);
+        assert_eq!(one(&s, 1017).updated_at, None);
+        for (path, replacement, expected) in [
+            ("/view/paused", json!(true), Phase::Paused),
+            ("/contribution/enabled", json!(false), Phase::Paused),
+            (
+                "/contribution/provider_slots/local",
+                json!(0),
+                Phase::Paused,
+            ),
+            ("/projects/0/pending", json!(1), Phase::Unknown),
+            ("/enrolled", json!(false), Phase::Blocked),
+        ] {
+            let mut changed = s.clone();
+            *changed.pointer_mut(path).unwrap() = replacement;
+            let row = one(&changed, 1002);
+            assert_eq!((row.state, row.updated_at), (expected, None), "{path}");
+        }
+    }
+
+    #[test]
+    fn fleet_review_time_only_replaces_older_authored_activity() {
+        let mut work = live();
+        let working = one(&work, 1000);
+        work["fleet_review_times"] = json!({(AGENT):992});
+        assert_eq!(one(&work, 1000), working);
+        work["jobs"] = json!([]);
+        let orphan = one(&work, 1000);
+        assert_eq!((orphan.state, orphan.updated_at), (Phase::Unknown, None));
+        work["view"]["attempts"]["attempt"]["result"] = json!("result");
+        work["view"]["candidates"] = json!({"result":candidate()});
+        work["states"]["task"] = json!("completed");
+        work["view"]["tasks"]["task"]["accepted"] = json!("result");
+        let recent = one(&work, 1000);
+        assert_eq!((recent.state, recent.updated_at), (Phase::Idle, Some(992)));
+        assert!(recent.project.is_none() && recent.done.is_none() && recent.total.is_none());
+        let mut other = snapshot("other-project");
+        other["fleet_review_times"] = work["fleet_review_times"].take();
+        both_orders(&work, &other, 1000, &recent);
+        work["view"]["candidates"]["result"]["created"] = json!(998);
+        let done = one(&work, 1000);
+        assert_eq!((done.state, done.updated_at), (Phase::Completed, Some(998)));
+        both_orders(&work, &other, 1000, &done);
+        work["fleet_review_times"] = other["fleet_review_times"].clone();
+        assert_eq!(one(&work, 1000), done);
     }
 
     #[test]

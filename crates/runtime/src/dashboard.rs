@@ -155,6 +155,21 @@ impl Runtime {
         selected: Option<&str>,
         focus: Option<&str>,
     ) -> Result<Value> {
+        self.dashboard_snapshot(selected, focus, false)
+    }
+
+    // The additional timestamps are local input to the workforce projection.
+    // They are never included in a dashboard response or synchronized view.
+    pub(crate) fn fleet_dashboard(&self, selected: Option<&str>) -> Result<Value> {
+        self.dashboard_snapshot(selected, None, true)
+    }
+
+    fn dashboard_snapshot(
+        &self,
+        selected: Option<&str>,
+        focus: Option<&str>,
+        workforce: bool,
+    ) -> Result<Value> {
         ensure!(
             focus.is_none_or(|s| s.len() <= 512),
             "invalid task or candidate ID"
@@ -333,6 +348,7 @@ impl Runtime {
         let project_focus = allocation_preview.report(&node, allocation, last_focus);
         links.retain(|key, _| visible_links.contains(key));
         let mut history = vec![];
+        let mut reviewed_at = Map::<u64>::new();
         let mut states = Map::new();
         let mut active_attempts = Map::new();
         let mut preferred_candidates = Map::new();
@@ -385,6 +401,15 @@ impl Runtime {
             if self.db.pending(&v.project)? == 0 {
                 for record in self.db.recent_bounded(&v.project, 80, 1024 * 1024)? {
                     let hash = record.hash();
+                    // Reuse this bounded read. A short review can start and
+                    // finish entirely between two workforce observations.
+                    if workforce
+                        && let Some(reviewer) =
+                            crate::fleet::local_review(v, &node, &record, &hash, projected_at)
+                    {
+                        let last = reviewed_at.entry(reviewer.to_owned()).or_default();
+                        *last = (*last).max(record.value.time);
+                    }
                     if let Some(row) = HistoryRow::from_event(v, record.value, hash) {
                         history.push(row);
                     }
@@ -1111,6 +1136,9 @@ impl Runtime {
             unreachable!()
         };
         dashboard.as_object_mut().unwrap().extend(fields);
+        if !reviewed_at.is_empty() {
+            dashboard["fleet_review_times"] = json!(reviewed_at);
+        }
         Ok(dashboard)
     }
     pub fn contribution(

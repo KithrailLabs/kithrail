@@ -43,7 +43,17 @@ The tests compare the exact output bits, the original lane assignments at every 
 
 ### Check Linux guest isolation
 
-On pushes to this repository, the standard GitHub-hosted Linux x86-64 job checks for `/dev/kvm`. Read the step summary for this result. GitHub treats [nested virtualization as experimental](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners). A runner without KVM reports that it did not exercise a guest. A failed launch on a runner with KVM fails the job.
+On pushes to this repository, the standard GitHub-hosted Linux x86-64 job checks for `/dev/kvm`. GitHub treats [nested virtualization as experimental](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners). The other four jobs do not boot a guest. macOS and Linux ARM64 compile the launcher and run ordinary tests. Check a signed Apple guest separately.
+
+Open the Linux x86-64 job summary and download the artifact named `kvm-<commit>-<run ID>-<attempt>` within 30 days. Its only file is `receipt.json`, at most 4 KiB. Match the repository, full commit, ref, run ID and attempt against the Actions run. Compare `sha256sum receipt.json` with the receipt digest in the summary. The [receipt writer](../scripts/hosted_kvm_receipt.py) checks the expected test groups in order. It records each group only after its tests pass and the host verifies a free slot and empty workspace. The cleanup times measure those checks in milliseconds. Guest output and machine paths stay out of the receipt.
+
+| Receipt status | Meaning |
+| --- | --- |
+| `passed` | The Firecracker step succeeded and every expected group completed. Expect six groups on `main` and ten on `ci/native-builds`. |
+| `skipped` | The runner lacked KVM. The guest step shows as skipped and the build can still be green. |
+| `failed` | The guest step failed or the evidence was incomplete or inconsistent. A partial list records progress only. The workflow attempts to retain this receipt even on failure. |
+
+Treat a missing or mismatched receipt as unverified. A cancellation, an earlier build failure or an upload failure can leave no artifact. This record documents a hosted test of one commit. Physical host qualification, installed package recovery and independent review remain separate.
 
 The [hosted check](../scripts/check_hosted_kvm.sh) builds the musl guest, verifies the pinned Alpine images and checks both the release archive and individual binaries from [Firecracker 1.18.0](https://github.com/firecracker-microvm/firecracker/releases/tag/v1.18.0). It installs a single jail slot on the disposable runner. An unprivileged test process uses the regular socket service. The tests verify a private edit, host file and environment separation, loopback-only networking and a second boot with fresh storage. They use no project checkout inside the guest or provider credentials.
 
@@ -51,9 +61,9 @@ Two more guests [exercise interruption](../crates/isolation/tests/support/interr
 
 On `main` the runner builds a pinned tool image with `scripts/devkit.py --no-compiler --display`. It supplies Git, Bash, Make, Python and a private software display. The native build branch adds Rust 1.99.1, standard Godot 4.7.2 and Blender 5.1.2 using `--blender`. Neither image needs a project registry. The larger image is capped at 3,584 MiB. The runner stages the required test programs and clears its Cargo build directory before assembling that image.
 
-On `ci/native-builds`, **Rust checks passed** means a private guest compiled all six [Rust examples](../crates/runtime/src/benchmark/review.rs) and compared each output against an independent calculation. Three edits must pass and three must fail despite a successful exit and a misleading message. The guest runs fixed test inputs without model weights. [Model accuracy](verification.md#test-review-accuracy) is measured separately.
+On `ci/native-builds`, [`actual_development_tools`](../crates/isolation/tests/appliance.rs) checks loopback, local Git operations, Python, Make, a compiled C archive and an offline Cargo test. A separate private guest compiles all six [Rust examples](../crates/runtime/src/benchmark/review.rs) and compares each output against an independent calculation. Three edits must pass and three must fail despite a successful exit and a misleading message. The guest runs fixed test inputs without model weights. [Model accuracy](verification.md#test-review-accuracy) is measured separately.
 
-On `ci/native-builds`, look for **3D checks passed** in the Linux x86-64 summary. The first guest builds and displays Kithrail’s [sample shelter](../examples/station/README.md). A second guest also imports and re-exports it with Blender, checks its geometry and compares two Godot frames. The test reopens the returned PNG after the guest has shut down, verifies its digest, checks the workspace is empty and waits for the jail slot to become available. A green build with a **KVM unavailable** notice supplies no guest evidence.
+On `ci/native-builds`, look for `actual_graphics_diagnostic` and `actual_blender_diagnostic` in `completed_groups`. The first guest builds and displays Kithrail’s [sample shelter](../examples/station/README.md). A second guest also imports and re-exports it with Blender, checks its geometry and compares two Godot frames. The test reopens the returned PNG after the guest has shut down, verifies its digest, checks the workspace is empty and waits for the jail slot to become available.
 
 The [appliance tests](../crates/isolation/tests/appliance.rs) compare the guest's files with a pinned commit, leave an uncommitted change on the host and check that unrelated Git objects remain inaccessible. Two workspaces read the same immutable source on demand. The display test verifies actual pixels in a 1024 × 640 X11 session. A planted image file, a near match for a capture cue and a cue printed on the wrong output stream cannot substitute for the requested scene.
 

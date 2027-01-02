@@ -160,14 +160,44 @@ jobs:
         run: >-
           cargo test --locked --no-fail-fast --target ${{ matrix.target }} --workspace --test accounts
           --test contribution --test headless -- --test-threads=1
-      # The isolated local worker has its own lockfile. Release the application
-      # artifacts first so both builds fit the standard hosted runner.
-      - name: Test private Firecracker guests when the Linux runner provides KVM
+      - name: Check for KVM on the hosted Linux runner
+        id: kvm_probe
         if: >-
           matrix.target == 'x86_64-unknown-linux-gnu' && runner.environment == 'github-hosted' &&
           github.repository == 'KithrailLabs/kithrail' && github.event_name == 'push'
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m 700 "$RUNNER_TEMP/kithrail-kvm"
+          : > "$RUNNER_TEMP/kithrail-kvm/groups"
+          if [[ -e /dev/kvm || -L /dev/kvm ]]; then
+            echo 'present=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'present=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::KVM unavailable. No Firecracker tests ran.'
+          fi
+      - name: Test private Firecracker guests
+        id: kvm_guests
+        if: steps.kvm_probe.outputs.present == 'true'
         timeout-minutes: 15
         run: bash scripts/check_hosted_kvm.sh
+      - name: Record the Firecracker result
+        if: ${{ !cancelled() && steps.kvm_probe.outcome == 'success' }}
+        env:
+          KVM_PRESENT: ${{ steps.kvm_probe.outputs.present }}
+          KVM_OUTCOME: ${{ steps.kvm_guests.outcome }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -IB scripts/hosted_kvm_receipt.py
+      - name: Keep the Firecracker receipt
+        if: ${{ !cancelled() && steps.kvm_probe.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kvm-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kithrail-kvm/receipt.json
+          if-no-files-found: error
+          retention-days: 30
+      # The isolated local worker has its own lockfile. Release the application
+      # artifacts first so both builds fit the standard hosted runner.
       - name: Build and test the separate CPU inference worker
         if: runner.os != 'Windows'
         shell: bash

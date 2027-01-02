@@ -11,11 +11,12 @@ if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ||
 fi
 
 if [[ ! -c /dev/kvm ]]; then
-    echo "::notice::This hosted runner lacks /dev/kvm. No guest ran."
-    echo "**KVM unavailable** on this hosted runner. Only compilation and host tests ran." >> "$GITHUB_STEP_SUMMARY"
-    exit 0
+    echo "Expected a KVM character device after the runner check." >&2
+    exit 1
 fi
 [[ $(id -u) != 0 && -d /run/systemd/system && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+groups="$RUNNER_TEMP/kithrail-kvm/groups"
+[[ -f $groups && ! -L $groups && ! -s $groups ]]
 work=$(mktemp -d "$RUNNER_TEMP/kithrail-guest.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 export TMPDIR="$work"
@@ -104,13 +105,13 @@ trap 'finish' EXIT
 # The runner image, installed services and staging tree are discarded with
 # the VM. The guest should never see the host-only environment marker.
 check_guest() {
-    local binary=$1 started remaining
+    local binary=$1 started remaining elapsed
     shift
     sudo -n /usr/bin/setpriv --reuid="$(id -u)" --regid=kithrail --clear-groups --no-new-privs \
         /usr/bin/env -i PATH=/usr/bin:/bin HOME="$work" TMPDIR="$work" HOME_ACCESS_TOKEN=host-only-marker \
         KITHRAIL_VM=/usr/local/libexec/kithrail/kithrail-vm KITHRAIL_IMAGE=/var/lib/kithrail/image \
         "$binary" --ignored --exact "$@" --test-threads=1 --nocapture | tee "$work/results"
-    grep -Fq "test result: ok. $# passed; 0 failed" "$work/results"
+    grep -Eq "^test result: ok[.] $# passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;" "$work/results"
 
     # Check between clients. Starting a replacement before this check could
     # let the next launch clean up after the previous client and mask a leak.
@@ -122,7 +123,10 @@ check_guest() {
         echo "A temporary jail remained after guest shutdown." >&2
         return 1
     fi
-    echo "Checked for a free jail slot and empty workspace in $(( $(date +%s%3N) - started )) ms."
+    elapsed=$(( $(date +%s%3N) - started ))
+    echo "Checked for a free jail slot and empty workspace in $elapsed ms."
+    # Record only the exact filters and cleanup time, never guest output.
+    printf '%s %s\n' "$elapsed" "$*" >> "$groups"
 }
 
 check_guest "$tests" actual_private_guest actual_installation_diagnostic
@@ -134,13 +138,11 @@ check_guest "$tests" actual_private_guest
 # and an application that never draws the requested scene must both fail.
 check_guest "$tests" actual_pinned_provenance actual_copy_on_write_sources actual_private_display
 if [[ $GITHUB_REF == refs/heads/ci/native-builds ]]; then
+    check_guest "$tests" actual_development_tools
     check_guest "$runtime" tests::executable_rust_reviewer_challenge
-    echo "**Rust checks passed** on all six edits, including three known defects, inside Firecracker." >> "$GITHUB_STEP_SUMMARY"
     check_guest "$tests" actual_graphics_diagnostic
     check_guest "$tests" actual_blender_diagnostic
-    echo "**3D checks passed** with native Godot rendering and an independent Blender round trip inside Firecracker." >> "$GITHUB_STEP_SUMMARY"
 fi
 # Deterministic provider replies, actual encrypted loopback sync and protected
 # guest checks. No account or publication credentials enter these fixtures.
 check_guest "$runtime" tests::executable_reviewer_challenge tests::search::search_rejection_credit_handoff_and_recovery
-echo "**KVM passed** with private edits, interruption, scoped Git input, verified pixels and a five-peer correction." >> "$GITHUB_STEP_SUMMARY"

@@ -26,14 +26,26 @@ LOCK = Path(__file__).resolve().parents[1] / "packaging/devkit-lock.json"
 ALPINE = "https://dl-cdn.alpinelinux.org/alpine/v3.23"
 RUST = "1.99.1"
 USER_AGENT = "Kithrail-Devkit/1 (+https://github.com/KithrailLabs/kithrail)"
+BLENDER_PATH = "/release/Blender5.1/blender-5.1.2-linux-x64.tar.xz"
+BLENDER_SHA256 = "aaccb355f50183979b698bcce7467103a76261b5fa59f4972295842662a285fb"
+
+
+def public_mirrors(url, digest):
+    # Blender lists these distributors at https://projects.blender.org/infrastructure/mirror/wiki
+    # Limit alternate sources to the reviewed archive in packaging/game-lock.json.
+    if url == "https://download.blender.org" + BLENDER_PATH and digest == BLENDER_SHA256:
+        return ["https://mirrors.ocf.berkeley.edu/blender" + BLENDER_PATH,
+                "https://mirror.clarkson.edu/blender" + BLENDER_PATH]
+    return []
 
 
 def download(cache, url, path, digest, maximum):
     # Only the approved source and filename belong in a public log. A
     # redirect, response body or error reason may carry signed parameters.
-    source = f"{urllib.parse.urlsplit(url).hostname}/{path.name}"
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    mirrors = public_mirrors(url, digest)
     for attempt in range(3):
+        source = f"{urllib.parse.urlsplit(url).hostname}/{path.name}"
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         delay = 2 ** attempt
         try:
             with tempfile.TemporaryDirectory(dir=cache) as scratch:
@@ -50,6 +62,10 @@ def download(cache, url, path, digest, maximum):
             reason = f"HTTP {error.code}"
             retry = error.code in (408, 429, 500, 502, 503, 504)
             wait = (error.headers or {}).get("Retry-After")
+            if wait is None and error.code in (403, 404) and mirrors and attempt < 2:
+                print(f"{source} returned {reason}. Using an official Blender mirror.", flush=True)
+                url = mirrors.pop(0)
+                continue
             if wait is not None:
                 # Never retry sooner than requested. Let a future invocation
                 # handle a long or date-based delay.

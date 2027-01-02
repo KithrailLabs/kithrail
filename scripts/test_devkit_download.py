@@ -2,6 +2,7 @@
 import hashlib
 import http.client
 import io
+import json
 from pathlib import Path
 import ssl
 import tempfile
@@ -62,6 +63,49 @@ class GuestDownloads(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid cached package"):
             self.get()
         self.assertEqual(self.open.call_count, 3)
+
+    def test_only_locked_blender_package_has_public_mirrors(self):
+        entry = json.loads(devkit.LOCK.with_name("game-lock.json").read_text())["x86_64"]["blender"]
+        url, digest = entry["url"], entry["sha256"]
+        mirrors = devkit.public_mirrors(url, digest)
+        self.assertEqual(len(mirrors), 2)
+        self.assertEqual(devkit.public_mirrors(url, self.digest), [])
+        self.assertEqual(devkit.public_mirrors(url + ".other", digest), [])
+        for mirror in mirrors:
+            with self.assertRaisesRegex(ValueError, "Unapproved package source"):
+                devkit.get(self.cache, mirror, digest, 1024, False)
+        with self.assertRaisesRegex(ValueError, "Missing cached tool"):
+            devkit.get(self.cache, url, digest, 1024, True)
+        self.open.assert_not_called()
+
+    def test_blender_mirrors_reuse_the_same_limits_cache_and_attempt_budget(self):
+        self.url = "https://download.blender.org" + devkit.BLENDER_PATH
+        self.open.side_effect = [self.response(403), self.response(404), io.BytesIO(self.payload)]
+        with patch("devkit.BLENDER_SHA256", self.digest):
+            path = self.get()
+            self.assertEqual(path.read_bytes(), self.payload)
+            self.assertEqual(self.get(offline=True), path)
+        self.assertEqual([c.args[0].full_url for c in self.open.call_args_list], [
+            self.url, "https://mirrors.ocf.berkeley.edu/blender" + devkit.BLENDER_PATH,
+            "https://mirror.clarkson.edu/blender" + devkit.BLENDER_PATH])
+        self.sleep.assert_not_called()
+
+    def test_blender_does_not_switch_sources_after_wait_header_or_bad_data(self):
+        self.url = "https://download.blender.org" + devkit.BLENDER_PATH
+        for replies, kind, reason in [
+            ([self.response(403, "1")], RuntimeError, "HTTP 403"),
+            ([self.response(403), io.BytesIO(b"wrong")], ValueError, "Hash mismatch"),
+            ([self.response(404), io.BytesIO(self.payload + b"!")], ValueError, "exceeds limit"),
+            ([self.response(403), self.response(403), self.response(403)], RuntimeError, "HTTP 403"),
+        ]:
+            with self.subTest(reason=reason), patch("devkit.BLENDER_SHA256", self.digest):
+                self.open.reset_mock()
+                self.open.side_effect = replies
+                with self.assertRaisesRegex(kind, reason):
+                    self.get()
+                self.assertEqual(self.open.call_count, len(replies))
+                self.assertEqual(list(self.cache.iterdir()), [])
+                self.sleep.assert_not_called()
 
     def test_truncated_transfers_and_timeouts_are_bounded(self):
         self.open.side_effect = [

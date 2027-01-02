@@ -6,6 +6,20 @@ use super::*;
 const READ_ONLY: &str = include_str!("../../../examples/kithrail.json");
 const PROPOSAL: &str = include_str!("../../../examples/kithrail-regression.json");
 const OBJECTIVE: &str = include_str!("../../../examples/kithrail-regression.txt");
+const WORKSPACE_RUNNER: &str = include_str!("self_project/check.py");
+const PRIORITY_CONTRACT: &str = include_str!("self_project/priority_contract.rs");
+
+/// Both development commands print a verification message on success.
+/// A custom check can use the same name and print a measurement instead.
+pub fn text_only_workspace_check(check: &Check) -> bool {
+    let args = match check.argv.as_slice() {
+        [args @ .., mode] if mode == "runtime" => args,
+        args => args,
+    };
+    args.iter()
+        .map(String::as_str)
+        .eq(["python3", "-B", "-c", WORKSPACE_RUNNER, PRIORITY_CONTRACT])
+}
 
 pub fn kithrail_template(proposal: bool) -> Result<ProjectSpec> {
     let spec: ProjectSpec = serde_json::from_str(if proposal { PROPOSAL } else { READ_ONLY })?;
@@ -124,9 +138,9 @@ pub(crate) fn development() -> Result<ProjectSpec> {
     spec.guest_requirements.transfer_mib = 192;
     spec.guest_requirements.seconds = 1200;
     let argv = &mut spec.checks[0].argv;
-    argv[3] = include_str!("self_project/check.py").into();
+    argv[3] = WORKSPACE_RUNNER.into();
     // Pin the acceptance test to this installation, independently of the checkout.
-    argv.push(include_str!("self_project/priority_contract.rs").into());
+    argv.push(PRIORITY_CONTRACT.into());
     Ok(spec)
 }
 

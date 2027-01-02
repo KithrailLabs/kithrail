@@ -1008,6 +1008,7 @@ try{
     const read=()=>rpc({op:'status',project});
     const imported=await read();
     assert(!imported.sealed_example);
+    assert.equal(imported.text_only_checks,undefined);
     await rpc({op:'objective',project,title:Object.values(original.view.objectives)[0].title,
       goal:{expected:imported.spec_hash,persistent:true,target:null}});
     await page.locator('.project-tile').filter({hasText:nameOfProject}).click();
@@ -1326,6 +1327,47 @@ try{
     assert.equal(documented.view.objectives[key].title,title);
     assert(!documented.view.goals?.[key] && !documented.goal_status[key]);
     assert(!documented.contribution.enabled && !documented.jobs.length);
+
+    // Keep the development presets' text verifier, including under a new
+    // name. A separate one-number check can still use the name "workspace".
+    for(const preset of ['kithrail_development','kithrail_runtime']){
+      const spec=await rpc({op:'local_template',preset});
+      spec.repos[0].revision='a'.repeat(40);
+      const mixed=preset==='kithrail_runtime';
+      if(mixed){
+        spec.checks[0].name='verify';
+        spec.checks.push({...spec.checks[0],name:'workspace',argv:['python3','-B','-c','print(12)']});
+      }
+      const {project}=await rpc({op:'create',spec});
+      const state=await rpc({op:'status',project});
+      const check=spec.checks[0].name;
+      assert.deepEqual(state.text_only_checks,[check]);
+      await assert.rejects(rpc({op:'objective',project,title:'Count priority decisions.',
+        goal:{expected:state.spec_hash,persistent:true,target:{check,comparison:'at_most',value:'12'}}}),
+        /workspace check reports text/);
+      await navigate('Projects');
+      await page.locator('.project-tile').filter({hasText:spec.name}).click();
+      await page.getByRole('heading',{name:spec.name,level:2,exact:true}).waitFor();
+      await navigate('Organization');
+      await click('New objective');
+      await dialog().getByText(/workspace check reports text/).waitFor();
+      assert(await persistent.isChecked());
+      await field('Desired outcome','Preserve scheduler priority.');
+      if(mixed){
+        assert.deepEqual(await select.locator('option').evaluateAll(rows=>rows.map(o=>o.value)),['','workspace']);
+        await select.selectOption('workspace');
+        await threshold.fill('12');
+      }else{
+        assert.equal(await select.count(),0);
+      }
+      await save('Submit objective');
+      const after=await rpc({op:'status',project});
+      assert.equal(Object.keys(after.view.objectives).length,1);
+      const [saved]=Object.values(after.view.goals);
+      assert(saved.persistent);
+      assert.equal(saved.target?.check,mixed?'workspace':undefined);
+      assert(!after.contribution.enabled && !after.jobs.length);
+    }
     console.log('PASS persistent objectives, task board, signed numeric thresholds, clean opt-out and revisions');
   }
   async function connectProjects(){

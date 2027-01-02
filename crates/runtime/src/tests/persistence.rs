@@ -474,6 +474,61 @@ async fn goal_edit_requires_a_current_check_and_explicit_removal() -> Result<()>
         cleared.state(&cleared.tasks[&parallel], now()),
         State::Superseded
     );
+    workspace_goal_recovery(&rt, &db).await
+}
+
+async fn workspace_goal_recovery(rt: &Arc<Runtime>, db: &Store) -> Result<()> {
+    use kithrail_project::Preset;
+    for preset in [Preset::KithrailDevelopment, Preset::KithrailRuntime] {
+        let mut spec = preset.spec()?;
+        spec.repos[0].revision = "a".repeat(40);
+        assert!(numeric(&spec).resolve(&spec).is_err());
+        let mut custom = spec.clone();
+        custom.checks[0].argv = ["python3", "-B", "-c", "print(12)"]
+            .map(String::from)
+            .into();
+        custom.require_pinned()?;
+        assert!(numeric(&custom).resolve(&custom)?.unwrap().target.is_some());
+
+        // Reproduce an earlier signed goal without passing through new admission.
+        let project = db.create(spec.clone())?;
+        let legacy = Goal {
+            persistent: true,
+            target: Some(Target {
+                check: spec.checks[0].name.clone(),
+                recipe: digest(&spec.checks[0]),
+                comparison: Comparison::AtMost,
+                value: "120".into(),
+            }),
+        };
+        db.append(
+            &project,
+            goals::objective(
+                "legacy".into(),
+                1,
+                REQUEST.into(),
+                Priority::Directed,
+                Some(legacy.clone()),
+            ),
+        )?;
+        let revise = |goal| Control::Steer {
+            project: project.clone(),
+            objective: "legacy".into(),
+            revision: 1,
+            title: "Preserve scheduler priority.".into(),
+            goal,
+        };
+        assert!(rt.control(revise(None)).await.is_err());
+        assert!(rt.control(revise(Some(numeric(&spec)))).await.is_err());
+        assert_eq!(db.view(&project)?.goals["legacy"], legacy);
+        let mut continuation = numeric(&spec);
+        continuation.target = None;
+        rt.control(revise(Some(continuation))).await?;
+        let recovered = db.view(&project)?;
+        assert_eq!(recovered.objectives["legacy"].revision, 2);
+        assert!(recovered.goals["legacy"].persistent);
+        assert!(recovered.goals["legacy"].target.is_none());
+    }
     Ok(())
 }
 

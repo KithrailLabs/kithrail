@@ -426,6 +426,7 @@ export interface Snapshot {
   intake?:IntakeStatus|null;
   maintenance?:MaintenanceStatus|null;
   goal_status?:MapOf<GoalStatus>;
+  text_only_checks?:string[];
   cancelled_dependencies?:string[];
   subscription_holds?:{planning:MapOf<SubscriptionHold>;introductions:MapOf<SubscriptionHold>};
   resumptions?:MapOf<{attempt:string;used:number;limit:number;correction:boolean;next_step:string|null}>;

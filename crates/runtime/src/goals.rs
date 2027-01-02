@@ -75,6 +75,26 @@ pub struct MeasurementInput {
     pub value: String,
 }
 
+pub(super) fn text_only_checks(spec: &ProjectSpec) -> impl Iterator<Item = &Id> {
+    spec.checks
+        .iter()
+        .filter(|check| kithrail_project::text_only_workspace_check(check))
+        .map(|check| &check.name)
+}
+
+/// Apply local recipe knowledge to new requests and revisions only. Older
+/// signed goals must still replay so the owner can revise their targets.
+pub(super) fn check_admission(goal: &Goal, spec: &ProjectSpec) -> Result<()> {
+    goal.check(spec)?;
+    if let Some(target) = &goal.target {
+        ensure!(
+            !text_only_checks(spec).any(|name| name == &target.check),
+            "The built-in workspace check reports text. Remove the numeric target or choose a check that prints one number."
+        );
+    }
+    Ok(())
+}
+
 impl GoalInput {
     pub(crate) fn resolve(self, spec: &ProjectSpec) -> Result<Option<Goal>> {
         ensure!(
@@ -103,7 +123,7 @@ impl GoalInput {
             persistent: self.persistent,
             target,
         };
-        goal.check(spec)?;
+        check_admission(&goal, spec)?;
         Ok(Some(goal))
     }
 }

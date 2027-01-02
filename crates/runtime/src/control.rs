@@ -1388,11 +1388,14 @@ impl Runtime {
                 let o = v.objectives.get(&objective).context("unknown objective")?;
                 let policy = match goal {
                     Some(input) => input.resolve(&v.spec)?,
-                    None => v.goals.get(&objective).cloned(),
+                    None => {
+                        let current = v.goals.get(&objective);
+                        if let Some(g) = current {
+                            goals::check_admission(g, &v.spec)?;
+                        }
+                        current.cloned()
+                    }
                 };
-                if let Some(g) = &policy {
-                    g.check(&v.spec)?;
-                }
                 ensure!(
                     o.revision == revision,
                     "objective changed. Reopen its current revision before editing"

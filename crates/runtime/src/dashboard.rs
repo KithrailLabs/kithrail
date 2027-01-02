@@ -1117,6 +1117,10 @@ impl Runtime {
         dashboard["subscription_holds"] = json!(subscription_holds);
         dashboard["resumptions"] = json!(resumptions);
         if let Some(v) = &selected_view {
+            let text_only: Vec<_> = goals::text_only_checks(&v.spec).collect();
+            if !text_only.is_empty() {
+                dashboard["text_only_checks"] = json!(text_only);
+            }
             let affected = goals::cancelled_dependencies(
                 v.tasks
                     .values()

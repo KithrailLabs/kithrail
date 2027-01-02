@@ -39,7 +39,7 @@ pub use bundle::*;
 pub use example::{
     SAMPLE_TITLE, example, example_basis, example_bundle, example_bundle_for, team_example,
 };
-pub use self_project::{kithrail_template, suggested_objective};
+pub use self_project::{kithrail_template, suggested_objective, text_only_workspace_check};
 
 pub const MAX_BODY: usize = 16 * 1024 * 1024;
 pub const MAX_FILE: u64 = 128 * 1024 * 1024;

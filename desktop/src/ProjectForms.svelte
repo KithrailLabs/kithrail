@@ -38,7 +38,8 @@
   // Omitting the goal on a revision would preserve the unusable policy.
   const detachedGoal=view?.spec.repos.length===0?originalGoal:undefined;
   let removeGoal=$state(false);
-  const goalChecks=view?.spec.checks.filter(c=>!c.visual && c.expected_stdout==null)??[];
+  const textOnlyChecks=untrack(()=>ws.data?.text_only_checks??[]);
+  const goalChecks=view?.spec.checks.filter(c=>!c.visual && c.expected_stdout==null && !textOnlyChecks.includes(c.name))??[];
   let persistent=$state(originalGoal?.persistent??kind==='objective');
   let goalCheck=$state(originalGoal?.target?.check??'');
   let goalComparison=$state(originalGoal?.target?.comparison??'at_most');
@@ -466,6 +467,9 @@
       <fieldset class="goal-setup" disabled={ws.working}>
         <label class="check"><input type="checkbox" bind:checked={persistent}/>Continue from saved drafts</label>
         <small>An agent can leave new edits and a next step for another attempt. Each task has three attempts per round, including continuations. Provider limits and budgets still apply.</small>
+        {#if textOnlyChecks.length}
+          <small>The built-in workspace check reports text. It still runs during validation but cannot measure a numeric target.</small>
+        {/if}
         {#if goalChecks.length||originalGoal?.target}
           <label>Measure the combined result
             <select bind:value={goalCheck}>

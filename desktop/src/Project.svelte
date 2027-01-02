@@ -10,7 +10,7 @@
   import Publication from './Publication.svelte';
   import ProviderTrial from './ProviderTrial.svelte';
   import GuestGaps from './GuestGaps.svelte';
-  import {guestSetup} from './registry';
+  import {baselineHold, guestSetup} from './registry';
   let {ws}:Desk=$props();
   let d=$derived(ws.data!);
   let view=$derived(ws.view);
@@ -183,15 +183,26 @@
             {/each}
           {/if}
           <p>Run the required checks on the pinned commits in a private VM. Logs stay on this computer.</p>
+          {@const hold=baselineHold(d)}
+          {#if hold}
+            <small class="amber" id="baseline-hold">{hold}</small>
+            {#if d.example&&ws.hostedAllowed&&view.paused}
+              <p>To check the original files without resuming this trial, create a separate coding example with Provider permissions set to Local only. Leave models unassigned and run its baseline before setting up a team.</p>
+            {/if}
+          {/if}
           {#if guest==='registry'}
             <small>This computer needs the approved offline registry before it can run baseline checks.</small>
             <button class="wide" disabled={ws.working} onclick={()=>ws.open('cargo')}>Review required Rust packages<ArrowUpRight size={15}/></button>
           {:else if guest!=='ready'}
             <small>Resolve the guest requirements in Environment before running checks here.</small>
-          {:else if d.contribution.enabled}
-            <button class="wide" disabled={ws.working||testing||view.paused} onclick={()=>ws.act('baseline',{project:ws.project},'Testing pinned inputs in a private VM')}>Run baseline checks<FileCheck2 size={15}/></button>
-          {:else}
-            <button class="wide" onclick={()=>ws.open('settings')}>Enable contributions to test<ArrowUpRight size={15}/></button>
+          {/if}
+          {#if hold||guest==='ready'}
+            {@const ready=!hold&&!ws.working&&!testing&&guest==='ready'}
+            <button class="wide" disabled={!ready} aria-describedby={hold?'baseline-hold':undefined}
+              onclick={ready?()=>ws.act('baseline',{project:ws.project},'Testing pinned inputs in a private VM'):undefined}>Run baseline checks<FileCheck2 size={15}/></button>
+          {/if}
+          {#if !view.paused&&!d.contribution.enabled&&guest==='ready'}
+            <button class="wide" disabled={ws.working} onclick={()=>ws.open('settings')}>Review contribution limits<ArrowUpRight size={15}/></button>
           {/if}
         {/if}
       </section>

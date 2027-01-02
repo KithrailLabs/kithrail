@@ -10,6 +10,19 @@ export function guestSetup(d:Pick<Snapshot,'vm'|'guest_issue'|'guest_gaps'|'carg
   return d.vm.compatible?'ready':'incompatible';
 }
 
+// A manual baseline still respects both pauses and the device-wide switch.
+// Candidate validation, provider assignments and the idle timer are separate.
+export function baselineHold({view,contribution}:Pick<Snapshot,'view'|'contribution'>){
+  const reasons:string[]=[];
+  if(view?.organization_paused)
+    reasons.push('The organization is paused. Ask an owner to open Manage organization pause.');
+  if(view?.project_paused||(view?.paused&&!view.organization_paused))
+    reasons.push('This project is paused. Review assignments and allowances before choosing Resume. Agents can start immediately.');
+  if(!contribution.enabled)
+    reasons.push('Background contributions are off. Review Control center → Edit limits. Enabling them can restart other authorized projects.');
+  return reasons.join(' ');
+}
+
 export const defaultRegistryLimit=128;
 
 // A fresh runtime workspace used 142,678,414 bytes including index data.

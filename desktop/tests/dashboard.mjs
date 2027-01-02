@@ -1600,7 +1600,28 @@ try{
     await fit();
     await capture('provider-trial');
     const initialSettings=await rpc({op:'settings'});
+    // Start the guide's read-only installation inventory before trapping
+    // actions. Disabled controls must never resume work or ask for grants.
+    await click('Check trial setup');
+    const baselineStep=dialog().getByRole('button',{name:/Test the pinned inputs/});
+    await baselineStep.waitFor();
+    assert(await baselineStep.isDisabled());
+    await baselineStep.getByText(/This project is paused.*Background contributions are off/).waitFor();
     await page.evaluate(()=>{window.trialProbe=[];});
+    await baselineStep.evaluate(node=>node.click());
+    assert(await baselineStep.isVisible());
+    await save('Close');
+    const runBaseline=button('Run baseline checks');
+    assert(await runBaseline.isDisabled());
+    await page.getByText(/This project is paused.*Background contributions are off/).waitFor();
+    await page.getByText(/separate coding example.*Local only.*Leave models unassigned/).waitFor();
+    assert.equal(await button('Enable contributions to test').count(),0);
+    await runBaseline.evaluate(node=>node.click());
+    assert.deepEqual(await page.evaluate(()=>window.trialProbe),[]);
+    const afterChecks=await read();
+    assert(afterChecks.view.paused&&!afterChecks.contribution.enabled&&!afterChecks.validation);
+    assert(!afterChecks.baseline&&!afterChecks.jobs.length&&!afterChecks.bindings.length);
+    assert.deepEqual(await rpc({op:'settings'}),initialSettings);
     const subscription=async()=>{
       await click('Assign Claude');
       await dialog().getByRole('button',{name:'Subscription',exact:true,pressed:true}).waitFor();

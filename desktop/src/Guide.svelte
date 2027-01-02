@@ -8,7 +8,7 @@
   import {inFocus, label, request, size, type GuestTest, type GraphicsTest, type InstallationReport, type ReleaseCheck} from './client';
   import {teamSummary, roleNotes} from './team';
   import Badge from './Badge.svelte';
-  import {guestSetup} from './registry';
+  import {baselineHold, guestSetup} from './registry';
 
   let {ws}:Desk=$props();
   let report=$state<InstallationReport>();
@@ -71,6 +71,7 @@
   });
   let proposal=$derived(!view?.spec.publish);
   let baseline=$derived(d.jobs.some(j=>j.key===ws.project+'/baseline'));
+  let baselineBlocked=$derived(!baseline&&d.enrolled?baselineHold(d):'');
   let remote=$derived(!!view?.spec.architecture&&view.spec.architecture!==d.health.arch);
   let trusted=$derived(!!d.policy?.grants[d.device.id]?.trusted);
 
@@ -85,11 +86,11 @@
   onMount(()=>{void inspect(false);});
 </script>
 
-{#snippet step(name:string,detail:string,done:boolean,action:()=>void)}
-  <button class="bare guide-step" onclick={action}>
+{#snippet step(name:string,detail:string,done:boolean,action:(()=>void)|null)}
+  <button class="bare guide-step" disabled={!action} onclick={action??undefined}>
     <span class="step" class:done>{#if done}<Check size={14}/>{/if}</span>
     <span class="grow"><strong>{name}</strong><small>{detail}</small></span>
-    <ChevronRight size={16}/>
+    {#if action}<ChevronRight size={16}/>{/if}
   </button>
 {/snippet}
 <div class="guide">
@@ -119,9 +120,13 @@
             {@render step('Approve the environment',environmentReady?'The checkout and guest settings are approved for this computer.':d.enrolled&&d.vm?'Check the project architecture, tool versions and guest disk limit.':'Select a checkout or approved snapshot. Enable validation on a trusted computer.',environmentReady,()=>ws.open('setup','environment'))}
             {#if d.enrolled&&guest==='registry'}
               {@render step('Prepare Rust dependencies','Review the pinned packages and any download before running baseline checks or working on code here.',false,()=>ws.open('cargo'))}
-            {:else if view.spec.checks.length&&!d.cargo_problem}
+            {:else if view.spec.checks.length&&!d.cargo_problem&&!baselineBlocked}
               {@render step('Test the pinned inputs',baseline?'A baseline is running in a fresh guest.':d.baseline?.phase?'The baseline stopped early. Check its saved results in Projects and run it again.':d.example&&!ws.tasks.some(t=>t.accepted)?'The bundled boarding test should fail before the fix. It checks 64 combinations in a private guest.':d.baseline?.passed?'The baseline passed. Every proposed change needs its own evidence.':d.baseline?'A baseline check failed. Inspect the output before submitting work.':trusted?'Run baseline checks from Projects. Prepare any required offline dependencies first.':'Use a trusted computer for baseline checks.',!!d.baseline?.passed,()=>ws.navigate('Projects'))}
             {/if}
+          {/if}
+          {#if code&&view.spec.checks.length&&baselineBlocked}
+            {@const alternate=d.example&&ws.hostedAllowed&&view.paused?' See Projects → Required checks for a separate local example.':''}
+            {@render step('Test the pinned inputs',baselineBlocked+alternate,!!d.baseline?.passed,null)}
           {/if}
           {@render step('Connect models',roleDetail,!!coverage?.general.covered,()=>ws.localAllowed&&!ws.hostedAllowed?ws.open('setup',d.local_team?'team':undefined):ws.navigate('Workforce'))}
           {#if excluded}
@@ -305,6 +310,8 @@
   .steps{display:flex;flex-direction:column;counter-reset:guide}
   .guide-step{counter-increment:guide;display:flex;align-items:center;text-align:left;gap:14px;white-space:normal;border-radius:10px;padding:12px 10px;height:auto;width:100%;font-size:13px}
   .guide-step strong{color:var(--text);font-weight:600}
+  .guide-step:disabled{opacity:1}
+  .guide-step:disabled small{color:var(--amber)}
   .guide-step small{display:block;margin-top:4px;font-weight:400;line-height:1.45;color:var(--secondary)}
   .step{display:grid;place-items:center;flex-shrink:0;background:var(--raised);color:var(--lilac);border:1px solid var(--outline);width:27px;height:27px;font-size:12px;border-radius:50%}
   .step:not(.done)::before{content:counter(guide)}

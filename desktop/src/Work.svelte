@@ -2,7 +2,7 @@
   import WorkSource from './WorkSource.svelte';
   import HeldCall from './HeldCall.svelte';
   import type { Desk } from './workspace.svelte';
-  import { samples, elapsed, label, rate, short, number, modelAccessHold, phaseDetails } from './client';
+  import { samples, elapsed, label, gateText, rate, short, number, modelAccessHold, phaseDetails } from './client';
   import Workforce from './Workforce.svelte';
   import {modelRetryLabel,taskSignal} from './workforce';
   import Portrait from './Portrait.svelte';
@@ -111,13 +111,12 @@
   </section>
 {:else if ws.page==='Task board'}
   {#each ws.objectives.filter(o=>(!objective||o.id===objective)&&!o.planned&&!view?.dismissed?.includes(o.id)) as o}
-    {@const planning=ws.workforce.jobs.find(j=>j.operation?.objective===o.id)??ws.workforce.reports.find(j=>j.objective===o.id)}
     {@const problem=d.goal_status?.[o.id]?.problem}
     {@const hold=d.subscription_holds?.planning[o.id]}
     <div class="banner"><ListTree size={18}/><div class="grow">
       {#if problem}<small class="amber">{problem}</small>
       {:else if hold}<HeldCall {ws} {hold}/>
-      {:else}<small>{planning?.agent?ws.name(planning.agent)+' is planning':'Awaiting a plan'}</small>{/if}
+      {:else}<small>{ws.planningLabel(o.id)}</small>{/if}
       <strong>{view?.origins?.[o.id]?o.title.split('\n')[0]:o.title}</strong><WorkSource {ws} objective={o.id} report/></div>
       {#if problem&&ws.manage}<button onclick={()=>ws.open('steer',o.id)}>Revise request<ChevronRight size={14}/></button>{/if}
       <button onclick={()=>ws.open('plan',o.id)}>Define tasks<ChevronRight size={14}/></button>
@@ -199,7 +198,7 @@
         {@const passed=d.passed_checks?.[c.id]??c.checks.filter(f=>f.passed).length}
         {@const approvals=Object.values(c.reviews).filter(r=>r.approve).length}
         <button class="review-card bare" onclick={()=>ws.open('review',c.id)}>
-          <div class="line"><code>{short(c.id)}</code><Badge value={d.gates[c.id]} text={d.gates[c.id]==='published'&&!c.changes.length?'Accepted':undefined}/></div>
+          <div class="line"><code>{short(c.id)}</code><Badge value={d.gates[c.id]} text={gateText(d.gates[c.id],!c.changes.length)}/></div>
           <h3>{view?.tasks[c.task]?.work.title}</h3>
           <div class="row muted"><CheckCheck size={15}/>{passed} {passed===1?'check':'checks'} passed · {approvals} {approvals===1?'approval':'approvals'}</div>
           {#if ws.reviews.inactive.has(c.id)}

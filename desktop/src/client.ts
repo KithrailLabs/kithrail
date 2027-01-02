@@ -578,6 +578,8 @@ export interface ReviewBenchmark {
   observations:{case:string;edit:string;expected:ReviewVerdict;actual:ReviewVerdict;explanation:string}[];
 }
 export const label = (s:string) => s.replace(/_/g,' ').replace(/^./, c => c.toUpperCase());
+// Document acceptance shares a ledger gate with repository publication.
+export const gateText = (gate:string,documentOnly:boolean) => gate==='published'&&documentOnly?'Accepted':undefined;
 export const ratio = (v:number,max:number) => max > 0 ? Math.min(100,Math.round(v*100/max)) : 0;
 export const rate = (v:number,max:number) => max > 0 ? ratio(v,max)+'%' : '—';
 export const number = (v:number) => Intl.NumberFormat().format(v);

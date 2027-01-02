@@ -1,6 +1,6 @@
 <script lang="ts">
   import {ArrowUpRight, Copy, FileCheck2, RotateCw} from '@lucide/svelte';
-  import {elapsed,label,number,request,reviewWeight,short,type ExternalCommit} from './client';
+  import {elapsed,label,gateText,number,request,reviewWeight,short,type ExternalCommit} from './client';
   import ReviewTally from './ReviewTally.svelte';
   import {budgetNotice,type BudgetWindow} from './allowance';
   import type {Desk} from './workspace.svelte';
@@ -145,7 +145,7 @@
                 <button class="text-btn" onclick={()=>ws.open('review',r.candidate)}>
                   {label(r.status)} · {short(r.candidate)} <ArrowUpRight size={13}/>
                 </button>
-                <Badge value={r.gate}/>
+                <Badge value={r.gate} text={gateText(r.gate,r.status==='accepted_document')}/>
               </div>
               <small>By {r.authors.map(id=>ws.name(id)).join(', ')} · {approvalCount(r)}</small>
               {#if r.status==='verified_proposal'}

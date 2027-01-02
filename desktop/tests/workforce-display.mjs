@@ -121,10 +121,25 @@ async function inViewport(locator,description){
 export function workforceDisplayFixture(rpc){
   let active=false;
   let retrying=false;
+  let handoff;
   async function respond(request){
     if(!active)return rpc(request);
     assert.equal(request.op,'status','The display fixture must stay read-only');
     const d=display(await rpc(request));
+    if(handoff){
+      const v=d.view,candidate=v.candidates[id(118)],objective=id(99);
+      v.objectives[objective]={...Object.values(v.objectives)[0],id:objective,planned:false,title:'Plan a new stop'};
+      d.peer_work=d.peer_work.filter(r=>r.candidate!==candidate.id);
+      d.peer_work.push({node:connected,agent:id(18),label:'Planning',objective,task:null});
+      d.states[candidate.task]='integration';
+      d.gates[candidate.id]='approved';
+      candidate.changes=[v.spec.repos[0].name];
+      v.spec.publish=false;
+      d.policy.publisher=handoff==='remote'?connected:d.device.id;
+      d.enrolled=handoff!=='unenrolled';
+      d.compact=handoff==='compact';
+      if(handoff!=='missing')delete d.pending_evidence[candidate.id];
+    }
     // Same last failure throughout. Only an unexpired retry blocks work.
     Object.assign(d.bindings[2],{available:false,retry_at:retrying?d.time+30:null});
     return d;
@@ -291,6 +306,21 @@ export function workforceDisplayFixture(rpc){
       await dialog().getByText(validating,{exact:true}).waitFor();
       await click('Close');
       await dialog().waitFor({state:'hidden'});
+    }
+    // A signed approval alone does not establish local handoff readiness.
+    for(const [mode,expected] of [
+      ['missing','Waiting for evidence'],['compact','Approved · Check evidence'],
+      ['remote','Awaiting publisher'],['unenrolled','Publisher setup required'],['ready','Ready for handoff']
+    ]){
+      handoff=mode;
+      await page.reload();
+      await heading('Organization');
+      const planning=name(18)+' is planning · peer report';
+      await page.locator('article.objective').getByText(planning,{exact:true}).waitFor();
+      await navigate('Task board');
+      await page.locator('.banner').getByText(planning,{exact:true}).waitFor();
+      await task(18).getByText(expected,{exact:true}).waitFor();
+      assert.equal(await task(18).getByText('Ready for handoff',{exact:true}).count(),mode==='ready'?1:0);
     }
     const after=await rpc({op:'status'});
     assert.equal(after.rewards.state,'disabled');

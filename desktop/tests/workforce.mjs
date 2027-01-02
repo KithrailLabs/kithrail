@@ -111,8 +111,35 @@ test('three devices with ten profiles each put active agents first, counting eac
   assert.equal(r.byAgent.get('a18').text,'Implementing');
   assert.equal(r.byAgent.get('a19').value,'claimed');
   assert.equal(r.byAgent.get('a29').text,'Planning');
+  assert.equal(r.planners.get('o'),'a29');
   assert.equal(r.byAgent.get('a29').phase,undefined);
   assert.equal(r.byAgent.get('a20').text,'No activity reported');
+});
+
+test('planning labels follow the working count and drop stale or paused reports',()=>{
+  const {d,board}=setup();
+  d.view.objectives.o={id:'o',planned:false,revision:2};
+  d.peer_work.push({node:'node1',agent:'a12',objective:'o',label:'Planning'});
+  const check=(agent,signal)=>{
+    const r=board(signal);
+    assert.equal(r.working,agent?1:0);
+    assert.equal(r.planners.get('o'),agent);
+  };
+  check('a12');
+  check(undefined,'stale');
+  d.view.paused=true;
+  check();
+  d.view.paused=false;
+  d.links['p/e1'].last_sync=d.time-35;
+  check();
+  d.jobs.push({project:'p',agent:'a02',operation:{kind:'plan',objective:'o',revision:2},label:'Planning'});
+  check('a02');
+  d.lifecycle.a02={state:'paused'};
+  check();
+  d.links['p/e1'].last_sync=d.time-1;
+  check('a12');
+  d.view.dismissed=['o'];
+  check();
 });
 
 test('current limits override an idle badge without hiding an active attempt',()=>{

@@ -1,7 +1,7 @@
 <script lang="ts">
   import WorkSource from './WorkSource.svelte';
   import { untrack, onMount } from 'svelte';
-  import { request, short, number, elapsed, reviewWeight, type Note } from './client';
+  import { request, short, number, elapsed, gateText, reviewWeight, type Note } from './client';
   import {attemptStatus,taskSignal} from './workforce';
   import ReviewTally from './ReviewTally.svelte';
   import { Download, FileText, ChevronRight, Copy, MessageCircle, LifeBuoy, ShieldCheck, CheckCircle2, CircleAlert, LoaderCircle } from '@lucide/svelte';
@@ -38,6 +38,7 @@
   const round=initial?.round;
   let changed=$derived(task?.round!==round || task?.question!==initial?.question || task?.accepted!==initial?.accepted || task?.cancelled!==initial?.cancelled);
   let candidate=$derived(view?.candidates[id]);
+  let handoff=$derived(candidate&&ws.handoff(candidate));
   let pendingEvidence=$derived(d.pending_evidence?.[id]??[]);
   let reviewObject=$derived(kind==='review'&&candidate&&!pendingEvidence.includes(candidate.artifact)?candidate.artifact:null);
   let previousNote=$state.raw<Note|null>(null);
@@ -287,7 +288,7 @@
   {#if !ws.pending}<div class="empty"><CheckCircle2 size={25} class="mint"/><h3>No outstanding decisions</h3><p>Questions and reserved operations for this project will appear here.</p></div>{/if}
 {:else if kind==='review'&&candidate}
   <div class="stack">
-    <div class="row"><Badge value={d.gates[id]} text={d.gates[id]==='published'&&!candidate.changes.length?'Accepted':undefined}/><Badge value={candidate.risk}/><span class="space"></span><small>{elapsed(candidate.created,d.time)}</small></div>
+    <div class="row"><Badge value={d.gates[id]} text={gateText(d.gates[id],!candidate.changes.length)}/><Badge value={candidate.risk}/><span class="space"></span><small>{elapsed(candidate.created,d.time)}</small></div>
     <h3>{view?.tasks[candidate.task]?.work.title}</h3>
     {#if inactive}
       <div class="hint amber">{inactive} The recorded checks and votes are available for comparison.</div>
@@ -442,14 +443,14 @@
       {:else}<p>No votes yet. Contributors are excluded from approval.</p>{/each}
     </div>
     {#if (!inactive&&d.gates[id]==='visual')||candidate.visual}<VisualReview {ws} {candidate}/>{/if}
-    {#if !inactive && !pendingEvidence.length && d.gates[id]==='approved' && d.policy?.publisher===d.device.id && d.enrolled && !view?.spec.publish && candidate.changes.length}
+    {#if handoff==='local'||handoff==='checkout'}
       {#if d.example}
         <section class="panel stack">
           <h3>Complete the exercise</h3>
           <p>Save the original and reviewed code together in an unencrypted Git bundle. This records the new revision in Valley Express and marks the task complete. Your checkouts and remote repositories stay unchanged.</p>
           <button class="primary" disabled={ws.saving||view?.paused} onclick={()=>ws.save({kind:'example',project,candidate:id})}><Download size={14}/>Save bundle and finish…</button>
         </section>
-      {:else if d.replicated_input}
+      {:else if handoff==='checkout'}
         <p>To reconcile committed changes, set up the publisher with local checkouts of the pinned repositories.</p>
       {:else}
       <section class="panel stack">

@@ -149,7 +149,7 @@ export function projectWorkforce(d:Snapshot|undefined,agents:[string,Agent][],si
     return peer.contact==='online'&&peer.sync!=null&&d.time-peer.sync<35&&
       (!r.agent||view.agents[r.agent]?.node===r.node)&&(!r.task||currentTask(d,r.task))&&
       (!r.candidate||currentProposal(d,r.candidate,r.task,r.agent))&&
-      (!r.objective||(view.objectives[r.objective]&&!view.objectives[r.objective].planned));
+      (!r.objective||(view.objectives[r.objective]&&!view.objectives[r.objective].planned&&!view.dismissed?.includes(r.objective)));
   }):[];
   // A task can have concurrent submissions. A task-only hint cannot tell
   // which of them is under review. Validators run without an agent.
@@ -203,16 +203,23 @@ export function projectWorkforce(d:Snapshot|undefined,agents:[string,Agent][],si
   }
   // Keep the workspace's name order within a group. Count a registered agent
   // once, even when a job and the signed claim describe the same work.
+  const planners=new Map<string,string>();
   const rows=agents.map(([id,agent])=>{
     const link=device(agent.node);
     const status=activity(id,agent,link);
     link.count++;
-    if(status.value==='running')link.working++;
+    if(status.value==='running'){
+      link.working++;
+      // Use the same live activity as the counts. Prefer local observation
+      // when another computer also reports planning the same objective.
+      if(status.objective&&(!planners.has(status.objective)||link.contact==='local'))
+        planners.set(status.objective,id);
+    }
     if(status.value==='claimed')link.claimed++;
     return {id,agent,status,group:category(status.value),last:last.get(id)};
   }).sort((a,b)=>order.indexOf(a.group)-order.indexOf(b.group));
   const byAgent=new Map(rows.map(row=>[row.id,row.status]));
   const working=rows.filter(r=>r.group==='running').length;
   const claimed=rows.filter(r=>r.group==='claimed').length;
-  return {rows,devices,byAgent,byCandidate,working,claimed,jobs,reports};
+  return {rows,devices,byAgent,byCandidate,planners,working,claimed,jobs,reports};
 }

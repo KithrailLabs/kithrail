@@ -177,7 +177,7 @@
             {:else if d.goal_status?.[o.id]?.problem}
               {#if !view?.goals?.[o.id]}<small class="amber">{d.goal_status?.[o.id]?.problem}</small>{/if}
             {:else if hold}<HeldCall {ws} {hold}/>
-            {:else}<div class="row muted"><Clock3 size={14}/>Awaiting a plan</div>{/if}
+            {:else}<div class="row muted"><Clock3 size={14}/>{ws.planningLabel(o.id)}</div>{/if}
             <div class="row actions">
               {#if !o.planned&&!dismissed}<button class="small-btn" onclick={()=>ws.open('plan',o.id)}><ListTree size={14}/>Define tasks</button>{/if}
               {#if ws.manage}<button class="small-btn" onclick={()=>ws.open('steer',o.id)}><PencilLine size={13}/>Revise</button>{/if}

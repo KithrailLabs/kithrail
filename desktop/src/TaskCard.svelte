@@ -20,6 +20,7 @@
   const signal=$derived(taskSignal(d,t.id,ws.workforce.byAgent));
   const proposal=$derived(v.candidates[d.preferred_candidates?.[t.id]]);
   const gate=$derived(proposal&&d.gates[proposal.id]);
+  const handoff=$derived(proposal&&ws.handoff(proposal));
   const peer=$derived(proposal&&ws.peerProgress(proposal.id));
   const job=$derived(ws.workforce.jobs.find(j=>j.task===t.id&&
     (!j.operation?.candidate||j.operation.candidate===proposal?.id)&&
@@ -77,8 +78,18 @@
       <small class="amber">{gate==='visual'?'Visual review needed':'Authorization needed'}</small>
     {:else if queue?.split}<small class="amber">Split vote</small>
     {:else if queue&&queue.remaining>queue.eligible}<small class="amber">More reviewers needed</small>
-    {:else if gate==='approved'&&v.spec.repos.length&&!v.spec.publish}
-      <div class="row mint"><GitMerge size={14}/>Ready for handoff</div>
+    {:else if handoff}
+      {#if ws.signal||ws.switching}<small>Live status unavailable</small>
+      {:else if v.paused}<small>Project paused</small>
+      {:else if handoff==='missing'}<small class="amber">Waiting for evidence</small>
+      {:else if handoff==='publisher'}<small>Awaiting publisher</small>
+      {:else if handoff==='enroll'}<small>Publisher setup required</small>
+      {:else if handoff==='checkout'}<small>Local checkouts required</small>
+      {:else if handoff==='check'||!d.pending_evidence||ws.current?.pending||ws.current?.spec_ready===false}
+        <small>Approved · Check evidence</small>
+      {:else}
+        <div class="row mint"><GitMerge size={14}/>Ready for handoff</div>
+      {/if}
     {/if}
   {/if}
   {#if job?.progress?.phase}

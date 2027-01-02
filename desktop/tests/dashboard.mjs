@@ -331,7 +331,7 @@ try{
       // task with no execution, publisher or sign-in permissions.
       const {result}=deliveryProbe;
       reply.status=result.status;
-      const landed=result.status==='integrated';
+      const landed=result.status==='integrated'||result.status==='accepted_document';
       reply.page_counts.attempts=1;
       reply.page_counts.implementation_tokens=1340;
       const progress=landed?['completed','The project recorded acceptance.']
@@ -1099,11 +1099,18 @@ try{
     await report.getByText('The final route preserves the stop order.').waitFor();
     assert.equal(await report.getByText(/Merged PR/).count(),0);
     const base='1'.repeat(40),head='2'.repeat(40),merge='3'.repeat(40);
-    result.status='integrated';
     result.gate='published';
+    result.status='accepted_document';
+    await refresh();
+    const deliveryBadge=report.locator('.result .badge');
+    await deliveryBadge.filter({hasText:'Accepted'}).waitFor();
+    assert.equal(await report.getByText('Published',{exact:true}).count(),0);
+    assert.equal(await report.getByText(/Current publication settings/).count(),0);
+    result.status='integrated';
     result.receipts=[{repo:'timetable',pr:26,base,head,merge}];
     await refresh();
     await report.getByText('timetable · Merged PR #26').waitFor();
+    assert.equal(await deliveryBadge.innerText(),'Published');
     for(const [role,id] of [['Base',base],['Reviewed',head],['Merge',merge]]){
       const copy=report.getByRole('button',{name:`Copy timetable ${role} ${id}`,exact:true});
       assert.equal(await copy.getAttribute('title'),id);

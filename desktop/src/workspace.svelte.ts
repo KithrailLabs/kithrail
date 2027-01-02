@@ -277,6 +277,24 @@ export class Workspace {
   }
   name(agent?:string|null) {return (agent && this.names.get(agent))||short(agent);}
   device(id:string) {return this.data?.device.id===id?'This computer':short(id);}
+  planningLabel(objective:string) {
+    const agent=this.workforce.planners.get(objective);
+    if(!agent)return 'Awaiting a plan';
+    const local=this.view?.agents[agent]?.node===this.data?.device.id;
+    return this.name(agent)+' is planning'+(local?'':' · peer report');
+  }
+  handoff(candidate:Candidate) {
+    const d=this.data,id=candidate.id;
+    if(!d?.view||d.gates[id]!=='approved'||this.reviews.inactive.has(id)||
+       d.view.spec.publish||!candidate.changes.length)return;
+    // A peer can send signed approvals before the files arrive. A compact
+    // snapshot checks for missing evidence only for its focused candidate.
+    if(d.pending_evidence?.[id]?.length)return 'missing';
+    if(d.policy?.publisher!==d.device.id)return 'publisher';
+    if(!d.enrolled)return 'enroll';
+    if(d.compact&&d.focus!==id)return 'check';
+    return !d.example&&d.replicated_input?'checkout':'local';
+  }
   peerProgress(candidate:string) {
     const reports=this.workforce.byCandidate.get(candidate);
     if(!reports?.length)return;
